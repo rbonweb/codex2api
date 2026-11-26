@@ -10,6 +10,7 @@
 - [启用和配置](#启用和配置)
 - [结果与历史](#结果与历史)
 - [自动处置](#自动处置)
+- [Rate limits and exhausted quota](#rate-limits-and-exhausted-quota)
 - [请求与代理](#请求与代理)
 - [存储和任务执行](#存储和任务执行)
 - [开发验证](#开发验证)
@@ -52,7 +53,7 @@
 | `normal` | 绿色 `#22c55e` | 满足所选判定规则 |
 | `degraded` | 红色 `#ef4444` | 完整响应，但答案或耗时未通过 |
 | `error` | 深红色 `#991b1b` | 请求失败、超时、未收到成功终态等，不能判为答错 |
-| `interrupted` | 已中断 | 服务停止或执行租约失效等，不参与判定 |
+| `interrupted` | 已中断 | 服务停止、执行租约失效、账号限流或额度耗尽等，不参与判定 |
 
 账号表格、卡片及详情直接共用业务健康条的 `AccountStatusBar` 组件，检测条每格
 对应一次检测，显示最近 20 次终态结果。通过率只计算正常 /（正常 + 未通过），
@@ -75,6 +76,16 @@
 - 手动修改账号调度开关取消旧动作归属并重置连续计数。手动修改分组取消旧分组
   还原资格；包括写入相同值及批量操作。独立的检测暂停不因仅修改分组而解除。
 - 运行期间配置或人工状态改变，旧任务可保留历史，但不能用旧配置覆盖新状态。
+
+## Rate limits and exhausted quota
+
+When an account is rate limited or out of quota, automatic checks send no upstream request and create no check record; the check bar shows "Waiting for quota recovery" (`probe_phase` `quota_wait`). The decision follows the same facts that keep a fresh request away from the account:
+
+- the account is in a usage or rate-limit cooldown (upstream 429, usage limit, transient rate limit);
+- the 5h or 7d usage window is full and credits do not cover it;
+- the check model itself is in a rate-limit or quota cooldown.
+
+A wait changes neither the streak counters, the error retry backoff nor the latest result. The account is examined again at the expected recovery time, or after one regular check interval at the latest, so an early reset (for example a reset voucher or a manual recovery) resumes checking promptly. An automatic task that was queued earlier is evaluated once more before it is sent; a check request that the upstream rejects for rate-limit or quota reasons is recorded as `interrupted`, not `error`. The manual "Check now" action is not affected by a wait. Authentication failures, account errors, and accounts blocked only by the automatic pause threshold are not quota holds.
 
 ## 请求与代理
 

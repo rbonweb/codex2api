@@ -174,6 +174,7 @@ export function intelligenceScheduleLabel(bar: IntelligenceBar): string {
   const labels: Record<string, string> = {
     normal: '正常检测', backoff: '退避中', recovering: '恢复确认',
     retrying: '异常重试', credential_blocked: '等待凭证修复',
+    quota_wait: 'Waiting for quota recovery',
   };
   const label = labels[bar.probe_phase || ''];
   if (!label) return '';
