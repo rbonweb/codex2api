@@ -141,8 +141,8 @@ export function addEndpointDetails(
         "string",
         false,
         c(
-          "gpt-image-2 或 gpt-image-2.5-flare/sunburst。",
-          "gpt-image-2 or gpt-image-2.5-flare/sunburst.",
+          "gpt-image-2、gpt-image-2.5/2.6（flare/sunburst）。",
+          "gpt-image-2 or gpt-image-2.5/2.6 (flare/sunburst).",
         ),
         "gpt-image-2",
       ),
