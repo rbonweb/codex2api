@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/codex2api/security"
 )
 
 // APIKeyWindowUsage 表示一个 API Key 在某时间窗口内的累计使用量。
@@ -94,12 +96,42 @@ func (db *DB) getAPIKeyUsageSince(ctx context.Context, apiKeyID int64, since tim
 	return usage, nil
 }
 
+// The two sources are disjoint by construction: retained audit rows (including
+// pre-upgrade history) and just the accounting fields for omitted audit rows.
+const scopeWindowEvents = `(SELECT api_key_id, account_id, created_at, total_tokens, user_billed
+	FROM usage_logs WHERE status_code <> 499
+	UNION ALL SELECT api_key_id, account_id, created_at, total_tokens, user_billed
+	FROM api_key_scope_unaudited_usage) AS scope_events`
+
+func (db *DB) recordUnauditedScopeUsage(ctx context.Context, tx *sql.Tx, batch []usageLogEntry) error {
+	var values []string
+	var args []any
+	for _, e := range batch {
+		if e.StoreUsageLog || e.APIKeyID <= 0 || e.AccountID <= 0 || e.StatusCode == 499 {
+			continue
+		}
+		n := len(args)
+		values = append(values, fmt.Sprintf("($%d,$%d,$%d,$%d,$%d)", n+1, n+2, n+3, n+4, n+5))
+		args = append(args, e.APIKeyID, e.AccountID, db.usageLogCreatedAtArg(e.CreatedAt), e.TotalTokens, e.UserBilled)
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO api_key_scope_unaudited_usage
+		(api_key_id, account_id, created_at, total_tokens, user_billed) VALUES `+strings.Join(values, ","), args...); err != nil {
+		return err
+	}
+	// No supported scope window needs more than 30 days of filtered traffic.
+	_, err := tx.ExecContext(ctx, `DELETE FROM api_key_scope_unaudited_usage WHERE created_at < $1`, db.timeArg(time.Now().Add(-30*24*time.Hour)))
+	return err
+}
+
 // GetAPIKeyAccountWindowUsage 聚合指定 API Key 在窗口内**按账号拆分**的使用情况,
 // 供 scope 维度限额(issue #439)判定。一次查询即可覆盖该 Key 的全部 scope 条目:
 // 分组维度在调用方按账号当前所属分组折算,因此分组成员变动即时生效,无需在
 // usage_logs 里冗余 group_id。
 //
-// 复用索引 idx_usage_logs_api_key_created_at,扫描量与同窗口的 Key 级 cost 聚合同级。
+// Both sources are filtered by the (api_key_id, created_at) index; events whose audit detail is not retained only keep the longest scope window.
 // 已从账号池删除的账号仍会出现在返回值里,但调用方无法把它折算到分组——这部分历史
 // 用量在分组维度上会被忽略(账号维度仍准确)。
 func (db *DB) GetAPIKeyAccountWindowUsage(ctx context.Context, apiKeyID int64, window time.Duration) (map[int64]APIKeyWindowUsage, error) {
@@ -113,10 +145,9 @@ func (db *DB) GetAPIKeyAccountWindowUsage(ctx context.Context, apiKeyID int64, w
 			COUNT(*),
 			COALESCE(SUM(total_tokens), 0),
 			COALESCE(SUM(user_billed), 0)
-		FROM usage_logs
+		FROM `+scopeWindowEvents+`
 		WHERE api_key_id = $1
 		  AND created_at >= $2
-		  AND status_code <> 499
 		GROUP BY account_id
 	`, apiKeyID, db.timeArg(since))
 	if err != nil {
@@ -143,7 +174,7 @@ func (db *DB) GetAPIKeyAccountWindowUsage(ctx context.Context, apiKeyID int64, w
 }
 
 // GetAPIKeyAccountWindowsUsage aggregates all supported scope windows in one
-// index range scan. The previous caller issued one GROUP BY query per window,
+// range query. The previous caller issued one GROUP BY query per window,
 // making the 30-day view scan the same rows up to four times.
 func (db *DB) GetAPIKeyAccountWindowsUsage(ctx context.Context, apiKeyID int64) (map[string]map[int64]APIKeyWindowUsage, error) {
 	out := make(map[string]map[int64]APIKeyWindowUsage, len(APIKeyScopeWindows))
@@ -171,8 +202,8 @@ func (db *DB) GetAPIKeyAccountWindowsUsage(ctx context.Context, apiKeyID int64) 
 			COALESCE(SUM(CASE WHEN created_at >= $4 THEN total_tokens ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN created_at >= $4 THEN user_billed ELSE 0 END), 0),
 			COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(user_billed), 0)
-		FROM usage_logs
-		WHERE api_key_id = $1 AND created_at >= $5 AND status_code <> 499
+		FROM `+scopeWindowEvents+`
+		WHERE api_key_id = $1 AND created_at >= $5
 		GROUP BY account_id
 	`, apiKeyID, since5h, since1d, since7d, since30d)
 	if err != nil {
@@ -232,10 +263,9 @@ func (db *DB) GetAPIKeysAccountWindowUsage(ctx context.Context, apiKeyIDs []int6
 			COUNT(*),
 			COALESCE(SUM(total_tokens), 0),
 			COALESCE(SUM(user_billed), 0)
-		FROM usage_logs
+		FROM `+scopeWindowEvents+`
 		WHERE api_key_id IN (%s)
 		  AND created_at >= %s
-		  AND status_code <> 499
 		GROUP BY api_key_id, account_id
 	`, strings.Join(placeholders, ","), sincePlaceholder)
 
@@ -259,6 +289,65 @@ func (db *DB) GetAPIKeysAccountWindowUsage(ctx context.Context, apiKeyIDs []int6
 		out[apiKeyID][accountID] = usage
 	}
 	return out, rows.Err()
+}
+
+// usageAPIKeyIdentity keeps snapshot labels for requests without a persisted key ID.
+type usageAPIKeyIdentity struct {
+	id     int64
+	name   string
+	masked string
+}
+
+func (key usageAPIKeyIdentity) label() string {
+	if key.name != "" {
+		return key.name
+	}
+	if key.masked != "" {
+		return key.masked
+	}
+	return "unknown"
+}
+
+// usageAPIKeyMetadata resolves display fields after aggregation. A deleted key
+// uses its most recent available log snapshot so its history remains identifiable.
+func (db *DB) usageAPIKeyMetadata(ctx context.Context, ids []int64) (map[int64]usageAPIKeyIdentity, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	selectIDs := `SELECT CAST(value AS BIGINT) AS id FROM jsonb_array_elements_text($1::jsonb)`
+	if db.isSQLite() {
+		selectIDs = `SELECT CAST(value AS INTEGER) AS id FROM json_each($1)`
+	}
+	rows, err := db.conn.QueryContext(ctx, `
+		WITH wanted AS (`+selectIDs+`)
+		SELECT w.id, COALESCE(k.name, h.api_key_name, ''), COALESCE(k.key, ''), COALESCE(h.api_key_masked, '')
+		FROM wanted w
+		LEFT JOIN api_keys k ON k.id = w.id
+		LEFT JOIN usage_logs h ON k.id IS NULL AND h.id = (
+			SELECT l.id FROM usage_logs l
+			WHERE l.api_key_id = w.id AND l.status_code <> 499
+			  AND (NULLIF(l.api_key_name, '') IS NOT NULL OR NULLIF(l.api_key_masked, '') IS NOT NULL)
+			ORDER BY l.created_at DESC, l.id DESC
+			LIMIT 1
+		)`, encodeInt64SliceJSON(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	metadata := make(map[int64]usageAPIKeyIdentity, len(ids))
+	for rows.Next() {
+		var item usageAPIKeyIdentity
+		var key string
+		if err := rows.Scan(&item.id, &item.name, &key, &item.masked); err != nil {
+			return nil, err
+		}
+		if key != "" {
+			item.masked = security.MaskAPIKey(key)
+		}
+		metadata[item.id] = item
+	}
+	return metadata, rows.Err()
 }
 
 // APIKeyTokenStat 是 API Key 在某时间区间内的 token 使用排行项。
@@ -289,8 +378,8 @@ func (db *DB) ListAPIKeyTokenStats(ctx context.Context, rangeStart, rangeEnd tim
 	query := `
 		SELECT
 			COALESCE(api_key_id, 0) AS api_key_id,
-			COALESCE(api_key_name, '') AS api_key_name,
-			COALESCE(api_key_masked, '') AS api_key_masked,
+			CASE WHEN api_key_id > 0 THEN '' ELSE COALESCE(api_key_name, '') END AS api_key_name,
+			CASE WHEN api_key_id > 0 THEN '' ELSE COALESCE(api_key_masked, '') END AS api_key_masked,
 			COUNT(*) AS requests,
 			COALESCE(SUM(input_tokens), 0) AS input_tokens,
 			COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -316,6 +405,7 @@ func (db *DB) ListAPIKeyTokenStats(ctx context.Context, rangeStart, rangeEnd tim
 	defer rows.Close()
 
 	items := make([]APIKeyTokenStat, 0, 16)
+	var keyIDs []int64
 	for rows.Next() {
 		var item APIKeyTokenStat
 		if err := rows.Scan(
@@ -332,19 +422,26 @@ func (db *DB) ListAPIKeyTokenStats(ctx context.Context, rangeStart, rangeEnd tim
 		); err != nil {
 			return nil, err
 		}
-		// 计算 label（前端可直接展示）：优先 name，其次 masked，否则 "unknown"
-		switch {
-		case item.APIKeyName != "":
-			item.Label = item.APIKeyName
-		case item.APIKeyMasked != "":
-			item.Label = item.APIKeyMasked
-		default:
-			item.Label = "unknown"
+		if item.APIKeyID > 0 {
+			keyIDs = append(keyIDs, item.APIKeyID)
 		}
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	metadata, err := db.usageAPIKeyMetadata(ctx, keyIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		item := &items[i]
+		key := usageAPIKeyIdentity{name: item.APIKeyName, masked: item.APIKeyMasked}
+		if item.APIKeyID > 0 {
+			key = metadata[item.APIKeyID]
+			item.APIKeyName, item.APIKeyMasked = key.name, key.masked
+		}
+		item.Label = key.label()
 	}
 	return items, nil
 }

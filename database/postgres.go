@@ -1393,6 +1393,12 @@ func (db *DB) migrate(ctx context.Context) error {
 		created_at BIGINT NOT NULL,
 		PRIMARY KEY (api_key_id, rule_id, request_id)
 	);
+	CREATE TABLE IF NOT EXISTS api_key_scope_unaudited_usage (
+		api_key_id INTEGER NOT NULL, account_id INTEGER NOT NULL, created_at TIMESTAMPTZ NOT NULL,
+		total_tokens INTEGER NOT NULL, user_billed DOUBLE PRECISION NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_scope_unaudited_key_time ON api_key_scope_unaudited_usage(api_key_id, created_at);
+	CREATE INDEX IF NOT EXISTS idx_scope_unaudited_time ON api_key_scope_unaudited_usage(created_at);
 	CREATE TABLE IF NOT EXISTS api_key_scope_counters (
 		api_key_id BIGINT NOT NULL,
 		scope_type VARCHAR(16) NOT NULL,
@@ -4404,7 +4410,8 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 
 	// User image fees are independent of upstream token cost.
 	userBilled := UsageLogUserBilledCost(log)
-	if !storeUsageLog && (log.APIKeyID <= 0 || userBilled <= 0 || log.StatusCode == 499) {
+	// Account-scoped request and token limits also count zero-cost events.
+	if !storeUsageLog && (log.APIKeyID <= 0 || (log.AccountID <= 0 && userBilled <= 0) || log.StatusCode == 499) {
 		return nil
 	}
 
@@ -4919,6 +4926,9 @@ func (db *DB) insertSQLiteUsageLogBatch(ctx context.Context, batch []usageLogEnt
 		}
 	}
 
+	if err := db.recordUnauditedScopeUsage(ctx, tx, batch); err != nil {
+		return fmt.Errorf("record unaudited scope usage: %w", err)
+	}
 	if err := db.applyAPIKeyScopeCountersWithExec(ctx, tx, batch); err != nil {
 		return fmt.Errorf("更新 scope 累计额度: %w", err)
 	}
@@ -4971,6 +4981,9 @@ func (db *DB) batchInsertLogs(ctx context.Context, batch []usageLogEntry) error 
 			return err
 		}
 		insertedIDs = append(insertedIDs, ids...)
+	}
+	if err := db.recordUnauditedScopeUsage(ctx, tx, batch); err != nil {
+		return fmt.Errorf("record unaudited scope usage: %w", err)
 	}
 	if err := db.applyAPIKeyScopeCountersWithExec(ctx, tx, batch); err != nil {
 		return fmt.Errorf("更新 scope 累计额度: %w", err)
@@ -5537,7 +5550,8 @@ func (db *DB) populateUsageBreakdownStats(ctx context.Context, stats *UsageStats
 				COALESCE(NULLIF(u.effective_model, ''), NULLIF(u.model, ''), 'unknown') AS model_name,
 				COALESCE(NULLIF(u.inbound_endpoint, ''), NULLIF(u.endpoint, ''), 'unknown') AS endpoint_name,
 				COALESCE(u.api_key_id, 0) AS api_key_id,
-				COALESCE(NULLIF(u.api_key_name, ''), NULLIF(u.api_key_masked, ''), 'unknown') AS api_key_label,
+				CASE WHEN u.api_key_id > 0 THEN '' ELSE
+					COALESCE(NULLIF(u.api_key_name, ''), NULLIF(u.api_key_masked, ''), 'unknown') END AS api_key_label,
 				COUNT(*) AS requests,
 				COALESCE(SUM(u.total_tokens), 0) AS tokens,
 				COALESCE(SUM(u.input_tokens), 0) AS input_tokens,
@@ -5570,7 +5584,8 @@ func (db *DB) populateUsageBreakdownStats(ctx context.Context, stats *UsageStats
 				COALESCE(NULLIF(u.effective_model, ''), NULLIF(u.model, ''), 'unknown'),
 				COALESCE(NULLIF(u.inbound_endpoint, ''), NULLIF(u.endpoint, ''), 'unknown'),
 				u.api_key_id,
-				COALESCE(NULLIF(u.api_key_name, ''), NULLIF(u.api_key_masked, ''), 'unknown'),
+				CASE WHEN u.api_key_id > 0 THEN '' ELSE
+					COALESCE(NULLIF(u.api_key_name, ''), NULLIF(u.api_key_masked, ''), 'unknown') END,
 				`+sumBigint("u.requests")+`,
 				`+sumBigint("u.total_tokens")+`,
 				`+sumBigint("u.input_tokens")+`,
@@ -5609,6 +5624,21 @@ func (db *DB) populateUsageBreakdownStats(ctx context.Context, stats *UsageStats
 		}
 		return a.Endpoint < b.Endpoint
 	})
+	var keyIDs []int64
+	for key := range apiKeys {
+		if key.id > 0 {
+			keyIDs = append(keyIDs, key.id)
+		}
+	}
+	metadata, err := db.usageAPIKeyMetadata(ctx, keyIDs)
+	if err != nil {
+		return err
+	}
+	for key, item := range apiKeys {
+		if key.id > 0 {
+			item.Label = metadata[key.id].label()
+		}
+	}
 	stats.APIKeyStats = topUsageStats(apiKeys, 8, func(a, b *UsageAPIKeyStat) bool {
 		if a.Requests != b.Requests {
 			return a.Requests > b.Requests
@@ -5941,14 +5971,10 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 	}
 	defer rows.Close()
 
-	type accountUsageKey struct {
-		ID     int64
-		Name   string
-		Masked string
-	}
 	dayStats := make(map[string]*AccountUsageDayStat)
 	modelStats := make(map[string]*AccountModelStat)
-	keyStats := make(map[accountUsageKey]*AccountKeyStat)
+	keyStats := make(map[usageAPIKeyIdentity]*AccountKeyStat)
+	var keyIDs []int64
 	durations := make([]int64, 0, 1024)
 	var cacheHitRequests, durationSamples int64
 	var durationMsSum, firstTokenMsSum float64
@@ -6039,11 +6065,17 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 		modelStat.AccountBilled += accountBilled
 		modelStat.UserBilled += userBilled
 
-		key := accountUsageKey{ID: apiKeyID, Name: apiKeyName, Masked: apiKeyMasked}
+		key := usageAPIKeyIdentity{id: apiKeyID}
+		if apiKeyID <= 0 {
+			key.name, key.masked = apiKeyName, apiKeyMasked
+		}
 		keyStat := keyStats[key]
 		if keyStat == nil {
-			keyStat = &AccountKeyStat{APIKeyID: apiKeyID, APIKeyName: apiKeyName, APIKeyMasked: apiKeyMasked}
+			keyStat = &AccountKeyStat{APIKeyID: key.id, APIKeyName: key.name, APIKeyMasked: key.masked}
 			keyStats[key] = keyStat
+			if apiKeyID > 0 {
+				keyIDs = append(keyIDs, apiKeyID)
+			}
 		}
 		keyStat.Requests++
 		keyStat.Tokens += totalTokens
@@ -6078,7 +6110,15 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 		}
 		return result.Models[i].Requests > result.Models[j].Requests
 	})
+	metadata, err := db.usageAPIKeyMetadata(ctx, keyIDs)
+	if err != nil {
+		return nil, err
+	}
 	for _, item := range keyStats {
+		if item.APIKeyID > 0 {
+			key := metadata[item.APIKeyID]
+			item.APIKeyName, item.APIKeyMasked = key.name, key.masked
+		}
 		result.ByAPIKey = append(result.ByAPIKey, *item)
 	}
 	sort.Slice(result.ByAPIKey, func(i, j int) bool {
@@ -6785,6 +6825,9 @@ func (db *DB) ClearUsageLogs(ctx context.Context) error {
 			return err
 		}
 	} else if _, err = tx.ExecContext(ctx, `TRUNCATE TABLE usage_logs RESTART IDENTITY`); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM api_key_scope_unaudited_usage`); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM usage_stats_rollup WHERE channel <> ''`); err != nil {

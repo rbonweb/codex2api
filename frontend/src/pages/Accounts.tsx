@@ -78,6 +78,8 @@ import { SUBSCRIPTION_FILTER_OPTIONS } from "../types";
 import { getErrorMessage } from "../utils/error";
 import { formatRelativeTime, formatBeijingTime } from "../utils/time";
 import { buildBatchMetadataUpdate } from "../lib/accountBatchUpdate";
+import { getAccountQuotaPausePresentation } from "../lib/accountQuotaPause";
+import { scheduleAccountStatsPoll } from "../lib/accountStatsPoll";
 import {
   autoPauseThresholdPercentToRatio as percentThresholdInputToRatio,
   formatAutoPauseThresholdPercent as formatQuotaAutoPausePercentInput,
@@ -2972,13 +2974,12 @@ export default function Accounts() {
     }
     const maxStatsRetries = data.disabledSorts.includes("requests") ? 60 : 5;
     if (statsStaleRetriesRef.current >= maxStatsRetries) return undefined;
-    const timer = window.setTimeout(() => {
-      if (document.hidden) return;
+    // A hidden tab keeps the same delay and retry budget, then reloads once it is visible.
+    return scheduleAccountStatsPoll(3000, () => {
       statsStaleRetriesRef.current += 1;
       setStatsRetryTick((tick) => tick + 1);
       void reloadSilently();
-    }, 3000);
-    return () => window.clearTimeout(timer);
+    });
   }, [loading, data.statsState, data.disabledSorts, statsRetryTick, reloadSilently]);
 
   const accountSummary = {
@@ -11759,6 +11760,8 @@ function isRateLimitedAccount(account: AccountRow): boolean {
 function getAccountRateLimitWindow(
   account: AccountRow,
 ): RateLimitWindow | null {
+  const pause = getAccountQuotaPausePresentation(account);
+  if (pause) return pause.window;
   const status = (account.status || "").toLowerCase();
   const reason = (account.cooldown_reason || "").toLowerCase();
   const explicitlyRateLimited =
@@ -13702,6 +13705,8 @@ function formatOfficialUSD(value: number): string {
 function getAccountStatusCountdownUntil(
   account: AccountRow,
 ): string | undefined {
+  const pause = getAccountQuotaPausePresentation(account);
+  if (pause) return pause.resetAt;
   const status = account.status;
   const rateLimited =
     status === "rate_limited" ||
