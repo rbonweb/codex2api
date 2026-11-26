@@ -9109,6 +9109,25 @@ func (s *Store) APIKeyAllowsAccount(apiKeyID int64, acc *Account) bool {
 	noAffinityGroups := s.apiKeyNoAffinityGroupSets[apiKeyID]
 	allowedPlans := s.apiKeyAllowedPlanSets[apiKeyID]
 	s.apiKeyGroupsMu.RUnlock()
+	return apiKeyAllowsAccountConstraints(acc, allowedGroups, noAffinityGroups, allowedPlans)
+}
+
+// APIKeyRowAllowsAccount evaluates the current database row without relying on
+// asynchronously refreshed scheduler caches.
+func APIKeyRowAllowsAccount(row *database.APIKeyRow, acc *Account) bool {
+	if row == nil || acc == nil || row.ID <= 0 || !acc.AllowsAPIKey(row.ID) {
+		return false
+	}
+	groups := int64Set(normalizeAllowedGroupIDs(row.AllowedGroupIDs))
+	noAffinity := int64Set(normalizeAllowedGroupIDs(row.Limits.NoAffinityGroupIDs))
+	plans := make(map[string]struct{})
+	for _, plan := range normalizeAllowedPlans(row.Limits.PlanAllow) {
+		plans[plan] = struct{}{}
+	}
+	return apiKeyAllowsAccountConstraints(acc, groups, noAffinity, plans)
+}
+
+func apiKeyAllowsAccountConstraints(acc *Account, allowedGroups, noAffinityGroups map[int64]struct{}, allowedPlans map[string]struct{}) bool {
 	if len(allowedGroups) == 0 && len(allowedPlans) == 0 {
 		return true
 	}
