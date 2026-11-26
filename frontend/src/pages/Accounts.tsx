@@ -4166,7 +4166,11 @@ export default function Accounts() {
       }
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       if (format === "json") {
-        const blob = new Blob([JSON.stringify(data, null, 2)], {
+        // CPA 要求认证文件顶层是单个 JSON 对象：只导出一个账号时直接写对象，
+        // 多账号仍用数组（供备份/迁移）。
+        const payload =
+          data.length === 1 ? JSON.stringify(data[0], null, 2) : JSON.stringify(data, null, 2);
+        const blob = new Blob([payload], {
           type: "application/json",
         });
         downloadBlob(blob, `codex2api-codex-${ts}-${data.length}.json`);
@@ -5721,10 +5725,11 @@ export default function Accounts() {
             actionsBelow
             autoRefresh={accountAutoRefresh}
             titleAdornment={
-              <div className="flex items-center gap-2">
+              <div className="flex max-w-full flex-wrap items-center gap-2">
                 <Select
-                  className="w-32"
+                  className="w-auto shrink-0"
                   compact
+                  dropdownMinWidth={192}
                   value={pageMode}
                   onValueChange={(value) => {
                     const mode = value === "personal" ? "personal" : "pool";
@@ -5734,9 +5739,18 @@ export default function Accounts() {
                     setPageMode(mode);
                   }}
                   options={[
-                    { value: "pool", label: t("accounts.pageModePool") },
-                    { value: "personal", label: t("accounts.pageModePersonal") },
-                  ]}
+                    { value: "pool", label: t("accounts.pageModePool"), icon: Rows3 },
+                    { value: "personal", label: t("accounts.pageModePersonal"), icon: LayoutGrid },
+                  ].map(({ value, label, icon: Icon }) => ({
+                    value,
+                    label,
+                    content: (
+                      <span className="flex items-center gap-2 font-medium">
+                        <Icon aria-hidden="true" className="size-4 shrink-0" />
+                        {label}
+                      </span>
+                    ),
+                  }))}
                 />
               </div>
             }
@@ -10503,7 +10517,11 @@ function RecycleBinView({
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       let exportedCount = data.length;
       if (format === "json") {
-        const blob = new Blob([JSON.stringify(data, null, 2)], {
+        // CPA 要求认证文件顶层是单个 JSON 对象：只导出一个账号时直接写对象，
+        // 多账号仍用数组（供备份/迁移）。
+        const payload =
+          data.length === 1 ? JSON.stringify(data[0], null, 2) : JSON.stringify(data, null, 2);
+        const blob = new Blob([payload], {
           type: "application/json",
         });
         downloadBlob(blob, `codex2api-recycle-${ts}-${data.length}.json`);
