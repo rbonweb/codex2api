@@ -4504,6 +4504,13 @@ func extractUsageFromResult(usage gjson.Result) *UsageInfo {
 	result.ImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.image_tokens").Int())), max(0, inputTokens))
 	result.ImageOutputTokens = min(max(0, int(usage.Get("output_tokens_details.image_tokens").Int())), max(0, outputTokens))
 	result.CachedImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.cached_tokens_details.image_tokens").Int())), min(result.ImageInputTokens, max(0, cachedTokens)))
+	// OpenAI Responses splits cache writes by retention time (from GPT-6.2):
+	// ttl_30m_tokens fills the short-retention (5m) slot and ttl_12h_tokens the long-retention (1h) slot.
+	write30m := int(usage.Get("input_tokens_details.cache_write_tokens_details.ttl_30m_tokens").Int())
+	write12h := int(usage.Get("input_tokens_details.cache_write_tokens_details.ttl_12h_tokens").Int())
+	result.CacheWrite5mTokens = write30m
+	result.CacheWrite1hTokens = write12h
+	result.CacheWriteTokens = write30m + write12h
 	return result
 }
 

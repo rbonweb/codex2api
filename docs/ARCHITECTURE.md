@@ -434,7 +434,9 @@ CREATE TABLE accounts (
     deleted_at TIMESTAMP                 -- 软删除
 );
 
--- 用量日志表
+-- Usage log table. A finished request first enters an in-memory buffer and is written in batches by usage_log_flush_interval_seconds / usage_log_batch_size.
+-- created_at = request completion time (written by the gateway when the log enters the buffer, not the time it is stored), so a row stored later can have an earlier
+-- created_at than rows already stored; extract incrementally by the id cursor (monotonically increasing), not by created_at > last watermark. Request start time ~ created_at - duration_ms.
 CREATE TABLE usage_logs (
     id BIGSERIAL PRIMARY KEY,
     account_id BIGINT REFERENCES accounts(id),
