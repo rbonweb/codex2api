@@ -101,14 +101,15 @@ type Account struct {
 	AgentPrivateKey string
 	AgentTaskID     string
 	// CredentialGeneration fences asynchronous observations and refresh results against a credential change. CredentialFamilyID is stable across AT/RT rotation and is safe to use as a cross-instance lease key (it contains no credential).
-	CredentialGeneration        int64
-	CredentialFamilyID          string
-	Status                      AccountStatus
-	CooldownUtil                time.Time
-	CooldownReason              string // rate_limited / rate_limited_5h / responses_rate_limited / unauthorized / 空
-	usageCooldownPersistMu      sync.Mutex
-	usageCooldownPersistPending bool
-	ErrorMsg                    string
+	CredentialGeneration           int64
+	CredentialFamilyID             string
+	Status                         AccountStatus
+	CooldownUtil                   time.Time
+	CooldownReason                 string // rate_limited / rate_limited_5h / responses_rate_limited / unauthorized / 空
+	usageCooldownPersistMu         sync.Mutex
+	usageCooldownPersistPending    bool
+	usageCooldownClearErrorPending bool
+	ErrorMsg                       string
 
 	// 用量进度（从 Codex 响应头被动解析）
 	UsagePercent7d      float64 // 7d 窗口使用率 0-100+
