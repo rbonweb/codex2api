@@ -242,6 +242,20 @@ API Key 启用多个 RPM/RPD/费用/Token 窗口时，Redis 会通过一次 `MGE
 
 系统设置存储在数据库的 `SystemSettings` 表中，可通过管理后台 `/admin/settings` 实时修改。
 
+### Default country code for Codex Responses requests
+
+By default Codex forwards the top-level `request_country` as the client sent it. If a deployment needs to set a country for requests that omit the field, add a rule to the `default` array under Admin console "Request body rewrite" (JSON). The example below is complete for the case where no rules exist yet; if rules already exist, only append the entry to the array.
+
+```json
+{
+  "default": [
+    { "params": { "request_country": "JP" } }
+  ]
+}
+```
+
+After saving, requests that omit the field carry `"request_country": "JP"`. An explicit `null` or another country code sent by the client wins over this default rule. The example applies to ordinary Codex Responses over HTTP and WebSocket. Image generation, internal probes and the standalone `/v1/responses/compact` skip this rule.
+
 ### Codex 生图设置
 
 管理后台「系统设置 → Codex → 生图设置」可选择生图使用的文本驱动模型。选择后自动保存，对本实例之后构造的生图请求立即生效，重启后从数据库恢复。

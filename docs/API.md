@@ -179,6 +179,8 @@ data: [DONE]
 
 完整的分阶段边界与后续实现顺序见 [Responses 兼容性说明](RESPONSES_COMPATIBILITY.md)。
 
+When a request is forwarded to the Codex upstream, both the HTTP body and every WebSocket `response.create` frame accept a top-level `request_country`. By default an omitted field lets the upstream decide where the request came from, an explicit `null` means the country is unknown and asks the upstream to skip origin inference, and a two-letter uppercase country code (such as `"JP"`) is passed through unchanged. Later frames on the same WebSocket may change or omit the field. See [default country code configuration](CONFIGURATION.md#default-country-code-for-codex-responses-requests).
+
 默认模式保持现有兼容行为。若客户端需要检查已知有损转换，可发送 `X-Codex2API-Strict-Compatibility: true`，或设置 `CODEX_STRICT_RESPONSES_COMPAT=true`。网关按实际选中的原生 Codex 账号检查字段及 schema，无法保留时，尚未提交的 HTTP 请求返回 `400 unsupported_feature` 和字段列表，已提交的 SSE 返回 `response.failed`，WebSocket 返回 `status:400` 错误帧。`background:false/null` 等空操作可通过，`background:true`、非空 `conversation` 和 `store:true` 会拒绝；reasoning、格式别名、服务档位按实际转换语义校验。工具或输出 schema 约束会被清洗改变时同样拒绝。完整范围与限制见 [Responses 兼容性说明](RESPONSES_COMPATIBILITY.md)。
 
 **请求示例:**

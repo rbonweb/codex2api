@@ -469,6 +469,20 @@ func firstResponsesImageGenerationTool(body map[string]any) map[string]any {
 	return nil
 }
 
+// takeResponsesReasoningSummaryDelivery extracts and strips the
+// stream_options.reasoning_summary_delivery the client passed explicitly (known option
+// sequential_cutoff, openai/codex#31306); the other stream_options sub-fields are stripped
+// together with the top-level field (upstream issue #905).
+func takeResponsesReasoningSummaryDelivery(body map[string]any) string {
+	options, ok := body["stream_options"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	delete(body, "stream_options")
+	delivery, _ := options["reasoning_summary_delivery"].(string)
+	return delivery
+}
+
 func moveTopLevelResponsesImageOptions(body map[string]any) bool {
 	toolMap := firstResponsesImageGenerationTool(body)
 	if len(body) == 0 || toolMap == nil {
@@ -1277,6 +1291,9 @@ func isResponsesMessageInputItem(item map[string]any) bool {
 }
 
 func normalizeResponsesInputItemIDs(body map[string]any) bool {
+	if preserveCodexOfficialInputFields(body) {
+		return false
+	}
 	inputItems, ok := body["input"].([]any)
 	if !ok {
 		return false
@@ -1303,6 +1320,9 @@ const responsesInputInternalMetadataField = "internal_chat_message_metadata_pass
 // stripResponsesInputInternalMetadata 只删 input[] 顶层项上的内部元数据字段，
 // 不碰 content/arguments 里恰好同名的用户内容。
 func stripResponsesInputInternalMetadata(body map[string]any) bool {
+	if preserveCodexOfficialInputFields(body) {
+		return false
+	}
 	inputItems, ok := body["input"].([]any)
 	if !ok {
 		return false
@@ -2529,7 +2549,10 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	// Responses Lite 把工具声明搬进 input[] 的 additional_tools 载体项；顶层
 	// tools[] 的清洗必须同样覆盖那里，否则坏 schema 绕过全部修正直达上游。
 	normalizeResponsesAdditionalToolSchemas(body)
-	if shouldAutoInjectResponsesImageGenerationTool(body) {
+	// Official clients supply their own tool declarations. Avoid inventing a
+	// default image tool and its bridge instructions for the preserved shape.
+	// Explicit tools still receive the normal schema and transport handling.
+	if !preserveCodexOfficialInputFields(body) && shouldAutoInjectResponsesImageGenerationTool(body) {
 		ensureResponsesImageGenerationTool(body)
 	}
 	moveTopLevelResponsesImageOptions(body)
@@ -2574,6 +2597,9 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	}
 
 	// 7. 删除 Codex 不支持的字段
+	// stream_options.reasoning_summary_delivery is a known Codex client option
+	// (sequential_cutoff, openai/codex#31306); after stripping it is forwarded as its own sub-field (upstream issue #905).
+	delivery := takeResponsesReasoningSummaryDelivery(body)
 	// 注意：prompt_cache_retention 上游(HTTP 与 WS 路径)均不接受，会返回
 	// 400 Unsupported parameter，因此在此一并剥离，executor / wsrelay 层也各自兜底删除。
 	// 顶层 type 是 Responses WS 事件信封字段(response.create)，native WS ingress 会
@@ -2590,6 +2616,9 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 		"prompt_cache_retention", "safety_identifier", "type",
 	} {
 		delete(body, field)
+	}
+	if delivery != "" {
+		body["stream_options"] = map[string]any{"reasoning_summary_delivery": delivery}
 	}
 	if !opts.preservePreviousResponseID {
 		delete(body, "previous_response_id")
@@ -2808,7 +2837,7 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 				})
 			}
 
-		case "system":
+		case "system", "developer":
 			input = append(input, map[string]any{
 				"type":    "message",
 				"role":    "developer",

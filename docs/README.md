@@ -63,6 +63,10 @@
 
 - [统一 attestation 平台规则与 Live 会话](CODEX_ATTESTATION.md)
 
+### 10. Codex official request format compatibility
+
+- [Pinned account installation IDs, request field preservation and building from source](CODEX_OFFICIAL_REQUESTS.md)
+
 ## 快速开始
 
 1. **新用户**: 先阅读主 README.md，然后参考 [DEPLOYMENT.md](DEPLOYMENT.md) 进行部署
