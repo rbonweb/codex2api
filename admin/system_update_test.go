@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -79,7 +80,7 @@ func TestCompareSystemVersions(t *testing.T) {
 
 func TestValidateSystemUpdateURL(t *testing.T) {
 	allowed := []string{
-		"https://github.com/james-6-23/codex2api/releases/download/v1/codex2api.tar.gz",
+		"https://github.com/rbonweb/codex2api/releases/download/v1/codex2api.tar.gz",
 		"https://release-assets.githubusercontent.com/github-production-release-asset/file",
 		"https://objects.githubusercontent.com/github-production-release-asset/file",
 	}
@@ -90,7 +91,7 @@ func TestValidateSystemUpdateURL(t *testing.T) {
 	}
 
 	blocked := []string{
-		"http://github.com/james-6-23/codex2api/releases/download/v1/codex2api.tar.gz",
+		"http://github.com/rbonweb/codex2api/releases/download/v1/codex2api.tar.gz",
 		"https://example.com/codex2api.tar.gz",
 	}
 	for _, rawURL := range blocked {
@@ -103,7 +104,7 @@ func TestValidateSystemUpdateURL(t *testing.T) {
 func TestSystemUpdaterCheckFindsMatchingAsset(t *testing.T) {
 	client := &fakeSystemReleaseClient{release: &systemGitHubRelease{
 		TagName: "v2.4.4",
-		HTMLURL: "https://github.com/james-6-23/codex2api/releases/tag/v2.4.4",
+		HTMLURL: "https://github.com/rbonweb/codex2api/releases/tag/v2.4.4",
 		Assets: []systemGitHubAsset{
 			{Name: "codex2api_2.4.4_linux_arm64.tar.gz", BrowserDownloadURL: "https://github.com/arm64"},
 			{Name: "codex2api_2.4.4_linux_amd64.tar.gz", BrowserDownloadURL: "https://github.com/amd64"},
@@ -129,6 +130,130 @@ func TestSystemUpdaterCheckFindsMatchingAsset(t *testing.T) {
 	}
 	if info.AssetName != "codex2api_2.4.4_linux_amd64.tar.gz" {
 		t.Fatalf("AssetName = %q", info.AssetName)
+	}
+}
+
+// forkReleaseV3114 mirrors the asset list of https://github.com/rbonweb/codex2api/releases/tag/v3.1.14.
+func forkReleaseV3114() *systemGitHubRelease {
+	const base = "https://github.com/rbonweb/codex2api/releases/download/v3.1.14/"
+	names := []string{
+		"codex2api_3.1.14_darwin_amd64.tar.gz",
+		"codex2api_3.1.14_darwin_arm64.tar.gz",
+		"codex2api_3.1.14_linux_amd64.tar.gz",
+		"codex2api_3.1.14_linux_arm64.tar.gz",
+		"codex2api_3.1.14_windows_amd64.zip",
+		"SHA256SUMS.txt",
+	}
+	release := &systemGitHubRelease{
+		TagName: "v3.1.14",
+		HTMLURL: "https://github.com/rbonweb/codex2api/releases/tag/v3.1.14",
+	}
+	for _, name := range names {
+		release.Assets = append(release.Assets, systemGitHubAsset{Name: name, BrowserDownloadURL: base + name})
+	}
+	return release
+}
+
+func TestSystemUpdateRepoIsThisFork(t *testing.T) {
+	if systemUpdateRepo != "rbonweb/codex2api" {
+		t.Fatalf("systemUpdateRepo = %q, want rbonweb/codex2api", systemUpdateRepo)
+	}
+}
+
+func TestDefaultSystemReleaseClientQueriesForkLatestRelease(t *testing.T) {
+	var gotURL string
+	client := newDefaultSystemReleaseClient()
+	client.apiClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotURL = req.URL.String()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"tag_name":"v3.1.14","assets":[{"name":"SHA256SUMS.txt"}]}`)),
+			Request:    req,
+		}, nil
+	})}
+
+	release, err := client.FetchLatestRelease(context.Background())
+	if err != nil {
+		t.Fatalf("FetchLatestRelease() error: %v", err)
+	}
+	if want := "https://api.github.com/repos/rbonweb/codex2api/releases/latest"; gotURL != want {
+		t.Fatalf("release request URL = %q, want %q", gotURL, want)
+	}
+	if release.TagName != "v3.1.14" {
+		t.Fatalf("TagName = %q", release.TagName)
+	}
+}
+
+func TestSystemUpdaterMatchesForkReleaseAssets(t *testing.T) {
+	release := forkReleaseV3114()
+	tests := []struct {
+		goos, goarch, want string
+	}{
+		{"linux", "amd64", "codex2api_3.1.14_linux_amd64.tar.gz"},
+		{"linux", "arm64", "codex2api_3.1.14_linux_arm64.tar.gz"},
+		{"darwin", "amd64", "codex2api_3.1.14_darwin_amd64.tar.gz"},
+		{"darwin", "arm64", "codex2api_3.1.14_darwin_arm64.tar.gz"},
+		{"windows", "amd64", "codex2api_3.1.14_windows_amd64.zip"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.goos+"_"+tt.goarch, func(t *testing.T) {
+			updater := &systemUpdater{
+				currentVersion: "v3.1.13",
+				client:         &fakeSystemReleaseClient{release: release},
+				goos:           tt.goos,
+				goarch:         tt.goarch,
+			}
+			inspection, err := updater.inspect(context.Background())
+			if err != nil {
+				t.Fatalf("inspect() error: %v", err)
+			}
+			if inspection.info.LatestVersion != "3.1.14" {
+				t.Fatalf("LatestVersion = %q, want 3.1.14", inspection.info.LatestVersion)
+			}
+			if !inspection.info.HasUpdate {
+				t.Fatal("HasUpdate = false, want true for v3.1.13 -> v3.1.14")
+			}
+			if inspection.asset == nil || inspection.asset.Name != tt.want {
+				t.Fatalf("asset = %+v, want %s", inspection.asset, tt.want)
+			}
+			if inspection.checksumAsset == nil || inspection.checksumAsset.Name != "SHA256SUMS.txt" {
+				t.Fatalf("checksumAsset = %+v, want SHA256SUMS.txt", inspection.checksumAsset)
+			}
+			if inspection.info.ReleaseURL != release.HTMLURL {
+				t.Fatalf("ReleaseURL = %q", inspection.info.ReleaseURL)
+			}
+			if err := validateSystemUpdateURL(inspection.asset.BrowserDownloadURL); err != nil {
+				t.Fatalf("asset URL rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestSystemUpdaterForkReleaseVersionComparison(t *testing.T) {
+	for _, tt := range []struct {
+		current string
+		want    bool
+	}{
+		{"v3.1.14", false},
+		{"3.1.14", false},
+		{"v3.1.13", true},
+		{"v3.2.0", false},
+		{"v3.0.9", true},
+	} {
+		updater := &systemUpdater{
+			currentVersion: tt.current,
+			client:         &fakeSystemReleaseClient{release: forkReleaseV3114()},
+			goos:           "linux",
+			goarch:         "amd64",
+		}
+		info, err := updater.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check(%s) error: %v", tt.current, err)
+		}
+		if info.HasUpdate != tt.want {
+			t.Fatalf("current %s: HasUpdate = %v, want %v", tt.current, info.HasUpdate, tt.want)
+		}
 	}
 }
 
@@ -297,12 +422,12 @@ func TestSystemUpdaterPerformUpdateReplacesBinaryAndKeepsBackup(t *testing.T) {
 
 	archive := buildSystemUpdateTarball(t, "codex2api", []byte("new-binary"))
 	archiveHash := sha256.Sum256(archive)
-	archiveURL := "https://github.com/james-6-23/codex2api/releases/download/v2.4.4/codex2api_2.4.4_linux_amd64.tar.gz"
+	archiveURL := "https://github.com/rbonweb/codex2api/releases/download/v2.4.4/codex2api_2.4.4_linux_amd64.tar.gz"
 	restarted := make(chan string, 1)
 	client := &fakeSystemReleaseClient{
 		release: &systemGitHubRelease{
 			TagName: "v2.4.4",
-			HTMLURL: "https://github.com/james-6-23/codex2api/releases/tag/v2.4.4",
+			HTMLURL: "https://github.com/rbonweb/codex2api/releases/tag/v2.4.4",
 			Assets: []systemGitHubAsset{{
 				Name:               "codex2api_2.4.4_linux_amd64.tar.gz",
 				BrowserDownloadURL: archiveURL,
@@ -361,7 +486,7 @@ func TestSystemUpdaterPerformUpdateRejectsChecksumMismatch(t *testing.T) {
 	}
 
 	archive := buildSystemUpdateTarball(t, "codex2api", []byte("new-binary"))
-	archiveURL := "https://github.com/james-6-23/codex2api/releases/download/v2.4.4/codex2api_2.4.4_linux_amd64.tar.gz"
+	archiveURL := "https://github.com/rbonweb/codex2api/releases/download/v2.4.4/codex2api_2.4.4_linux_amd64.tar.gz"
 	client := &fakeSystemReleaseClient{
 		release: &systemGitHubRelease{
 			TagName: "v2.4.4",

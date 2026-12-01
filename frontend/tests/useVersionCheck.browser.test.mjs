@@ -6,8 +6,9 @@ import { chromium } from 'playwright'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const hookPath = fileURLToPath(new URL('../src/hooks/useVersionCheck.ts', import.meta.url))
-const CACHE_KEY = 'codex2api_latest_release'
+const CACHE_KEY = 'codex2api_latest_release_fork'
 const LEGACY_KEY = 'codex2api_latest_version'
+const UPSTREAM_ERA_KEY = 'codex2api_latest_release'
 let browser
 let harnessScript
 
@@ -227,6 +228,19 @@ test('expired release cache survives network failure, removes legacy cache and s
   await settle(page, 1, null, true)
   await waitState(page, { currentVersion: 'v3.0.5', latestVersion: 'v3.0.5', hasUpdate: false })
   assert.equal(await page.evaluate(key => localStorage.getItem(key), LEGACY_KEY), null)
+})
+
+test('a fresh cache left under the pre-fork key is ignored and removed instead of showing an upstream release', async t => {
+  const page = await fixture(t)
+  await page.evaluate(key => localStorage.setItem(key, JSON.stringify({ checkedAt: Date.now(), latest_version: '3.2.9' })), UPSTREAM_ERA_KEY)
+  await page.evaluate(() => window.__unmount())
+  await page.evaluate(() => window.__mount('/dashboard'))
+  assert.deepEqual(await waitRequests(page, 4), ['health', 'update', 'health', 'update'])
+  await settle(page, 2, health('3.1.14'))
+  await settle(page, 3, update('3.1.14'))
+  await waitState(page, { currentVersion: 'v3.1.14', latestVersion: 'v3.1.14', hasUpdate: false })
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), UPSTREAM_ERA_KEY), null)
+  assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).latest_version, CACHE_KEY), '3.1.14')
 })
 
 test('periodic checks retain their interval and remote cache while route refreshes bypass it', async t => {
