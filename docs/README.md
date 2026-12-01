@@ -26,6 +26,10 @@
 - 配置优先级
 - 常见问题
 
+### 3b. PostgreSQL 内存 ([POSTGRES_MEMORY.md](POSTGRES_MEMORY.md))
+- 小内存服务器 / 托管免费套餐的连接池与内存设置
+- 只读诊断 SQL（pg_stat_activity、pg_stat_statements 等）
+
 ### 4. 架构文档 ([ARCHITECTURE.md](ARCHITECTURE.md))
 - 系统架构图
 - 核心组件说明

@@ -125,15 +125,15 @@ Port only what applies to this fork: it is Codex (ChatGPT) only, English only, a
 | `c6836088` | 2026-11-21 15:59 | feat(admin): add multiple daily inspection quiet periods | Adapted. Upstream evaluates the periods in Beijing time (UTC+8); here they are stored and evaluated in UTC and the editor converts to and from the browser time zone. Messages and docs in English. |
 | `3fad4d7c` | 2026-11-21 17:26 | feat(antigravity): complete the account scheduling settings and unify the edit dialog style | Skipped (Antigravity). |
 | `d8e1981f` | 2026-11-21 19:46 | docs(changelog): v3.1.9 | Skipped (upstream release notes). |
-| `cd06612d` | 2026-11-22 15:05 | feat(prompt-filter): record requests and expose task replay APIs | Skipped (borderline). New 8,800-line feature that stores full prompts and responses, with Langfuse export and WorkBuddy-specific replay; needs an explicit decision on privacy and retention before it is taken. |
-| `b506429e` | 2026-11-22 15:05 | feat(admin): add the prompt request replay interface | Skipped (frontend of `cd06612d`). |
+| `cd06612d` | 2026-11-22 15:05 | feat(prompt-filter): record requests and expose task replay APIs | Skipped (owner declined, 2026-12-01). New 8,800-line feature that stores full prompts and responses, with Langfuse export and WorkBuddy-specific replay. |
+| `b506429e` | 2026-11-22 15:05 | feat(admin): add the prompt request replay interface | Skipped (owner declined, 2026-12-01; frontend of `cd06612d`). |
 | `db6f7a2c` | 2026-11-22 17:45 | Fix dropdowns that cannot be scrolled on mobile (all dropdowns) | Adapted (the `APIKeyMultiSelect` part is dropped: that component does not exist in this fork). |
 | `586ead54` | 2026-11-22 18:09 | Fix accidental selection on touch scroll, invite account list jumping back and refresh menu overflow | Taken. |
 | `083d754b` | 2026-11-22 21:35 | Compute dropdown list scroll distance by the wheel event's delta unit | Taken. |
 | `fb03ccd3` | 2026-11-23 10:43 | docs(changelog): v3.2.0 | Skipped (upstream release notes). |
 | `83034d59` | 2026-11-23 12:28 | feat(api-keys): add admin weekly reset with rolling cost exemptions | Taken (error messages in English). |
-| `0e0c6fa4` | 2026-11-23 16:05 | fix(replay): reconstruct WorkBuddy conversations and user turns | Skipped (follow-up of `cd06612d`). |
-| `244fe6f4` | 2026-11-24 01:15 | feat(admin): add API key exclusions for request recording | Skipped (follow-up of `cd06612d`). |
+| `0e0c6fa4` | 2026-11-23 16:05 | fix(replay): reconstruct WorkBuddy conversations and user turns | Skipped (owner declined, 2026-12-01; follow-up of `cd06612d`). |
+| `244fe6f4` | 2026-11-24 01:15 | feat(admin): add API key exclusions for request recording | Skipped (owner declined, 2026-12-01; follow-up of `cd06612d`). |
 | `0894c742` | 2026-11-24 05:42 | Fix OpenAI official price parsing when the model column is wrapped in {"label":...} | Taken. |
 | `6a7f092e` | 2026-11-24 05:48 | Upgrade gorilla/websocket to fix govulncheck (GO-2026-6278) | Taken. |
 | `667e3e0e` | 2026-11-24 23:09 | fix(accounts): export single account CPA JSON as a top-level object | Taken. |

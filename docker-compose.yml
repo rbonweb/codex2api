@@ -30,6 +30,30 @@ services:
   postgres:
     image: postgres:18-alpine
     container_name: codex2api-postgres
+    # Memory settings sized for a small (about 1 GB) server that also runs the app and
+    # Redis. The defaults of the stock image assume a dedicated database host. Every value
+    # can be overridden from .env; see docs/POSTGRES_MEMORY.md for the larger-server values.
+    command:
+      - postgres
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-100}
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-128MB}
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-4MB}
+      - -c
+      - maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-32MB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-512MB}
+      - -c
+      - autovacuum_max_workers=${POSTGRES_AUTOVACUUM_MAX_WORKERS:-2}
+      - -c
+      - max_parallel_workers_per_gather=${POSTGRES_MAX_PARALLEL_WORKERS_PER_GATHER:-0}
+      - -c
+      - max_parallel_maintenance_workers=${POSTGRES_MAX_PARALLEL_MAINTENANCE_WORKERS:-0}
+    # Optional hard ceiling for the whole database container (for example 512m). Left off
+    # because an undersized limit makes the kernel kill PostgreSQL instead of slowing it.
+    # mem_limit: ${POSTGRES_MEM_LIMIT:-512m}
     environment:
       POSTGRES_USER: ${DATABASE_USER:-codex2api}
       POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-codex2api}

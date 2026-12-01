@@ -10029,9 +10029,13 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		if v > 5000 {
 			v = 5000
 		}
-		h.db.SetMaxOpenConns(v)
-		h.pgMaxConns = v
-		log.Printf("设置已更新: pg_max_conns = %d", v)
+		applied := h.db.SetMaxOpenConns(v)
+		h.pgMaxConns = applied
+		if applied != v {
+			log.Printf("设置已更新: pg_max_conns = %d (被连接池上限限制: DATABASE_MAX_OPEN_CONNS 或服务器 max_connections，实际 %d)", v, applied)
+		} else {
+			log.Printf("设置已更新: pg_max_conns = %d", v)
+		}
 	}
 
 	if req.RedisPoolSize != nil {

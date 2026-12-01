@@ -242,6 +242,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 			created_at INTEGER NOT NULL,
 			PRIMARY KEY (api_key_id, rule_id, request_id)
 		);`,
+		`CREATE INDEX IF NOT EXISTS idx_api_key_model_request_ledger_created ON api_key_model_request_ledger(created_at)`,
 		`CREATE TABLE IF NOT EXISTS api_key_scope_unaudited_usage (
 			api_key_id INTEGER NOT NULL, account_id INTEGER NOT NULL, created_at TIMESTAMP NOT NULL,
 			total_tokens INTEGER NOT NULL, user_billed REAL NOT NULL

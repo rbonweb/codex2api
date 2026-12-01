@@ -46,6 +46,11 @@ func (h *Handler) WaitIntelligenceChecks() { h.intelligenceWG.Wait() }
 func (h *Handler) intelligenceTick(ctx context.Context) error {
 	opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	// Disabled and nothing queued or running: skip the three write transactions of a
+	// full tick. A failed probe falls through to the normal path.
+	if idle, err := h.db.IntelligenceChecksIdle(opCtx); err == nil && idle {
+		return nil
+	}
 	if _, err := h.db.ExpireIntelligenceCheckLeases(opCtx, time.Now()); err != nil {
 		return err
 	}

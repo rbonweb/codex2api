@@ -317,9 +317,15 @@ func main() {
 	proxy.SetResponseContextCache(responseContextCache)
 
 	// 4b. 应用数据库连接池设置
+	appliedPgMaxConns := settings.PgMaxConns
 	if settings.PgMaxConns > 0 {
-		db.SetMaxOpenConns(settings.PgMaxConns)
-		log.Printf("%s 连接池: max_conns=%d", cfg.Database.Label(), settings.PgMaxConns)
+		// DATABASE_MAX_OPEN_CONNS and the server's max_connections cap the persisted value.
+		appliedPgMaxConns = db.SetMaxOpenConns(settings.PgMaxConns)
+		if appliedPgMaxConns != settings.PgMaxConns {
+			log.Printf("%s 连接池: max_conns=%d (设置值 %d 被连接池上限限制: DATABASE_MAX_OPEN_CONNS 或服务器 max_connections)", cfg.Database.Label(), appliedPgMaxConns, settings.PgMaxConns)
+		} else {
+			log.Printf("%s 连接池: max_conns=%d", cfg.Database.Label(), appliedPgMaxConns)
+		}
 	}
 	db.SetUsageLogConfig(settings.UsageLogMode, settings.UsageLogBatchSize, settings.UsageLogFlushIntervalSeconds)
 	if overrides, perr := database.ParseModelPricingOverridesJSON(settings.ModelPricingOverrides); perr == nil {
@@ -378,7 +384,7 @@ func main() {
 	rateLimiter := proxy.NewRateLimiter(settings.GlobalRPM)
 	adminHandler := admin.NewHandler(store, db, tc, rateLimiter, cfg.AdminSecret)
 	// 初始化 admin handler 的连接池设置跟踪
-	adminHandler.SetPoolSizes(settings.PgMaxConns, settings.RedisPoolSize)
+	adminHandler.SetPoolSizes(appliedPgMaxConns, settings.RedisPoolSize)
 	store.SetUsageProbeFunc(adminHandler.ProbeUsageSnapshot)
 
 	// 启动后台刷新
@@ -393,6 +399,7 @@ func main() {
 	if !proxy.StartResponseCacheSettingsPoller(backgroundCtx, db) {
 		log.Fatalf("启动响应缓存设置同步失败")
 	}
+	adminHandler.StartAPIKeyModelRequestHistoryCleanup(backgroundCtx)
 	adminHandler.StartAutoResetCredits(backgroundCtx)
 	adminHandler.StartAutoActivate5hWindow(backgroundCtx)
 	adminHandler.StartScheduledConnectionTests(backgroundCtx)
