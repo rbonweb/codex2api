@@ -26,6 +26,10 @@
 - 配置优先级
 - 常见问题
 
+### 3b. PostgreSQL 内存 ([POSTGRES_MEMORY.md](POSTGRES_MEMORY.md))
+- 小内存服务器 / 托管免费套餐的连接池与内存设置
+- 只读诊断 SQL（pg_stat_activity、pg_stat_statements 等）
+
 ### 4. 架构文档 ([ARCHITECTURE.md](ARCHITECTURE.md))
 - 系统架构图
 - 核心组件说明
@@ -62,6 +66,10 @@
 ### 9. Codex 出站证明
 
 - [统一 attestation 平台规则与 Live 会话](CODEX_ATTESTATION.md)
+
+### 10. Codex official request format compatibility
+
+- [Pinned account installation IDs, request field preservation and building from source](CODEX_OFFICIAL_REQUESTS.md)
 
 ## 快速开始
 

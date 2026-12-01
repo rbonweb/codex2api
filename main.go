@@ -57,6 +57,13 @@ func main() {
 		log.Fatalf("加载核心环境配置失败 (请检查 .env 文件): %v", err)
 	}
 	proxy.ConfigureDownstreamKeepaliveFromEnv()
+	if err := proxy.ConfigureCodexIdentityTimeFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex identity UUIDv7 time cutoff: %d (0 = legacy)", proxy.CodexIdentityV2FromUnixMilli())
+	if err := proxy.ValidateCodexInstallationPins(); err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("物理层配置加载成功: port=%d, database=%s, cache=%s, tz=%s", cfg.Port, cfg.Database.Label(), cfg.Cache.Label(), time.Local)
 
 	// 2. 初始化数据库
@@ -118,7 +125,7 @@ func main() {
 			PromptFilterCustomPatterns:        "[]",
 			PromptFilterDisabledPatterns:      "[]",
 			ClientCompatMode:                  proxy.ClientCompatModePreserve,
-			CodexMinCLIVersion:                "0.160.0",
+			CodexMinCLIVersion:                "0.170.0",
 			UsageLogMode:                      database.UsageLogModeFull,
 			UsageLogBatchSize:                 200,
 			UsageLogFlushIntervalSeconds:      5,
@@ -173,7 +180,7 @@ func main() {
 			PromptFilterCustomPatterns:        "[]",
 			PromptFilterDisabledPatterns:      "[]",
 			ClientCompatMode:                  proxy.ClientCompatModePreserve,
-			CodexMinCLIVersion:                "0.160.0",
+			CodexMinCLIVersion:                "0.170.0",
 			UsageLogMode:                      database.UsageLogModeFull,
 			UsageLogBatchSize:                 200,
 			UsageLogFlushIntervalSeconds:      5,
@@ -310,9 +317,15 @@ func main() {
 	proxy.SetResponseContextCache(responseContextCache)
 
 	// 4b. 应用数据库连接池设置
+	appliedPgMaxConns := settings.PgMaxConns
 	if settings.PgMaxConns > 0 {
-		db.SetMaxOpenConns(settings.PgMaxConns)
-		log.Printf("%s 连接池: max_conns=%d", cfg.Database.Label(), settings.PgMaxConns)
+		// DATABASE_MAX_OPEN_CONNS and the server's max_connections cap the persisted value.
+		appliedPgMaxConns = db.SetMaxOpenConns(settings.PgMaxConns)
+		if appliedPgMaxConns != settings.PgMaxConns {
+			log.Printf("%s 连接池: max_conns=%d (设置值 %d 被连接池上限限制: DATABASE_MAX_OPEN_CONNS 或服务器 max_connections)", cfg.Database.Label(), appliedPgMaxConns, settings.PgMaxConns)
+		} else {
+			log.Printf("%s 连接池: max_conns=%d", cfg.Database.Label(), appliedPgMaxConns)
+		}
 	}
 	db.SetUsageLogConfig(settings.UsageLogMode, settings.UsageLogBatchSize, settings.UsageLogFlushIntervalSeconds)
 	if overrides, perr := database.ParseModelPricingOverridesJSON(settings.ModelPricingOverrides); perr == nil {
@@ -371,7 +384,7 @@ func main() {
 	rateLimiter := proxy.NewRateLimiter(settings.GlobalRPM)
 	adminHandler := admin.NewHandler(store, db, tc, rateLimiter, cfg.AdminSecret)
 	// 初始化 admin handler 的连接池设置跟踪
-	adminHandler.SetPoolSizes(settings.PgMaxConns, settings.RedisPoolSize)
+	adminHandler.SetPoolSizes(appliedPgMaxConns, settings.RedisPoolSize)
 	store.SetUsageProbeFunc(adminHandler.ProbeUsageSnapshot)
 
 	// 启动后台刷新
@@ -386,6 +399,7 @@ func main() {
 	if !proxy.StartResponseCacheSettingsPoller(backgroundCtx, db) {
 		log.Fatalf("启动响应缓存设置同步失败")
 	}
+	adminHandler.StartAPIKeyModelRequestHistoryCleanup(backgroundCtx)
 	adminHandler.StartAutoResetCredits(backgroundCtx)
 	adminHandler.StartAutoActivate5hWindow(backgroundCtx)
 	adminHandler.StartScheduledConnectionTests(backgroundCtx)
@@ -631,11 +645,12 @@ func main() {
 			return
 		}
 		c.JSON(200, gin.H{
-			"status":          "ok",
-			"build_version":   version.Current(),
-			"available":       available,
-			"total":           total,
-			"counts_complete": countsComplete,
+			"status":                         "ok",
+			"build_version":                  version.Current(),
+			"codex_identity_v2_from_unix_ms": proxy.CodexIdentityV2FromUnixMilli(),
+			"available":                      available,
+			"total":                          total,
+			"counts_complete":                countsComplete,
 		})
 	})
 

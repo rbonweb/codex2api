@@ -740,7 +740,14 @@ func ApplyWhamUsage(store *auth.Store, account *auth.Account, usage *WhamUsage) 
 
 	// premium 5h 限流标记
 	if usageApplied && result.Used5hHeaders && account.IsPremium5hPlan() && result.HasUsage5h && result.UsagePct5h >= 100 && !account.SkipsUsageWindowLimits() {
-		if store != nil {
+		// The reset time is known and already in the past: this 100% snapshot
+		// belongs to the previous, already renewed window, so it must not
+		// re-arm the 5h cooldown (that would lock a recovered account for
+		// another 5 hours). When the reset time is missing, the original
+		// fallback stays (markPremium5hRateLimited arms now+5h internally).
+		if !result.Reset5hAt.IsZero() && !result.Reset5hAt.After(observedAt) {
+			// Expired reset: skip the cooldown marking, apply no penalty.
+		} else if store != nil {
 			result.Premium5hRateLimited = store.MarkPremium5hRateLimitedAt(account, result.Reset5hAt, observedAt)
 		} else {
 			result.Premium5hRateLimited = true

@@ -328,7 +328,7 @@ Each successful budget change receives a read-only generation and is polled by e
 | --- | --- |
 | `POST /v1/responses` | Responses endpoint over HTTP and WebSocket, plus `/v1/responses/compact` and `/v1/responses/input_tokens` |
 | `POST /v1/chat/completions` | Chat Completions style endpoint |
-| `POST /v1/images/generations` | OpenAI Images generation endpoint (gpt-image-2 / gpt-image-2.5 via Codex) |
+| `POST /v1/images/generations` | OpenAI Images generation endpoint (gpt-image-2 / gpt-image-2.5 / gpt-image-2.6 via Codex) |
 | `POST /v1/images/edits` | OpenAI Images edit endpoint |
 | `POST /v1/images/jobs` | Asynchronous image jobs: create, poll status and results; see [API.md](docs/API.md) |
 | `GET /v1/models` | List available models (includes gpt-6-astra/sol/luna, gpt-5.6-sol/terra/luna, gpt-5.5, gpt-5.3-codex-spark, gpt-image-2, etc.) |

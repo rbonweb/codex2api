@@ -1,6 +1,9 @@
 package database
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 const longContextThreshold = 272000
 
@@ -36,6 +39,9 @@ type ModelPricing struct {
 	// 大于 0 时 ultrafast 请求按 standard 价乘此倍率计费,不走 Fast 的 2× 与
 	// priority 价;为 0 的模型 ultrafast 继续跟随 Fast 策略。不参与价格覆盖。
 	UltrafastMultiplier float64
+	// UltrafastMultiplierAfter is the Ultrafast multiplier after the promo period ends; 0 means
+	// there is no time switch (UltrafastMultiplier always applies). It switches automatically by billing time.
+	UltrafastMultiplierAfter float64
 }
 
 type modelPricingRule struct {
@@ -63,6 +69,14 @@ type CostBreakdown struct {
 	LongContext                  bool    `json:"long_context"`
 	LongContextThreshold         int     `json:"long_context_threshold"`
 }
+
+// ultrafastPromoCutoff is the switch point of the Ultrafast promo multiplier: 2027-03-01 00:00
+// Pacific time (North America is on PST then, which is 08:00 UTC). Before it UltrafastMultiplier
+// (3x) applies; after it the multiplier switches to UltrafastMultiplierAfter (6x).
+var ultrafastPromoCutoff = time.Date(2027, 3, 1, 8, 0, 0, 0, time.UTC)
+
+// ultrafastNow returns the current billing time; tests may replace it. Production code must not assign it.
+var ultrafastNow = time.Now
 
 var (
 	defaultModelPricing = &ModelPricing{InputPricePerMToken: 1.0, OutputPricePerMToken: 2.0}
@@ -100,6 +114,38 @@ var (
 			LongInputPricePerMToken:     2.0,
 			LongOutputPricePerMToken:    7.5,
 			LongCacheReadPricePerMToken: 0.1,
+		}},
+		// gpt-6.2-sol official price (developers.openai.com/api/docs/models/gpt-6.2-sol):
+		// $2/$10, cache read $0.10, cache write $2.50 (30 minutes) / $5 (12 hours);
+		// above 272K input/cache 2x ($4/$0.20), output 1.5x ($15), fast tier 2x,
+		// Ultrafast promo period 3x (until 2027-02-28), then 6x (switches automatically by billing time).
+		{model: "gpt-6.2-sol", pricing: ModelPricing{
+			InputPricePerMToken:         2.0,
+			OutputPricePerMToken:        10.0,
+			CacheReadPricePerMToken:     0.1,
+			CacheWrite5mPricePerMToken:  2.5,
+			CacheWrite1hPricePerMToken:  5.0,
+			LongInputPricePerMToken:     4.0,
+			LongOutputPricePerMToken:    15.0,
+			LongCacheReadPricePerMToken: 0.2,
+			UltrafastMultiplier:         3.0,
+			UltrafastMultiplierAfter:    6.0,
+		}},
+		// gpt-6.2-astra official price (developers.openai.com/api/docs/models/gpt-6.2-astra):
+		// $8/$40, cache read $0.40, cache write $10 (30 minutes) / $20 (12 hours);
+		// above 272K input/cache 2x ($16/$0.80), output 1.5x ($60), fast tier 2x,
+		// Ultrafast promo period 3x (until 2027-02-28), then 6x (switches automatically by billing time).
+		{model: "gpt-6.2-astra", pricing: ModelPricing{
+			InputPricePerMToken:         8.0,
+			OutputPricePerMToken:        40.0,
+			CacheReadPricePerMToken:     0.4,
+			CacheWrite5mPricePerMToken:  10.0,
+			CacheWrite1hPricePerMToken:  20.0,
+			LongInputPricePerMToken:     16.0,
+			LongOutputPricePerMToken:    60.0,
+			LongCacheReadPricePerMToken: 0.8,
+			UltrafastMultiplier:         3.0,
+			UltrafastMultiplierAfter:    6.0,
 		}},
 		{model: "gpt-6-luna", pricing: ModelPricing{
 			InputPricePerMToken:         0.1,
@@ -339,10 +385,38 @@ func CalculateCostBreakdown(inputTokens, outputTokens, cachedTokens int, model s
 	return CalculateCostBreakdownWithCacheWrites(inputTokens, outputTokens, cachedTokens, 0, 0, model, serviceTier)
 }
 
+// resolveUltrafastMultiplier returns the Ultrafast tier multiplier for the billing time: the
+// promo period uses UltrafastMultiplier (for example 3x); after ultrafastPromoCutoff, and when
+// UltrafastMultiplierAfter is configured, it switches to that value (for example 6x).
+func resolveUltrafastMultiplier(pricing *ModelPricing) float64 {
+	return resolveUltrafastMultiplierAt(pricing, ultrafastNow())
+}
+
+// resolveUltrafastMultiplierAt returns the Ultrafast multiplier for the given billing time: the
+// promo period uses UltrafastMultiplier (for example 3x); after ultrafastPromoCutoff, and when
+// UltrafastMultiplierAfter is configured, it switches to that value (for example 6x).
+func resolveUltrafastMultiplierAt(pricing *ModelPricing, at time.Time) float64 {
+	if pricing.UltrafastMultiplierAfter > 0 && at.After(ultrafastPromoCutoff) {
+		return pricing.UltrafastMultiplierAfter
+	}
+	return pricing.UltrafastMultiplier
+}
+
 // CalculateCostBreakdownWithCacheWrites 在 CalculateCostBreakdown 的基础上计入
 // 提示缓存写入（5 分钟 / 1 小时）。inputTokens 是总输入（未缓存 + 缓存命中 + 缓存写入），
 // 写入价缺省按输入价的 1.25 倍 / 2 倍。
 func CalculateCostBreakdownWithCacheWrites(inputTokens, outputTokens, cachedTokens, cacheWrite5mTokens, cacheWrite1hTokens int, model string, serviceTier string) CostBreakdown {
+	return CalculateCostBreakdownWithCacheWritesAt(inputTokens, outputTokens, cachedTokens, cacheWrite5mTokens, cacheWrite1hTokens, model, serviceTier, time.Time{})
+}
+
+// CalculateCostBreakdownWithCacheWritesAt is the same as CalculateCostBreakdownWithCacheWrites,
+// but resolves the Ultrafast multiplier at the billing time given by at: historical logs should
+// pass their recorded billing time so totals do not drift when recomputed on the current clock
+// after the promo period ends; a zero at uses the current time.
+func CalculateCostBreakdownWithCacheWritesAt(inputTokens, outputTokens, cachedTokens, cacheWrite5mTokens, cacheWrite1hTokens int, model string, serviceTier string, at time.Time) CostBreakdown {
+	if at.IsZero() {
+		at = ultrafastNow()
+	}
 	pricing := GetModelPricing(model)
 	if GPTImage25BillingModel(model) != "" {
 		return imageTokenCostBreakdown(inputTokens, outputTokens, cachedTokens, 0, 0, 0, pricing)
@@ -369,7 +443,7 @@ func CalculateCostBreakdownWithCacheWrites(inputTokens, outputTokens, cachedToke
 
 	tierMultiplier := serviceTierCostMultiplier(serviceTier)
 	if normalizeServiceTier(serviceTier) == "ultrafast" && pricing.UltrafastMultiplier > 0 {
-		tierMultiplier = pricing.UltrafastMultiplier
+		tierMultiplier = resolveUltrafastMultiplierAt(pricing, at)
 	} else if usePriorityPricing(serviceTier, pricing) {
 		tierMultiplier = 1
 		if isLong && pricing.LongInputPricePerMTokenPriority > 0 {
@@ -473,6 +547,10 @@ func normalizeCodexBillingModel(model string) (string, bool) {
 		return "gpt-6.1-sol", true
 	case strings.HasPrefix(compact, "gpt-6.1-terra") || strings.HasPrefix(compact, "gpt6.1-terra"):
 		return "gpt-6.1-terra", true
+	case strings.HasPrefix(compact, "gpt-6.2-sol") || strings.HasPrefix(compact, "gpt6.2-sol"):
+		return "gpt-6.2-sol", true
+	case strings.HasPrefix(compact, "gpt-6.2-astra") || strings.HasPrefix(compact, "gpt6.2-astra"):
+		return "gpt-6.2-astra", true
 	case strings.HasPrefix(compact, "gpt-6-luna") || strings.HasPrefix(compact, "gpt6-luna"):
 		return "gpt-6-luna", true
 	// 未知 gpt-6 变体按 astra 兜底，避免掉进 $1/$2 的默认价严重低估。

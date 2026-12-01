@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/codex2api/internal/openaiidentity"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
@@ -198,6 +201,7 @@ type sqlExecer interface {
 type DB struct {
 	conn              *sql.DB
 	driver            string
+	poolCfg           PostgresPoolConfig // PostgreSQL only; see postgres_pool.go
 	authCacheScope    string
 	runtimeCacheScope string
 
@@ -255,8 +259,8 @@ const (
 	maxUsageLogFlushIntervalSeconds     = 300
 
 	postgresMaxBindParams       = 65535
-	usageLogInsertColumnCount   = 70
-	maxUsageLogInsertRowsPerSQL = 900 // 70 cols * 900 = 63000 < 65535 PG bind limit
+	usageLogInsertColumnCount   = 71
+	maxUsageLogInsertRowsPerSQL = 900 // 71 cols * 900 = 63900 < 65535 PG bind limit
 
 	// usageLogBufferHardLimit 内存缓冲的硬上限。PG 长时间不可用时（维护、主从切换、
 	// 磁盘写满）失败批次会一直被放回缓冲区，没有上限的话内存一路涨到 OOM——那会把
@@ -372,6 +376,8 @@ type usageLogEntry struct {
 	UpstreamErrorKind      string
 	ErrorMessage           string
 	PromptPolicyIncidentID string
+	// CreatedAt is the moment the request completed and entered the buffer; it is stored as created_at.
+	CreatedAt time.Time
 }
 
 // New 创建数据库连接并自动建表。
@@ -394,7 +400,15 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 	}
 	sqliteSingleConn := driver == "sqlite" && strings.TrimSpace(dsn) == ":memory:"
 
-	conn, err := sql.Open(driverName, dsn)
+	var poolCfg PostgresPoolConfig
+	var conn *sql.DB
+	var err error
+	if driver == "sqlite" {
+		conn, err = sql.Open(driverName, dsn)
+	} else {
+		poolCfg = LoadPostgresPoolConfig(os.Getenv, log.Printf)
+		conn, err = openPostgresPool(dsn, poolCfg)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("连接数据库失败: %w", err)
 	}
@@ -408,11 +422,15 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 			applySQLiteConnLimits(conn, defaultSQLiteMaxOpenConns)
 		}
 	} else {
-		// 高并发场景：大量 RT 刷新 + 前端查询 + 使用日志写入 并行
-		conn.SetMaxOpenConns(100)                 // 增加最大打开连接数以处理更高并发
-		conn.SetMaxIdleConns(50)                  // 增加空闲连接数以保持热连接
-		conn.SetConnMaxLifetime(60 * time.Minute) // 增加连接最大生存时间
-		conn.SetConnMaxIdleTime(30 * time.Minute) // 增加空闲连接最大闲置时间
+		// Every PostgreSQL connection is a server process holding its own memory, so
+		// the pool is bounded and idle connections are released quickly. The size is
+		// raised or lowered later by the persisted pg_max_conns setting, never above
+		// the DATABASE_MAX_OPEN_CONNS ceiling when that is set.
+		open := poolCfg.clampOpen(poolCfg.MaxOpen)
+		conn.SetMaxOpenConns(open)
+		conn.SetMaxIdleConns(poolCfg.idleFor(open))
+		conn.SetConnMaxLifetime(poolCfg.ConnMaxLifetime)
+		conn.SetConnMaxIdleTime(poolCfg.ConnMaxIdleTime)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -421,11 +439,20 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 	if err := conn.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("数据库连接测试失败: %w", err)
 	}
+	if driver != "sqlite" {
+		// Bound the pool by what the server can serve (small managed plans offer few
+		// connections), then re-apply the sizes with the final ceiling.
+		poolCfg = poolCfg.adaptToServer(ctx, conn, log.Printf)
+		open := poolCfg.clampOpen(poolCfg.MaxOpen)
+		conn.SetMaxOpenConns(open)
+		conn.SetMaxIdleConns(poolCfg.idleFor(open))
+	}
 
 	backgroundTaskCtx, backgroundTaskCancel := context.WithCancel(context.Background())
 	db := &DB{
 		conn:                 conn,
 		driver:               driver,
+		poolCfg:              poolCfg,
 		logStop:              make(chan struct{}),
 		logFlushNotify:       make(chan struct{}, 1),
 		sqliteSingleConn:     sqliteSingleConn,
@@ -506,6 +533,9 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 			backgroundTaskCancel()
 			_ = conn.Close()
 			return nil, fmt.Errorf("initialize image asset retention: %w", err)
+		}
+		if err := db.ensureAPIKeyWeeklyResetSchema(ctx); err != nil {
+			return nil, fmt.Errorf("initialize API key weekly resets: %w", err)
 		}
 	}
 	if err := db.ensureProxyRiskScoringTables(ctx); err != nil {
@@ -1112,6 +1142,10 @@ func (db *DB) migrate(ctx context.Context) error {
 		return db.migrateSQLite(ctx)
 	}
 	query := codexClientVersionCacheSchema + `;
+	CREATE TABLE IF NOT EXISTS key_usage_account_permissions (key_id BIGINT PRIMARY KEY, view_enabled BOOLEAN NOT NULL DEFAULT FALSE, reset_enabled BOOLEAN NOT NULL DEFAULT FALSE);
+	CREATE TABLE IF NOT EXISTS key_usage_reset_attempts (request_id TEXT PRIMARY KEY, key_id BIGINT NOT NULL, account_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+	CREATE TABLE IF NOT EXISTS key_usage_reset_leases (scope TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at BIGINT NOT NULL);
+	CREATE TABLE IF NOT EXISTS key_usage_reset_cooldowns (scope TEXT PRIMARY KEY, expires_at BIGINT NOT NULL);
 	CREATE TABLE IF NOT EXISTS accounts (
 		id            SERIAL PRIMARY KEY,
 		name          VARCHAR(255) DEFAULT '',
@@ -1391,6 +1425,13 @@ func (db *DB) migrate(ctx context.Context) error {
 		created_at BIGINT NOT NULL,
 		PRIMARY KEY (api_key_id, rule_id, request_id)
 	);
+	CREATE INDEX IF NOT EXISTS idx_api_key_model_request_ledger_created ON api_key_model_request_ledger(created_at);
+	CREATE TABLE IF NOT EXISTS api_key_scope_unaudited_usage (
+		api_key_id INTEGER NOT NULL, account_id INTEGER NOT NULL, created_at TIMESTAMPTZ NOT NULL,
+		total_tokens INTEGER NOT NULL, user_billed DOUBLE PRECISION NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_scope_unaudited_key_time ON api_key_scope_unaudited_usage(api_key_id, created_at);
+	CREATE INDEX IF NOT EXISTS idx_scope_unaudited_time ON api_key_scope_unaudited_usage(created_at);
 	CREATE TABLE IF NOT EXISTS api_key_scope_counters (
 		api_key_id BIGINT NOT NULL,
 		scope_type VARCHAR(16) NOT NULL,
@@ -1448,6 +1489,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS usage_probe_concurrency INT DEFAULT 16;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS usage_probe_responses_fallback_enabled BOOLEAN DEFAULT TRUE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS recovery_probe_interval_minutes INT DEFAULT 30;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS background_quiet_hours TEXT DEFAULT '[]';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS scheduler_mode VARCHAR(20) DEFAULT 'round_robin';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS affinity_mode VARCHAR(16) DEFAULT 'bounded';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS session_affinity_spread BOOLEAN DEFAULT FALSE;
@@ -1489,8 +1531,8 @@ func (db *DB) migrate(ctx context.Context) error {
 	SET test_model = 'gpt-5.5'
 	WHERE LOWER(COALESCE(test_model, '')) IN ('gpt-5.4', 'gpt-5.4-mini');
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS client_compat_mode VARCHAR(20) DEFAULT 'preserve';
-	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_min_cli_version VARCHAR(32) DEFAULT '0.160.0';
-	ALTER TABLE system_settings ALTER COLUMN codex_min_cli_version SET DEFAULT '0.160.0';
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_min_cli_version VARCHAR(32) DEFAULT '0.170.0';
+	ALTER TABLE system_settings ALTER COLUMN codex_min_cli_version SET DEFAULT '0.170.0';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_user_agent_config TEXT DEFAULT '{}';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_telemetry_enabled BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_turn_state_template_cache_enabled BOOLEAN DEFAULT FALSE;
@@ -2388,6 +2430,7 @@ type SystemSettings struct {
 	CodexModelMapping                  string // JSON: {"requested_codex_model": "upstream_codex_model", ...}
 	PayloadRules                       string // JSON: 请求体重写规则（default/override/append/filter 等规则组）
 	ReasoningEffortModels              string // JSON: [{"model":"gpt-5.5","effort":"xhigh"}, ...]
+	BackgroundQuietHours               string
 	BackgroundRefreshIntervalMinutes   int
 	UsageProbeMaxAgeMinutes            int
 	UsageProbeConcurrency              int
@@ -2668,7 +2711,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(prompt_filter_review_timeout_seconds, 10),
 		       COALESCE(prompt_filter_review_fail_closed, true),
 		       COALESCE(client_compat_mode, 'preserve'),
-		       COALESCE(codex_min_cli_version, '0.160.0'),
+		       COALESCE(codex_min_cli_version, '0.170.0'),
 		       COALESCE(codex_user_agent_config, '{}'),
 		       COALESCE(usage_log_mode, 'full'),
 		       COALESCE(usage_log_batch_size, 200),
@@ -2742,7 +2785,8 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(codex_oauth_keepalive_enabled, false),
 		       COALESCE(codex_telemetry_timing_debug, false),
 		       COALESCE(auto_reset_credits_on_exhaustion_enabled, false),
-		       COALESCE(codex_ws_downstream_keepalive_slots, 8)
+		       COALESCE(codex_ws_downstream_keepalive_slots, 8),
+		       COALESCE(background_quiet_hours, '[]')
 			FROM system_settings WHERE id = 1
 		`).Scan(
 		&s.SiteName, &s.SiteLogo,
@@ -2829,7 +2873,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.CodexOAuthKeepaliveEnabled,
 		&s.CodexTelemetryTimingDebug,
 		&s.AutoResetCreditsOnExhaustionEnabled,
-		&s.CodexWSDownstreamKeepaliveSlots,
+		&s.CodexWSDownstreamKeepaliveSlots, &s.BackgroundQuietHours,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -3002,6 +3046,10 @@ func (db *DB) UpdateSystemSettings(ctx context.Context, s *SystemSettings) error
 // updateSystemSettingsWithExecer 执行全局设置 upsert。它不关心调用方是
 // *sql.DB 还是 *sql.Tx，由调用方决定是否与其他写入共享事务。
 func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsExecer, s *SystemSettings) error {
+	quietHours, quietErr := NormalizeBackgroundQuietHours(s.BackgroundQuietHours)
+	if quietErr != nil {
+		return quietErr
+	}
 	reasoningEffortModels := strings.TrimSpace(s.ReasoningEffortModels)
 	if reasoningEffortModels == "" {
 		reasoningEffortModels = "[]"
@@ -3106,9 +3154,9 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					codex_oauth_keepalive_enabled,
 					codex_telemetry_timing_debug,
 					auto_reset_credits_on_exhaustion_enabled,
-					codex_ws_downstream_keepalive_slots
+					codex_ws_downstream_keepalive_slots, background_quiet_hours
 					)
-						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $129)
+						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $129, $130)
 				ON CONFLICT (id) DO UPDATE SET
 				site_name               = EXCLUDED.site_name,
 				site_logo               = EXCLUDED.site_logo,
@@ -3233,7 +3281,8 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					codex_oauth_keepalive_enabled = EXCLUDED.codex_oauth_keepalive_enabled,
 					codex_telemetry_timing_debug = EXCLUDED.codex_telemetry_timing_debug,
 					auto_reset_credits_on_exhaustion_enabled = EXCLUDED.auto_reset_credits_on_exhaustion_enabled,
-					codex_ws_downstream_keepalive_slots = EXCLUDED.codex_ws_downstream_keepalive_slots
+					codex_ws_downstream_keepalive_slots = EXCLUDED.codex_ws_downstream_keepalive_slots,
+					background_quiet_hours = EXCLUDED.background_quiet_hours
 			`, NormalizeSiteName(s.SiteName), strings.TrimSpace(s.SiteLogo),
 		s.MaxConcurrency, s.GlobalRPM, s.TestModel, testContent, s.TestConcurrency, s.ProxyURL, s.PgMaxConns, s.RedisPoolSize,
 		s.AutoCleanUnauthorized, s.AutoCleanRateLimited, s.AdminSecret, s.AutoCleanFullUsage, s.ProxyPoolEnabled,
@@ -3291,7 +3340,7 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 		s.CodexTelemetryTimingDebug,
 		s.AutoResetCreditsOnExhaustionEnabled,
 		s.PreservePromptFilterCustomPatterns,
-		s.PreservePromptFilterReviewAPIKey, NormalizeCodexWSDownstreamKeepaliveSlots(s.CodexWSDownstreamKeepaliveSlots))
+		s.PreservePromptFilterReviewAPIKey, NormalizeCodexWSDownstreamKeepaliveSlots(s.CodexWSDownstreamKeepaliveSlots), quietHours)
 	return err
 }
 
@@ -3544,6 +3593,12 @@ func (db *DB) DeleteAPIKey(ctx context.Context, id int64) error {
 		}
 		// scope 累计计数器没有外键约束，删 Key 时顺带清掉，避免留下永远不会再被读到的孤行。
 		if _, err := tx.ExecContext(ctx, `DELETE FROM api_key_scope_counters WHERE api_key_id = $1`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM api_key_weekly_reset_usage WHERE api_key_id = $1`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM api_key_weekly_resets WHERE api_key_id = $1`, id); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -4402,8 +4457,19 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 
 	// User image fees are independent of upstream token cost.
 	userBilled := UsageLogUserBilledCost(log)
-	if !storeUsageLog && (log.APIKeyID <= 0 || userBilled <= 0 || log.StatusCode == 499) {
+	// Account-scoped request and token limits also count zero-cost events.
+	if !storeUsageLog && (log.APIKeyID <= 0 || (log.AccountID <= 0 && userBilled <= 0) || log.StatusCode == 499) {
 		return nil
+	}
+
+	// A log waits in the buffer for one flush interval (default 5 seconds, at most 300 seconds)
+	// before it is stored. If created_at were left to the column default NOW(), it would record
+	// the flush time: requests of one batch would be squeezed into the same second, and a request
+	// that finished before the top of the hour could be counted in the next hour (upstream issue #857).
+	// So the time is fixed when the request completes and written explicitly on insert.
+	createdAt := log.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now()
 	}
 
 	db.logMu.Lock()
@@ -4477,6 +4543,7 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 		UpstreamErrorKind:      clampUsageLogText(log.UpstreamErrorKind, usageLogShortTextMaxLen),
 		ErrorMessage:           log.ErrorMessage,
 		PromptPolicyIncidentID: clampUsageLogText(log.PromptPolicyIncidentID, usageLogShortTextMaxLen),
+		CreatedAt:              createdAt,
 	})
 	db.trimUsageLogBufferLocked()
 	bufLen := len(db.logBuf)
@@ -4564,6 +4631,8 @@ type UsageLogInput struct {
 	UpstreamErrorKind      string
 	ErrorMessage           string
 	PromptPolicyIncidentID string
+	// CreatedAt is the request completion time written to usage_logs.created_at; a zero value takes the time InsertUsageLog was called.
+	CreatedAt time.Time
 }
 
 func (l *UsageLog) populateBillingBreakdown() {
@@ -4575,7 +4644,7 @@ func (l *UsageLog) populateBillingBreakdown() {
 	if billingServiceTier == "" {
 		billingServiceTier = l.ServiceTier
 	}
-	breakdown := UsageLogCostBreakdown(&UsageLogInput{Model: billingModel, DaybreakProgram: l.DaybreakProgram, BillingServiceTier: billingServiceTier, InputTokens: l.InputTokens, OutputTokens: l.OutputTokens, CachedTokens: l.CachedTokens, CacheWrite5mTokens: l.CacheWrite5mTokens, CacheWrite1hTokens: l.CacheWrite1hTokens, ImageInputTokens: l.ImageInputTokens, ImageOutputTokens: l.ImageOutputTokens, CachedImageInputTokens: l.CachedImageInputTokens})
+	breakdown := UsageLogCostBreakdown(&UsageLogInput{Model: billingModel, DaybreakProgram: l.DaybreakProgram, BillingServiceTier: billingServiceTier, InputTokens: l.InputTokens, OutputTokens: l.OutputTokens, CachedTokens: l.CachedTokens, CacheWrite5mTokens: l.CacheWrite5mTokens, CacheWrite1hTokens: l.CacheWrite1hTokens, ImageInputTokens: l.ImageInputTokens, ImageOutputTokens: l.ImageOutputTokens, CachedImageInputTokens: l.CachedImageInputTokens, CreatedAt: l.CreatedAt})
 	l.ImageInputCost, l.ImageCacheReadCost = breakdown.ImageInputCost, breakdown.ImageCacheReadCost
 	l.ImageInputPrice, l.CachedImageInputPrice = breakdown.ImageInputPricePerMToken, breakdown.CacheReadImagePricePerMToken
 	l.InputCost = breakdown.InputCost
@@ -4879,8 +4948,8 @@ func (db *DB) insertSQLiteUsageLogBatch(ctx context.Context, batch []usageLogEnt
 				  requested_service_tier, actual_service_tier, billing_service_tier,
 				  api_key_id, api_key_name, api_key_masked, image_count, image_width, image_height, image_bytes, image_format, image_size, account_billed, user_billed,
 				  is_retry_attempt, attempt_index, upstream_error_kind, error_message, via_websocket,
-				  client_user_agent, upstream_user_agent, user_agent_overridden, turn_state_overridden, turn_state_rewrite_note, internal_reason, parent_request_id, prompt_policy_incident_id, request_id, upstream_request_id, upstream_proxy_id, upstream_proxy_name, injected_turn_state, upstream_turn_state, user_billing_mode, image_unit_price, billed_image_count, daybreak_program)
-				 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70)`)
+				  client_user_agent, upstream_user_agent, user_agent_overridden, turn_state_overridden, turn_state_rewrite_note, internal_reason, parent_request_id, prompt_policy_incident_id, request_id, upstream_request_id, upstream_proxy_id, upstream_proxy_name, injected_turn_state, upstream_turn_state, user_billing_mode, image_unit_price, billed_image_count, daybreak_program, created_at)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71)`)
 		if err != nil {
 			return fmt.Errorf("准备语句: %w", err)
 		}
@@ -4892,7 +4961,7 @@ func (db *DB) insertSQLiteUsageLogBatch(ctx context.Context, batch []usageLogEnt
 				e.RequestedServiceTier, e.ActualServiceTier, e.BillingServiceTier,
 				e.APIKeyID, e.APIKeyName, e.APIKeyMasked, e.ImageCount, e.ImageWidth, e.ImageHeight, e.ImageBytes, e.ImageFormat, e.ImageSize, e.AccountBilled, e.UserBilled,
 				e.IsRetryAttempt, e.AttemptIndex, e.UpstreamErrorKind, e.ErrorMessage, e.ViaWebsocket,
-				e.ClientUserAgent, e.UpstreamUserAgent, e.UserAgentOverridden, e.TurnStateOverridden, e.TurnStateRewriteNote, e.InternalReason, e.ParentRequestID, nullablePromptPolicyIncidentID(e.PromptPolicyIncidentID), e.RequestID, e.UpstreamRequestID, e.UpstreamProxyID, e.UpstreamProxyName, e.InjectedTurnState, e.UpstreamTurnState, e.UserBillingMode, e.ImageUnitPrice, e.BilledImageCount, e.DaybreakProgram)
+				e.ClientUserAgent, e.UpstreamUserAgent, e.UserAgentOverridden, e.TurnStateOverridden, e.TurnStateRewriteNote, e.InternalReason, e.ParentRequestID, nullablePromptPolicyIncidentID(e.PromptPolicyIncidentID), e.RequestID, e.UpstreamRequestID, e.UpstreamProxyID, e.UpstreamProxyName, e.InjectedTurnState, e.UpstreamTurnState, e.UserBillingMode, e.ImageUnitPrice, e.BilledImageCount, e.DaybreakProgram, db.usageLogCreatedAtArg(e.CreatedAt))
 			if err != nil {
 				return fmt.Errorf("执行插入: %w", err)
 			}
@@ -4904,6 +4973,9 @@ func (db *DB) insertSQLiteUsageLogBatch(ctx context.Context, batch []usageLogEnt
 		}
 	}
 
+	if err := db.recordUnauditedScopeUsage(ctx, tx, batch); err != nil {
+		return fmt.Errorf("record unaudited scope usage: %w", err)
+	}
 	if err := db.applyAPIKeyScopeCountersWithExec(ctx, tx, batch); err != nil {
 		return fmt.Errorf("更新 scope 累计额度: %w", err)
 	}
@@ -4957,6 +5029,9 @@ func (db *DB) batchInsertLogs(ctx context.Context, batch []usageLogEntry) error 
 		}
 		insertedIDs = append(insertedIDs, ids...)
 	}
+	if err := db.recordUnauditedScopeUsage(ctx, tx, batch); err != nil {
+		return fmt.Errorf("record unaudited scope usage: %w", err)
+	}
 	if err := db.applyAPIKeyScopeCountersWithExec(ctx, tx, batch); err != nil {
 		return fmt.Errorf("更新 scope 累计额度: %w", err)
 	}
@@ -4997,7 +5072,7 @@ func (db *DB) batchInsertLogsChunk(ctx context.Context, tx *sql.Tx, batch []usag
 			e.RequestedServiceTier, e.ActualServiceTier, e.BillingServiceTier,
 			e.APIKeyID, e.APIKeyName, e.APIKeyMasked, e.ImageCount, e.ImageWidth, e.ImageHeight, e.ImageBytes, e.ImageFormat, e.ImageSize, e.AccountBilled, e.UserBilled,
 			e.IsRetryAttempt, e.AttemptIndex, e.UpstreamErrorKind, e.ErrorMessage, e.ViaWebsocket,
-			e.ClientUserAgent, e.UpstreamUserAgent, e.UserAgentOverridden, e.TurnStateOverridden, e.TurnStateRewriteNote, e.InternalReason, e.ParentRequestID, nullablePromptPolicyIncidentID(e.PromptPolicyIncidentID), e.RequestID, e.UpstreamRequestID, e.UpstreamProxyID, e.UpstreamProxyName, e.InjectedTurnState, e.UpstreamTurnState, e.UserBillingMode, e.ImageUnitPrice, e.BilledImageCount, e.DaybreakProgram)
+			e.ClientUserAgent, e.UpstreamUserAgent, e.UserAgentOverridden, e.TurnStateOverridden, e.TurnStateRewriteNote, e.InternalReason, e.ParentRequestID, nullablePromptPolicyIncidentID(e.PromptPolicyIncidentID), e.RequestID, e.UpstreamRequestID, e.UpstreamProxyID, e.UpstreamProxyName, e.InjectedTurnState, e.UpstreamTurnState, e.UserBillingMode, e.ImageUnitPrice, e.BilledImageCount, e.DaybreakProgram, db.usageLogCreatedAtArg(e.CreatedAt))
 		argIdx += usageLogInsertColumnCount
 	}
 
@@ -5006,11 +5081,17 @@ func (db *DB) batchInsertLogsChunk(ctx context.Context, tx *sql.Tx, batch []usag
 		requested_service_tier, actual_service_tier, billing_service_tier,
 		api_key_id, api_key_name, api_key_masked, image_count, image_width, image_height, image_bytes, image_format, image_size, account_billed, user_billed,
 		is_retry_attempt, attempt_index, upstream_error_kind, error_message, via_websocket,
-		client_user_agent, upstream_user_agent, user_agent_overridden, turn_state_overridden, turn_state_rewrite_note, internal_reason, parent_request_id, prompt_policy_incident_id, request_id, upstream_request_id, upstream_proxy_id, upstream_proxy_name, injected_turn_state, upstream_turn_state, user_billing_mode, image_unit_price, billed_image_count, daybreak_program)
+		client_user_agent, upstream_user_agent, user_agent_overridden, turn_state_overridden, turn_state_rewrite_note, internal_reason, parent_request_id, prompt_policy_incident_id, request_id, upstream_request_id, upstream_proxy_id, upstream_proxy_name, injected_turn_state, upstream_turn_state, user_billing_mode, image_unit_price, billed_image_count, daybreak_program, created_at)
 		VALUES %s
 		RETURNING id`, strings.Join(valueStrings, ","))
 
-	rows, err := tx.QueryContext(ctx, query, valueArgs...)
+	// The statement text changes with the row count (up to 900 distinct texts of up to
+	// 64k placeholders). pgx's default statement cache would keep every one of them as a
+	// server-side prepared statement in this connection's backend process, which is the
+	// largest single contributor to backend memory growth. QueryExecModeExec sends the
+	// statement unnamed, in one round trip, so nothing is cached on either side. The
+	// mode is read from the first argument and does not shift the $n numbering.
+	rows, err := tx.QueryContext(ctx, query, append([]interface{}{pgx.QueryExecModeExec}, valueArgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -5024,6 +5105,18 @@ func (db *DB) batchInsertLogsChunk(ctx context.Context, tx *sql.Tx, batch []usag
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// usageLogCreatedAtArg turns the request completion time into the bind argument for created_at.
+// SQLite keeps the UTC second-resolution text of the column default CURRENT_TIMESTAMP; range
+// queries compare strings, so a different format would misalign.
+// A zero value (an entry built without going through InsertUsageLog) falls back to the write
+// time, so year 0001 is never written.
+func (db *DB) usageLogCreatedAtArg(createdAt time.Time) any {
+	if createdAt.IsZero() {
+		createdAt = time.Now()
+	}
+	return db.timeArg(createdAt.UTC())
 }
 
 func nullablePromptPolicyIncidentID(value string) any {
@@ -5510,7 +5603,8 @@ func (db *DB) populateUsageBreakdownStats(ctx context.Context, stats *UsageStats
 				COALESCE(NULLIF(u.effective_model, ''), NULLIF(u.model, ''), 'unknown') AS model_name,
 				COALESCE(NULLIF(u.inbound_endpoint, ''), NULLIF(u.endpoint, ''), 'unknown') AS endpoint_name,
 				COALESCE(u.api_key_id, 0) AS api_key_id,
-				COALESCE(NULLIF(u.api_key_name, ''), NULLIF(u.api_key_masked, ''), 'unknown') AS api_key_label,
+				CASE WHEN u.api_key_id > 0 THEN '' ELSE
+					COALESCE(NULLIF(u.api_key_name, ''), NULLIF(u.api_key_masked, ''), 'unknown') END AS api_key_label,
 				COUNT(*) AS requests,
 				COALESCE(SUM(u.total_tokens), 0) AS tokens,
 				COALESCE(SUM(u.input_tokens), 0) AS input_tokens,
@@ -5543,7 +5637,8 @@ func (db *DB) populateUsageBreakdownStats(ctx context.Context, stats *UsageStats
 				COALESCE(NULLIF(u.effective_model, ''), NULLIF(u.model, ''), 'unknown'),
 				COALESCE(NULLIF(u.inbound_endpoint, ''), NULLIF(u.endpoint, ''), 'unknown'),
 				u.api_key_id,
-				COALESCE(NULLIF(u.api_key_name, ''), NULLIF(u.api_key_masked, ''), 'unknown'),
+				CASE WHEN u.api_key_id > 0 THEN '' ELSE
+					COALESCE(NULLIF(u.api_key_name, ''), NULLIF(u.api_key_masked, ''), 'unknown') END,
 				`+sumBigint("u.requests")+`,
 				`+sumBigint("u.total_tokens")+`,
 				`+sumBigint("u.input_tokens")+`,
@@ -5582,6 +5677,21 @@ func (db *DB) populateUsageBreakdownStats(ctx context.Context, stats *UsageStats
 		}
 		return a.Endpoint < b.Endpoint
 	})
+	var keyIDs []int64
+	for key := range apiKeys {
+		if key.id > 0 {
+			keyIDs = append(keyIDs, key.id)
+		}
+	}
+	metadata, err := db.usageAPIKeyMetadata(ctx, keyIDs)
+	if err != nil {
+		return err
+	}
+	for key, item := range apiKeys {
+		if key.id > 0 {
+			item.Label = metadata[key.id].label()
+		}
+	}
 	stats.APIKeyStats = topUsageStats(apiKeys, 8, func(a, b *UsageAPIKeyStat) bool {
 		if a.Requests != b.Requests {
 			return a.Requests > b.Requests
@@ -5609,52 +5719,6 @@ func topUsageStats[K comparable, T any](byKey map[K]*T, limit int, less func(a, 
 		out[i] = *item
 	}
 	return out
-}
-
-// GetTrafficSnapshot 获取近实时流量快照
-func (db *DB) GetTrafficSnapshot(ctx context.Context) (*TrafficSnapshot, error) {
-	if db.isSQLite() {
-		return db.getTrafficSnapshotSQLite(ctx)
-	}
-
-	snapshot := &TrafficSnapshot{}
-	query := `
-	WITH per_second AS (
-		SELECT
-			date_trunc('second', created_at) AS sec,
-			COUNT(*)::float8 AS req_count,
-			COALESCE(SUM(total_tokens), 0)::float8 AS token_count
-		FROM usage_logs
-		WHERE created_at >= NOW() - INTERVAL '5 minutes'
-		  AND TRIM(COALESCE(internal_reason, '')) = ''
-		GROUP BY 1
-	),
-	current_window AS (
-		SELECT
-			COALESCE(SUM(req_count), 0)::float8 AS req_10s,
-			COALESCE(SUM(token_count), 0)::float8 AS tok_10s
-		FROM per_second
-		WHERE sec >= date_trunc('second', NOW() - INTERVAL '10 seconds')
-	)
-	SELECT
-		COALESCE((SELECT req_10s FROM current_window), 0) / 10.0 AS qps,
-		COALESCE(MAX(req_count), 0) AS qps_peak,
-		COALESCE((SELECT tok_10s FROM current_window), 0) / 10.0 AS tps,
-		COALESCE(MAX(token_count), 0) AS tps_peak
-	FROM per_second
-	`
-
-	err := db.conn.QueryRowContext(ctx, query).Scan(
-		&snapshot.QPS,
-		&snapshot.QPSPeak,
-		&snapshot.TPS,
-		&snapshot.TPSPeak,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	return snapshot, nil
 }
 
 // ListRecentUsageLogs 获取最近的请求日志
@@ -5960,14 +6024,10 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 	}
 	defer rows.Close()
 
-	type accountUsageKey struct {
-		ID     int64
-		Name   string
-		Masked string
-	}
 	dayStats := make(map[string]*AccountUsageDayStat)
 	modelStats := make(map[string]*AccountModelStat)
-	keyStats := make(map[accountUsageKey]*AccountKeyStat)
+	keyStats := make(map[usageAPIKeyIdentity]*AccountKeyStat)
+	var keyIDs []int64
 	durations := make([]int64, 0, 1024)
 	var cacheHitRequests, durationSamples int64
 	var durationMsSum, firstTokenMsSum float64
@@ -6058,11 +6118,17 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 		modelStat.AccountBilled += accountBilled
 		modelStat.UserBilled += userBilled
 
-		key := accountUsageKey{ID: apiKeyID, Name: apiKeyName, Masked: apiKeyMasked}
+		key := usageAPIKeyIdentity{id: apiKeyID}
+		if apiKeyID <= 0 {
+			key.name, key.masked = apiKeyName, apiKeyMasked
+		}
 		keyStat := keyStats[key]
 		if keyStat == nil {
-			keyStat = &AccountKeyStat{APIKeyID: apiKeyID, APIKeyName: apiKeyName, APIKeyMasked: apiKeyMasked}
+			keyStat = &AccountKeyStat{APIKeyID: key.id, APIKeyName: key.name, APIKeyMasked: key.masked}
 			keyStats[key] = keyStat
+			if apiKeyID > 0 {
+				keyIDs = append(keyIDs, apiKeyID)
+			}
 		}
 		keyStat.Requests++
 		keyStat.Tokens += totalTokens
@@ -6097,7 +6163,15 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 		}
 		return result.Models[i].Requests > result.Models[j].Requests
 	})
+	metadata, err := db.usageAPIKeyMetadata(ctx, keyIDs)
+	if err != nil {
+		return nil, err
+	}
 	for _, item := range keyStats {
+		if item.APIKeyID > 0 {
+			key := metadata[item.APIKeyID]
+			item.APIKeyName, item.APIKeyMasked = key.name, key.masked
+		}
 		result.ByAPIKey = append(result.ByAPIKey, *item)
 	}
 	sort.Slice(result.ByAPIKey, func(i, j int) bool {
@@ -6796,6 +6870,11 @@ func (db *DB) ClearUsageLogs(ctx context.Context) error {
 		rollup.FirstTokenMsSum, rollup.FirstTokenSamples, rollup.TotalAccountBilled, rollup.TotalUserBilled); err != nil {
 		return fmt.Errorf("快照统计基线失败: %w", err)
 	}
+	// Log IDs can be reused after clearing. Remove reset snapshots atomically;
+	// retain operation headers so retries cannot reset newly arriving usage.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM api_key_weekly_reset_usage`); err != nil {
+		return err
+	}
 	if db.isSQLite() {
 		if _, err = tx.ExecContext(ctx, `DELETE FROM usage_logs`); err != nil {
 			return err
@@ -6804,6 +6883,9 @@ func (db *DB) ClearUsageLogs(ctx context.Context) error {
 			return err
 		}
 	} else if _, err = tx.ExecContext(ctx, `TRUNCATE TABLE usage_logs RESTART IDENTITY`); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM api_key_scope_unaudited_usage`); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM usage_stats_rollup WHERE channel <> ''`); err != nil {
@@ -8118,6 +8200,17 @@ func sqliteJSONSetKeySupported(key string) bool {
 }
 
 func (db *DB) UpdateOAuthAccountCredentials(ctx context.Context, id int64, credentials map[string]interface{}, proxyURL string) error {
+	return db.updateOAuthAccountCredentials(ctx, id, credentials, proxyURL, nil)
+}
+
+// UpdateScopedOAuthCredentials refuses to overwrite a changed authorization snapshot.
+func (db *DB) UpdateScopedOAuthCredentials(ctx context.Context, expected *AccountRow, credentials map[string]interface{}) error {
+	return db.withSQLiteWriteLock(ctx, func() error {
+		return db.updateOAuthAccountCredentials(ctx, expected.ID, credentials, expected.ProxyURL, expected)
+	})
+}
+
+func (db *DB) updateOAuthAccountCredentials(ctx context.Context, id int64, credentials map[string]interface{}, proxyURL string, expected *AccountRow) error {
 	tx, err := db.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -8125,24 +8218,55 @@ func (db *DB) UpdateOAuthAccountCredentials(ctx context.Context, id int64, crede
 	defer tx.Rollback()
 
 	selectQuery := `SELECT credentials FROM accounts WHERE id = $1 AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
+	args := []interface{}{id}
+	if expected != nil {
+		selectQuery += ` AND platform = $2 AND type = $3 AND COALESCE(proxy_url,'') = $4 AND credential_generation = $5`
+		args = append(args, expected.Platform, expected.Type, expected.ProxyURL, expected.CredentialGeneration)
+	}
 	if !db.isSQLite() {
 		selectQuery += ` FOR UPDATE`
 	}
 
 	var currentRaw interface{}
-	if err := tx.QueryRowContext(ctx, selectQuery, id).Scan(&currentRaw); err != nil {
+	if err := tx.QueryRowContext(ctx, selectQuery, args...).Scan(&currentRaw); err != nil {
 		return err
 	}
 
-	merged := mergeCredentialMaps(decodeCredentials(currentRaw), credentials)
+	current := decodeCredentials(currentRaw)
+	if expected != nil {
+		// Fence grant replacement and scoped authorization/routing changes, not
+		// expiry updates or usage probes. A rotation of the actual tokens is
+		// a competing write, including a rotation by a background refresher.
+		for _, k := range []string{"refresh_token", "access_token", "id_token", "user_id", "workspace_id", "account_id", "upstream_type", "allowed_api_key_ids", "plan_type", "custom_headers"} {
+			if !reflect.DeepEqual(current[k], expected.Credentials[k]) {
+				return sql.ErrNoRows
+			}
+		}
+	}
+	merged := mergeCredentialMaps(current, credentials)
 	credJSON, err := json.Marshal(encryptSensitiveCredentials(merged))
 	if err != nil {
 		return fmt.Errorf("序列化 credentials 失败: %w", err)
 	}
 
-	updateQuery := `UPDATE accounts SET credentials = $1, proxy_url = $2, platform = 'openai', type = 'oauth', updated_at = CURRENT_TIMESTAMP WHERE id = $3`
+	credParam := "$1"
 	if !db.isSQLite() {
-		updateQuery = `UPDATE accounts SET credentials = $1::jsonb, proxy_url = $2, platform = 'openai', type = 'oauth', updated_at = CURRENT_TIMESTAMP WHERE id = $3`
+		credParam += "::jsonb"
+	}
+	generationUpdate := ""
+	if expected != nil {
+		generationUpdate = ", credential_generation = credential_generation + 1"
+	}
+	updateQuery := `UPDATE accounts SET credentials = ` + credParam + generationUpdate + `, proxy_url = $2, platform = 'openai', type = 'oauth', updated_at = CURRENT_TIMESTAMP WHERE id = $3`
+	// Recover only an existing authentication error under the same row lock.
+	// A public action must not revive a deleted account or undo rate limiting.
+	if expected != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET status='active', error_message='',
+			cooldown_reason=CASE WHEN cooldown_reason='unauthorized' THEN '' ELSE cooldown_reason END,
+			cooldown_until=CASE WHEN cooldown_reason='unauthorized' THEN NULL ELSE cooldown_until END
+			WHERE id=$1 AND (status='error' OR cooldown_reason='unauthorized')`, id); err != nil {
+			return err
+		}
 	}
 	res, err := tx.ExecContext(ctx, updateQuery, credJSON, proxyURL, id)
 	if err != nil {

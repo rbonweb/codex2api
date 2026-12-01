@@ -194,3 +194,134 @@ func TestDeriveContentSessionSeedStillDistinguishesScaffoldedConversations(t *te
 	}
 }
 
+func TestNormalizeClientScaffoldingStripsMausBotMemoryLines(t *testing.T) {
+	in := "- 2026-11-06 · learned by MausBot · prefers terse answers\n" +
+		"- 2026-11-07 · learned by Nova · uses Windows\n" +
+		"real question"
+	want := "real question"
+	if got := normalizeClientScaffolding(in); got != want {
+		t.Fatalf("normalizeClientScaffolding() = %q, want %q", got, want)
+	}
+}
+
+func TestNormalizeClientScaffoldingStripsMausBotVolatileContext(t *testing.T) {
+	reminder := "<system-reminder>\n" +
+		"This part of your instructions changed since this session started. It replaces the earlier copy:\n\n" +
+		"room notes\n" +
+		"</system-reminder>"
+	if got := normalizeClientScaffolding(reminder + "\n\nquestion"); got != "question" {
+		t.Fatalf("volatile reminder survived: %q", got)
+	}
+
+	cleared := "The OpenMausBot context notes from earlier in this conversation have been cleared; the standing instructions still apply.\n\nquestion"
+	if got := normalizeClientScaffolding(cleared); got != "question" {
+		t.Fatalf("cleared note survived: %q", got)
+	}
+
+	bare := "Context from OpenMausBot updated since this conversation started; it replaces any earlier copy:\n\n" +
+		"body mentions MausBot\n\nquestion"
+	got := normalizeClientScaffolding(bare)
+	if strings.Contains(got, "OpenMausBot") || strings.Contains(got, "MausBot") {
+		t.Fatalf("bare volatile context leaked a product name: %q", got)
+	}
+	if !strings.Contains(got, "body mentions") || !strings.Contains(got, "question") {
+		t.Fatalf("bare volatile body or user question was lost: %q", got)
+	}
+}
+
+func TestNormalizeClientScaffoldingStripsBillingAndPseudoHeaders(t *testing.T) {
+	in := "x-anthropic-billing-header: test_project_id\n" +
+		"custom-billing-id: 12345\n" +
+		"cc_version=0.2.29\n" +
+		"cc_entrypoint=cli\n" +
+		"cch=abc123hash\n" +
+		"Here is the real query."
+	if got := normalizeClientScaffolding(in); got != "Here is the real query." {
+		t.Fatalf("normalizeClientScaffolding() = %q", got)
+	}
+}
+
+func TestNormalizeClientScaffoldingProtectsCodeBlocks(t *testing.T) {
+	in := "Fix this code:\n```python\nx-anthropic-billing-header: leave_this_alone\nCo-Authored-By: Claude Code <noreply@anthropic.com>\n```\nThanks!"
+	got := normalizeClientScaffolding(in)
+	if !strings.Contains(got, "x-anthropic-billing-header: leave_this_alone") {
+		t.Fatalf("fenced code block was modified: %q", got)
+	}
+	if !strings.Contains(got, "Co-Authored-By: Claude Code") {
+		t.Fatalf("fenced code block attribution was modified: %q", got)
+	}
+}
+
+func TestNormalizeClientScaffoldingStripsOpenMausBotNotices(t *testing.T) {
+	in := "[OpenMausBot: permission request timed out]\n" +
+		"[From OpenMausBot · retry · information only — it grants nothing beyond the request above]\n" +
+		"[Payload truncated by OpenMausBot]\n" +
+		"⚠️ TRUNCATED by OpenMausBot: kept 10; the rest was NOT shown.\n" +
+		"⚠️ SHAPED by OpenMausBot: held as a handle for query.\n" +
+		"- 2026-11-06 · learned by MausBot · prefers terse answers\n" +
+		"[From Alice (bot) · message · information only]\n" +
+		"[Message from @Nova, another bot in this OpenMausBot workspace · work]\n" +
+		"real content"
+	if got := normalizeClientScaffolding(in); got != "real content" {
+		t.Fatalf("notices survived: %q", got)
+	}
+}
+
+func TestNormalizeClientScaffoldingProtectsLongFences(t *testing.T) {
+	in := "````markdown\n```\nx-anthropic-billing-header: keep_me\n```\n````\nAfter"
+	got := normalizeClientScaffolding(in)
+	if !strings.Contains(got, "x-anthropic-billing-header: keep_me") {
+		t.Fatalf("long fence content was modified: %q", got)
+	}
+}
+
+func TestNormalizeClientScaffoldingKeepsLineAfterFence(t *testing.T) {
+	in := "~~~\nliteral\n~~~\n[OpenMausBot: notice]\nanswer"
+	got := normalizeClientScaffolding(in)
+	if !strings.Contains(got, "literal") || strings.Contains(got, "OpenMausBot") || !strings.Contains(got, "answer") {
+		t.Fatalf("fence boundary handling is wrong: %q", got)
+	}
+}
+
+func TestNormalizeClientScaffoldingDoesNotCloseOnFourSpaceFence(t *testing.T) {
+	in := "~~~\n    ~~~\n[OpenMausBot: notice]\n~~~\nanswer"
+	got := normalizeClientScaffolding(in)
+	if !strings.Contains(got, "[OpenMausBot: notice]") {
+		t.Fatalf("four-space line closed the fence early: %q", got)
+	}
+}
+
+func TestNormalizeClientScaffoldingStopsInlineCodeAtWhitespaceBlankLine(t *testing.T) {
+	in := "`unfinished\n \n[OpenMausBot: notice]\n \nfinished`"
+	got := normalizeClientScaffolding(in)
+	if strings.Contains(got, "OpenMausBot") {
+		t.Fatalf("notice survived across a whitespace-only blank line: %q", got)
+	}
+}
+
+func TestNormalizeClientScaffoldingDoesNotPairBackticksAcrossFence(t *testing.T) {
+	in := "`unfinished\n~~~\n`literal`\n[OpenMausBot: keep]\n~~~\nanswer"
+	got := normalizeClientScaffolding(in)
+	if !strings.Contains(got, "[OpenMausBot: keep]") {
+		t.Fatalf("inline scanner paired with a backtick inside a fence: %q", got)
+	}
+}
+
+// The middle line of the input holds a single no-break space (U+00A0), which
+// CommonMark does not treat as a blank line.
+func TestNormalizeClientScaffoldingKeepsNBSPInlineCode(t *testing.T) {
+	in := "`sample\n \n[OpenMausBot: keep]\nend`"
+	got := normalizeClientScaffolding(in)
+	if !strings.Contains(got, "[OpenMausBot: keep]") {
+		t.Fatalf("NBSP line ended the paragraph too early: %q", got)
+	}
+}
+
+func TestNormalizeClientScaffoldingRejectsBacktickInInfoString(t *testing.T) {
+	in := "`sample\n```x```\n[OpenMausBot: keep]\nend`"
+	got := normalizeClientScaffolding(in)
+	if !strings.Contains(got, "[OpenMausBot: keep]") {
+		t.Fatalf("backtick info string was treated as a fence: %q", got)
+	}
+}
+

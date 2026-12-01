@@ -1,4 +1,7 @@
 import { ImageBillingCost } from '../components/image-studio/ImageBillingCost'
+import KeyUsageAccounts from '../components/KeyUsageAccounts'
+import { KEY_USAGE_VIEWS as USAGE_VIEWS, normalizeKeyUsageView as normalizeUsageView, type KeyUsageView as UsageView } from '../lib/keyUsageViews'
+import { apiKeyQuotaCost } from '../lib/apiKeyQuota'
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { NavLink, useNavigate, useParams } from 'react-router-dom'
@@ -77,13 +80,6 @@ type UsageRange = 'today' | '7d' | '30d' | 'all'
 const STORAGE_KEY = 'codex2api_key_usage_api_key'
 const RANGE_OPTIONS: UsageRange[] = ['today', '7d', '30d', 'all']
 const LOG_PAGE_SIZE_OPTIONS = [10, 20, 25, 50, 100]
-
-const USAGE_VIEWS = ['overview', 'quota', 'logs'] as const
-type UsageView = typeof USAGE_VIEWS[number]
-
-function normalizeUsageView(value?: string): UsageView {
-  return USAGE_VIEWS.includes(value as UsageView) ? (value as UsageView) : 'overview'
-}
 
 export default function APIKeyUsagePortal() {
   const { t, i18n } = useTranslation()
@@ -483,6 +479,8 @@ export default function APIKeyUsagePortal() {
               </div>
             ) : null}
 
+            {activeView === 'accounts' ? <KeyUsageAccounts key={activeAPIKey} apiKey={activeAPIKey} /> : null}
+
             {/* 请求日志：整页表格 */}
             {activeView === 'logs' ? (
               <RecentLogsTable
@@ -517,19 +515,21 @@ function UsageTabs({ activeView, className = '' }: { activeView: UsageView; clas
   const tabs: Array<{ view: UsageView; label: string; icon: ReactNode }> = [
     { view: 'overview', label: t('keyUsage.views.overview'), icon: <LayoutDashboard /> },
     { view: 'quota', label: t('keyUsage.views.quota'), icon: <Gauge /> },
+    { view: 'accounts', label: t('keyUsage.views.accounts'), icon: <KeyRound /> },
     { view: 'logs', label: t('keyUsage.views.logs'), icon: <ScrollText /> },
   ]
   const activeIndex = Math.max(0, tabs.findIndex((tab) => tab.view === activeView))
 
   return (
     <div
-      className={`relative grid grid-cols-3 rounded-xl border border-border bg-muted/50 p-0.5 ${className}`}
+      className={`relative grid rounded-xl border border-border bg-muted/50 p-0.5 ${className}`}
+      style={{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }}
       role="tablist"
       aria-label={t('keyUsage.title')}
     >
       <div
         className="pointer-events-none absolute left-0.5 top-0.5 h-[calc(100%-0.25rem)] rounded-[10px] border border-border bg-background shadow-sm transition-transform duration-300 ease-out motion-reduce:transition-none"
-        style={{ width: 'calc((100% - 0.25rem) / 3)', transform: `translateX(${activeIndex * 100}%)` }}
+        style={{ width: `calc((100% - 0.25rem) / ${tabs.length})`, transform: `translateX(${activeIndex * 100}%)` }}
       />
       {tabs.map((tab) => (
         <NavLink
@@ -749,9 +749,9 @@ function QuotaHero({ data, apiKey, quotaPercent, controls }: { data: PublicAPIKe
     .map((row) => ({
       id: row.label,
       label: row.label,
-      value: t('keyUsage.remainingAmount', { amount: formatCostCardValue(Math.max(0, row.limit - row.usage.user_billed)) }),
-      title: `${formatUSD(row.usage.user_billed)} / ${formatUSD(row.limit)}`,
-      percent: clampPercent((row.usage.user_billed / row.limit) * 100),
+      value: t('keyUsage.remainingAmount', { amount: formatCostCardValue(Math.max(0, row.limit - apiKeyQuotaCost(row.usage))) }),
+      title: `${formatUSD(apiKeyQuotaCost(row.usage))} / ${formatUSD(row.limit)}`,
+      percent: clampPercent((apiKeyQuotaCost(row.usage) / row.limit) * 100),
     }))
   const modelMeters = (data.model_request_usage ?? []).map((item) => ({
     id: item.rule_id,
@@ -930,7 +930,9 @@ function WindowUsageCard({ limits, windows }: { limits: APIKeyLimits; windows: P
 }
 
 function WindowRow({ label, usage, costLimit, tokenLimit }: { label: string; usage: PublicAPIKeyWindowUsage; costLimit: number; tokenLimit: number }) {
-  const costPct = costLimit > 0 ? clampPercent((usage.user_billed / costLimit) * 100) : 0
+  const { t } = useTranslation()
+  const quotaCost = apiKeyQuotaCost(usage)
+  const costPct = costLimit > 0 ? clampPercent((quotaCost / costLimit) * 100) : 0
   const tokenPct = tokenLimit > 0 ? clampPercent((usage.tokens / tokenLimit) * 100) : 0
   return (
     <div className="rounded-xl border border-border bg-muted/20 p-3">
@@ -939,9 +941,17 @@ function WindowRow({ label, usage, costLimit, tokenLimit }: { label: string; usa
         <span className="text-xs tabular-nums text-muted-foreground">{formatNumber(usage.requests)} req</span>
       </div>
       <div className="space-y-2">
-        <UsageLimitBar label="USD" used={formatUSD(usage.user_billed)} limit={costLimit > 0 ? formatUSD(costLimit) : '-'} percent={costPct} />
+        <UsageLimitBar label="USD" used={formatUSD(quotaCost)} limit={costLimit > 0 ? formatUSD(costLimit) : '-'} percent={costPct} />
         <UsageLimitBar label="Tok" used={formatCompact(usage.tokens)} limit={tokenLimit > 0 ? formatCompact(tokenLimit) : '-'} percent={tokenPct} />
       </div>
+      {(usage.cost_exempted ?? 0) > 0 ? (
+        <p className="mt-2 text-[11px] text-muted-foreground">
+          {t('keyUsage.windowCostExemption', {
+            actual: formatUSD(usage.user_billed),
+            exempted: formatUSD(usage.cost_exempted ?? 0),
+          })}
+        </p>
+      ) : null}
       <WindowResetHint usage={usage} />
     </div>
   )

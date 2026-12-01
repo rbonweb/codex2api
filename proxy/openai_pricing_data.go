@@ -109,14 +109,47 @@ func openAIIslandRows(props map[string]json.RawMessage, out map[string]database.
 	return parseOpenAIPricingTable(table, out)
 }
 
+// openAIIslandModelLabel reads the model column. The older page gives a plain
+// string; the newer page wraps retired models as
+// {"label":[0,"gpt-5.4-nano"],"deprecated":[0,true]}, which needs one more
+// decoding step.
+func openAIIslandModelLabel(value any) string {
+	switch cell := value.(type) {
+	case string:
+		return strings.TrimSpace(cell)
+	case map[string]any:
+		label, ok := cell["label"]
+		if !ok {
+			return ""
+		}
+		encoded, err := json.Marshal(label)
+		if err != nil {
+			return ""
+		}
+		decoded, err := decodePricingProp(encoded)
+		if err != nil {
+			return ""
+		}
+		if text, ok := decoded.(string); ok {
+			return strings.TrimSpace(text)
+		}
+	}
+	return ""
+}
+
 func openAIIslandRow(value any) (officialPricingRow, error) {
 	cells, ok := value.([]any)
 	if !ok || (len(cells) != openAIOlderPriceColumns && len(cells) != openAILatestPriceColumns) {
 		return nil, fmt.Errorf("OpenAI 文本价格数据列数不符")
 	}
-	model, ok := cells[0].(string)
-	if !ok || !strings.HasPrefix(model, "gpt-") && !strings.HasPrefix(model, "o") {
-		return nil, fmt.Errorf("OpenAI 模型列格式不符")
+	// The model column has two encodings: a plain string, or
+	// {"label":[0,"gpt-..."],"deprecated":[0,true]}. When no name can be
+	// parsed it is left empty and parseOpenAIPricingTable skips the row, so a
+	// format change in a single row does not abort the whole official pricing
+	// sync.
+	model := openAIIslandModelLabel(cells[0])
+	if model == "" {
+		return officialPricingRow{"model": ""}, nil
 	}
 	row := officialPricingRow{"model": model}
 	for key, index := range map[string]int{"input": 1, "cached input": 2, "output": len(cells) - 1} {

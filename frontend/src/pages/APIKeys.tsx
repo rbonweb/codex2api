@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { api } from "../api";
 import APIKeyConcurrencyBadge, { useAPIKeyConcurrency } from "../components/APIKeyConcurrencyBadge";
+import KeyUsageAccountPermissions from "../components/KeyUsageAccountPermissions";
 import APIKeyChannelBadge from "../components/APIKeyChannelBadge";
 import APIKeyTokenUsagePanel from "../components/APIKeyTokenUsagePanel";
 import APIKeyModelRequestLimitsEditor from "../components/APIKeyModelRequestLimitsEditor";
@@ -39,6 +40,8 @@ import type {
   SystemSettings,
 } from "../types";
 import { canStartAPIKeyBulkReset } from "../lib/apiKeyOperationState";
+import { canResetAPIKeyWeeklyQuota } from "../lib/apiKeyQuota";
+import { createUUID } from "../lib/uuid";
 import { supportsChatGPTLive } from "../lib/apiKeyLive";
 import {
   modelRequestLimitsFromAPIKey,
@@ -303,6 +306,8 @@ export default function APIKeys() {
   const [editDirty, setEditDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [resettingAll, setResettingAll] = useState(false);
+  const weeklyResetRequestIds = useRef(new Map<number, string>());
+  const weeklyResetInFlight = useRef(new Set<number>());
   const [savingPublicUsagePage, setSavingPublicUsagePage] = useState(false);
   const [savingPublicImageStudioPage, setSavingPublicImageStudioPage] =
     useState(false);
@@ -875,6 +880,56 @@ export default function APIKeys() {
         "error",
       );
     } finally {
+      setResettingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(keyRow.id);
+        return next;
+      });
+    }
+  };
+
+  const handleResetWeeklyQuota = async (keyRow: APIKeyRow) => {
+    if (
+      !canResetAPIKeyWeeklyQuota(keyRow.limits) || resettingAll ||
+      resettingIds.has(keyRow.id) || deletingIds.has(keyRow.id) ||
+      weeklyResetInFlight.current.has(keyRow.id)
+    ) return;
+
+    weeklyResetInFlight.current.add(keyRow.id);
+    try {
+      const confirmed = await confirm({
+        title: t("apiKeys.resetWeeklyQuotaTitle"),
+        description: t("apiKeys.resetWeeklyQuotaDesc", {
+          amount: formatUSD(keyRow.limits?.cost_limit_7d ?? 0),
+        }),
+        confirmText: t("apiKeys.resetWeeklyQuotaConfirm"),
+        tone: "destructive",
+        confirmVariant: "destructive",
+      });
+      if (!confirmed) return;
+
+      setResettingIds((prev) => new Set(prev).add(keyRow.id));
+      // Keep the same ID after a lost response so a retry cannot apply a second reset.
+      const requestId = weeklyResetRequestIds.current.get(keyRow.id) ?? createUUID();
+      weeklyResetRequestIds.current.set(keyRow.id, requestId);
+      const result = await api.resetAPIKeyWeeklyQuota(keyRow.id, requestId);
+      weeklyResetRequestIds.current.delete(keyRow.id);
+      showToast(t("apiKeys.resetWeeklyQuotaSuccess", {
+        amount: formatUSD(result.exempted_cost),
+      }));
+      const refreshed = await reloadSilently();
+      if (refreshed) {
+        setEditingKey((current) => current?.id === keyRow.id
+          ? refreshed.keys.find((item) => item.id === keyRow.id) ?? null
+          : current);
+      }
+    } catch (error) {
+      showToast(
+        `${t("apiKeys.resetWeeklyQuotaFailed")}: ${getErrorMessage(error)}`,
+        "error",
+      );
+    } finally {
+      weeklyResetInFlight.current.delete(keyRow.id);
       setResettingIds((prev) => {
         const next = new Set(prev);
         next.delete(keyRow.id);
@@ -1611,6 +1666,19 @@ export default function APIKeys() {
                                 )}
                                 {t("apiKeys.resetQuota")}
                               </Button>
+                              {canResetAPIKeyWeeklyQuota(keyRow.limits) ? (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={isBusy}
+                                  onClick={() => void handleResetWeeklyQuota(keyRow)}
+                                  title={t("apiKeys.resetWeeklyQuotaTitle")}
+                                  className="min-w-[7rem] flex-1"
+                                >
+                                  <CalendarClock className="size-3.5" />
+                                  {t("apiKeys.resetWeeklyQuota")}
+                                </Button>
+                              ) : null}
                               <Button
                                 variant="outline"
                                 size="sm"
@@ -1846,6 +1914,18 @@ export default function APIKeys() {
                                       )}
                                       {t("apiKeys.resetQuota")}
                                     </Button>
+                                    {canResetAPIKeyWeeklyQuota(keyRow.limits) ? (
+                                      <Button
+                                        variant="outline"
+                                        size="sm"
+                                        disabled={isBusy}
+                                        onClick={() => void handleResetWeeklyQuota(keyRow)}
+                                        title={t("apiKeys.resetWeeklyQuotaTitle")}
+                                      >
+                                        <CalendarClock className="size-3.5" />
+                                        {t("apiKeys.resetWeeklyQuota")}
+                                      </Button>
+                                    ) : null}
                                     <Button
                                       variant="outline"
                                       size="sm"
@@ -1956,6 +2036,7 @@ export default function APIKeys() {
                     <p className="text-sm leading-relaxed text-muted-foreground">
                       {t("apiKeys.keyAuthNote")}
                     </p>
+                    <KeyUsageAccountPermissions />
                     <div className="flex flex-col gap-3 rounded-xl border border-border/80 bg-muted/20 p-3 sm:flex-row sm:items-center sm:justify-between">
                       <div className="min-w-0">
                         <div className="text-sm font-semibold text-foreground">
@@ -2387,6 +2468,11 @@ export default function APIKeys() {
                 loading={modelRequestUsageLoading}
                 error={modelRequestUsageError}
               />
+
+              {/* Keep pending permission saves mounted while switching edit tabs. */}
+              <div hidden={editTab !== "basic"}>
+                <KeyUsageAccountPermissions key={editingKey.id} keyID={editingKey.id} />
+              </div>
 
               {editTab === "basic" ? (
                 <>

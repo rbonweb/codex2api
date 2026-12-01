@@ -24,6 +24,7 @@ import { Select } from "../components/ui/select";
 import { useToast } from "../hooks/useToast";
 import { getErrorMessage } from "../utils/error";
 import { refreshIntelligenceBars } from "../hooks/useIntelligenceBars";
+import { createUUID } from "../lib/uuid";
 import {
   intelligenceTargetConflict,
   type IntelligenceTargetConflict,
@@ -427,7 +428,7 @@ export default function IntelligenceCheck() {
             <Button
               variant="outline"
               onClick={() => {
-                const id = crypto.randomUUID();
+                const id = createUUID();
                 change("questions", [
                   ...settings.questions,
                   {

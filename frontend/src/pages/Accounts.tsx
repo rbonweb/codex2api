@@ -1,9 +1,15 @@
+import AccountReauthorizationForm from "../components/AccountReauthorizationForm";
+import { parseOAuthCallbackParams } from "../utils/oauthCallback";
+import { copyTextToClipboard } from "../utils/copyTextToClipboard";
+import { AccountCardSurface, AccountCardHeader, AccountCardBody, AccountCardDetailLink, AccountCardMetric, AccountCardTimestamp } from "../components/AccountCardSurface";
+import AccountUsageBar from "../components/AccountUsageBar";
+import PlanBadge, { normalizePlanType } from "../components/AccountPlanBadge";
 import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
-import "./accounts-cards.css";
+
 import { useLocation, useNavigate } from "react-router-dom";
 import { api, getAdminKey, resetAdminAuthState } from "../api";
 import type { ProxyRow } from "../api";
@@ -78,6 +84,8 @@ import { SUBSCRIPTION_FILTER_OPTIONS } from "../types";
 import { getErrorMessage } from "../utils/error";
 import { formatRelativeTime, formatBeijingTime } from "../utils/time";
 import { buildBatchMetadataUpdate } from "../lib/accountBatchUpdate";
+import { getAccountQuotaPausePresentation } from "../lib/accountQuotaPause";
+import { scheduleAccountStatsPoll } from "../lib/accountStatsPoll";
 import {
   autoPauseThresholdPercentToRatio as percentThresholdInputToRatio,
   formatAutoPauseThresholdPercent as formatQuotaAutoPausePercentInput,
@@ -633,6 +641,7 @@ function TimezoneSelect({
   return (
     <div className="mt-3 space-y-1.5">
       <Select
+        aria-label={t("accounts.codexTimezoneTitle")}
         value={choice}
         disabled={disabled}
         onValueChange={(next) => {
@@ -657,6 +666,7 @@ function TimezoneSelect({
       ) : null}
       {custom ? (
         <Input
+          aria-label={t("accounts.codexTimezoneCustom")}
           value={value}
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
@@ -664,6 +674,29 @@ function TimezoneSelect({
         />
       ) : null}
     </div>
+  );
+}
+
+function NewAccountTimezoneField({
+  value,
+  onChange,
+  disabled,
+}: Pick<TimezoneSelectProps, "value" | "onChange" | "disabled">) {
+  const { t } = useTranslation();
+  const [custom, setCustom] = useState(() => Boolean(value && !findTimezoneOption(value)));
+  return (
+    <fieldset className="mt-4 min-w-0">
+      <legend className="text-sm font-semibold text-muted-foreground">
+        {t("accounts.codexTimezoneTitle")}
+      </legend>
+      <TimezoneSelect
+        value={value}
+        custom={custom}
+        disabled={disabled}
+        onChange={onChange}
+        onCustomChange={setCustom}
+      />
+    </fieldset>
   );
 }
 
@@ -823,24 +856,6 @@ function isOAuthAccount(account: AccountRow | null): boolean {
 // 跳转链接图标仅在已配置自定义链接时显示（否则没有打开/清除入口）。
 function showsAccountHrefLink(account: AccountRow): boolean {
   return Boolean(account.account_href?.trim());
-}
-
-function parseOAuthCallbackParams(rawUrl: string): { code: string; state: string } {
-  const raw = rawUrl.trim();
-  try {
-    const url = new URL(raw);
-    return {
-      code: url.searchParams.get("code") ?? "",
-      state: url.searchParams.get("state") ?? "",
-    };
-  } catch {
-    const qs = raw.includes("?") ? raw.split("?")[1] : raw;
-    const params = new URLSearchParams(qs);
-    return {
-      code: params.get("code") ?? "",
-      state: params.get("state") ?? "",
-    };
-  }
 }
 
 function formatDispatchCountLimitInput(value?: number | null): string {
@@ -1816,6 +1831,11 @@ export default function Accounts() {
     session_token: "",
     proxy_url: "",
   });
+  const [addTimezone, setAddTimezone] = useState("");
+  const openAddAccount = () => {
+    setAddTimezone("");
+    setShowAdd(true);
+  };
   const [addCustomHeadersText, setAddCustomHeadersText] = useState("");
   const [workspaceRouteID, setWorkspaceRouteID] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -1922,6 +1942,7 @@ export default function Accounts() {
   }, []);
   const [importing, setImporting] = useState(false);
   const [showImportPicker, setShowImportPicker] = useState(false);
+  const [importTimezone, setImportTimezone] = useState("");
   const [importProxyUrl, setImportProxyUrl] = useState("");
   const [importCustomHeadersText, setImportCustomHeadersText] = useState("");
   const [importWorkspaceRouteID, setImportWorkspaceRouteID] = useState("");
@@ -2972,13 +2993,12 @@ export default function Accounts() {
     }
     const maxStatsRetries = data.disabledSorts.includes("requests") ? 60 : 5;
     if (statsStaleRetriesRef.current >= maxStatsRetries) return undefined;
-    const timer = window.setTimeout(() => {
-      if (document.hidden) return;
+    // A hidden tab keeps the same delay and retry budget, then reloads once it is visible.
+    return scheduleAccountStatsPoll(3000, () => {
       statsStaleRetriesRef.current += 1;
       setStatsRetryTick((tick) => tick + 1);
       void reloadSilently();
-    }, 3000);
-    return () => window.clearTimeout(timer);
+    });
   }, [loading, data.statsState, data.disabledSorts, statsRetryTick, reloadSilently]);
 
   const accountSummary = {
@@ -3198,34 +3218,28 @@ export default function Accounts() {
     }
   }, [allPageSelected, pagedAccountIds]);
 
+  const addTimezoneField = (
+    <NewAccountTimezoneField
+      value={addTimezone}
+      onChange={setAddTimezone}
+      disabled={oauthGenerating || submitting || agentIdentityFilesImporting}
+    />
+  );
+
   const handleAdd = async (credential: "rt" | "st" = "rt") => {
     const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
       showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
       return;
     }
-    const payload: AddAccountRequest =
-      credential === "st"
-        ? {
-            ...addForm,
-            refresh_token: "",
-            allow_duplicate: allowDuplicate,
-            custom_headers: applyWorkspaceRouteHeader(
-              parsedCustomHeaders.value,
-              workspaceRouteID,
-            ),
-            group_ids: importGroupIds,
-          }
-        : {
-            ...addForm,
-            session_token: "",
-            allow_duplicate: allowDuplicate,
-            custom_headers: applyWorkspaceRouteHeader(
-              parsedCustomHeaders.value,
-              workspaceRouteID,
-            ),
-            group_ids: importGroupIds,
-          };
+    const payload: AddAccountRequest = {
+      ...addForm,
+      ...(credential === "st" ? { refresh_token: "" } : { session_token: "" }),
+      timezone: addTimezone.trim() || undefined,
+      allow_duplicate: allowDuplicate,
+      custom_headers: applyWorkspaceRouteHeader(parsedCustomHeaders.value, workspaceRouteID),
+      group_ids: importGroupIds,
+    };
     if (
       !payload.refresh_token?.trim() &&
       !payload.session_token?.trim()
@@ -3282,6 +3296,7 @@ export default function Accounts() {
       // 身份去重/合并结果（已有账号更新、重复跳过）。
       const res = await postAdminSSE("/accounts/at?stream=true", {
         ...atForm,
+        timezone: addTimezone.trim() || undefined,
         allow_duplicate: allowDuplicate,
         custom_headers: applyWorkspaceRouteHeader(
           parsedCustomHeaders.value,
@@ -3316,13 +3331,13 @@ export default function Accounts() {
       const items = Array.isArray(parsed) ? parsed : [parsed];
       const blob = new Blob([JSON.stringify(items)], { type: "application/json" });
       const file = new File([blob], "session.json", { type: "application/json" });
-      await importFiles(
-        [file],
-        "json",
-        sessionProxyUrl,
-        addCustomHeadersText,
+      const imported = await importFiles([file], "json", {
+        proxyUrl: sessionProxyUrl,
+        customHeadersText: addCustomHeadersText,
         workspaceRouteID,
-      );
+        timezone: addTimezone,
+      });
+      if (!imported) return;
       setShowAdd(false);
       setSessionJson("");
       setAddCustomHeadersText("");
@@ -3347,6 +3362,7 @@ export default function Accounts() {
       const res = await api.importCodexAgentIdentity({
         auth_json: agentIdentityJson,
         proxy_url: agentIdentityProxyUrl.trim() || undefined,
+        timezone: addTimezone.trim() || undefined,
       });
       showToast(
         res.email
@@ -3378,6 +3394,7 @@ export default function Accounts() {
       const res = await api.batchImportCodexAgentIdentity({
         files,
         proxy_url: agentIdentityProxyUrl.trim() || undefined,
+        timezone: addTimezone.trim() || undefined,
       });
       setAgentIdentityFilesResult(res);
       if (res.imported > 0) {
@@ -3402,7 +3419,10 @@ export default function Accounts() {
   };
 
   const startOAuthSession = async () => {
-    const result = await api.generateOAuthURL({ proxy_url: oauthProxyUrl });
+    const result = await api.generateOAuthURL({
+      proxy_url: oauthProxyUrl,
+      timezone: addTimezone.trim() || undefined,
+    });
     setOauthSession(result);
     setOauthCallbackUrl("");
     setOauthStep("exchange");
@@ -3718,14 +3738,17 @@ export default function Accounts() {
   const importFiles = async (
     files: File[],
     format: "txt" | "json" | "json_at" | "at_txt",
-    proxyOverride?: string,
-    customHeadersText?: string,
-    workspaceOverride?: string,
+    options: {
+      proxyUrl?: string;
+      customHeadersText?: string;
+      workspaceRouteID?: string;
+      timezone?: string;
+    } = {},
   ) => {
-    const parsedCustomHeaders = parseCustomHeadersText(customHeadersText ?? "");
+    const parsedCustomHeaders = parseCustomHeadersText(options.customHeadersText ?? "");
     if (!parsedCustomHeaders.ok) {
       showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
-      return;
+      return false;
     }
 
     // 单个文件超过后端导入上限(200MB)无法再切分,直接拒绝并提示。
@@ -3738,7 +3761,7 @@ export default function Accounts() {
         }),
         "error",
       );
-      return;
+      return false;
     }
 
     // 按累计大小把文件切成多批,每批控制在 IMPORT_BATCH_MAX_BYTES 内,避免单个
@@ -3779,12 +3802,14 @@ export default function Accounts() {
         const batch = batches[i];
         const formData = new FormData();
         if (format !== "txt") formData.append("format", format);
-        const trimmedImportProxy = (proxyOverride ?? importProxyUrl).trim();
+        const trimmedImportProxy = (options.proxyUrl ?? importProxyUrl).trim();
         if (trimmedImportProxy) formData.append("proxy_url", trimmedImportProxy);
+        const timezone = options.timezone?.trim();
+        if (timezone) formData.append("timezone", timezone);
         if (carriesFileProxies) formData.append("import_proxy", "true");
         const routedHeaders = applyOptionalWorkspaceRouteHeader(
           parsedCustomHeaders.value,
-          workspaceOverride,
+          options.workspaceRouteID,
         );
         if (routedHeaders) {
           formData.append("custom_headers", JSON.stringify(routedHeaders));
@@ -3821,7 +3846,7 @@ export default function Accounts() {
                 : t("accounts.importFailed"),
               "error",
             );
-            return;
+            return false;
           }
           totals.current += data.total ?? 0;
           totals.total += data.total ?? 0;
@@ -3861,6 +3886,7 @@ export default function Accounts() {
       if (importedAccountIDs.length > 0) {
         void maybeOpenInviteGuide(importedAccountIDs);
       }
+      return true;
     } catch (error) {
       setImportProgress({
         show: true,
@@ -3876,6 +3902,7 @@ export default function Accounts() {
         t("accounts.importFailedWithReason", { error: getErrorMessage(error) }),
         "error",
       );
+      return false;
     } finally {
       setImporting(false);
     }
@@ -4012,6 +4039,12 @@ export default function Accounts() {
     }
   };
 
+  const fileImportOptions = {
+    customHeadersText: importCustomHeadersText,
+    workspaceRouteID: importWorkspaceRouteID.trim() || undefined,
+    timezone: importTimezone,
+  };
+
   const handleFileImport = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
     if (files.length === 0) return;
@@ -4020,13 +4053,7 @@ export default function Accounts() {
       return;
     }
     setShowImportPicker(false);
-    await importFiles(
-      files,
-      "txt",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    await importFiles(files, "txt", fileImportOptions);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
@@ -4034,13 +4061,7 @@ export default function Accounts() {
     const files = event.target.files;
     if (!files || files.length === 0) return;
     setShowImportPicker(false);
-    await importFiles(
-      Array.from(files),
-      "json",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    await importFiles(Array.from(files), "json", fileImportOptions);
     if (jsonInputRef.current) jsonInputRef.current.value = "";
   };
 
@@ -4048,13 +4069,7 @@ export default function Accounts() {
     const files = event.target.files;
     if (!files || files.length === 0) return;
     setShowImportPicker(false);
-    await importFiles(
-      Array.from(files),
-      "json_at",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    await importFiles(Array.from(files), "json_at", fileImportOptions);
     if (jsonAtInputRef.current) jsonAtInputRef.current.value = "";
   };
 
@@ -4066,13 +4081,7 @@ export default function Accounts() {
       return;
     }
     setShowImportPicker(false);
-    await importFiles(
-      files,
-      "at_txt",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    await importFiles(files, "at_txt", fileImportOptions);
     if (atFileInputRef.current) atFileInputRef.current.value = "";
   };
 
@@ -4100,22 +4109,10 @@ export default function Accounts() {
     );
 
     if (jsonFiles.length > 0) {
-      await importFiles(
-        jsonFiles,
-        "json",
-        undefined,
-        importCustomHeadersText,
-        importWorkspaceRouteID.trim() || undefined,
-      );
+      await importFiles(jsonFiles, "json", fileImportOptions);
     }
     if (txtFiles.length > 0) {
-      await importFiles(
-        txtFiles,
-        "txt",
-        undefined,
-        importCustomHeadersText,
-        importWorkspaceRouteID.trim() || undefined,
-      );
+      await importFiles(txtFiles, "txt", fileImportOptions);
     }
 
     if (folderInputRef.current) folderInputRef.current.value = "";
@@ -4134,13 +4131,8 @@ export default function Accounts() {
     }
     const blob = new Blob([JSON.stringify(items)], { type: "application/json" });
     const file = new File([blob], "paste.json", { type: "application/json" });
-    await importFiles(
-      [file],
-      "json",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    const imported = await importFiles([file], "json", fileImportOptions);
+    if (!imported) return;
     setShowPasteImport(false);
     setPasteImportText("");
   };
@@ -4174,7 +4166,11 @@ export default function Accounts() {
       }
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       if (format === "json") {
-        const blob = new Blob([JSON.stringify(data, null, 2)], {
+        // CPA 要求认证文件顶层是单个 JSON 对象：只导出一个账号时直接写对象，
+        // 多账号仍用数组（供备份/迁移）。
+        const payload =
+          data.length === 1 ? JSON.stringify(data[0], null, 2) : JSON.stringify(data, null, 2);
+        const blob = new Blob([payload], {
           type: "application/json",
         });
         downloadBlob(blob, `codex2api-codex-${ts}-${data.length}.json`);
@@ -5729,10 +5725,11 @@ export default function Accounts() {
             actionsBelow
             autoRefresh={accountAutoRefresh}
             titleAdornment={
-              <div className="flex items-center gap-2">
+              <div className="flex max-w-full flex-wrap items-center gap-2">
                 <Select
-                  className="w-32"
+                  className="w-auto shrink-0"
                   compact
+                  dropdownMinWidth={192}
                   value={pageMode}
                   onValueChange={(value) => {
                     const mode = value === "personal" ? "personal" : "pool";
@@ -5742,9 +5739,18 @@ export default function Accounts() {
                     setPageMode(mode);
                   }}
                   options={[
-                    { value: "pool", label: t("accounts.pageModePool") },
-                    { value: "personal", label: t("accounts.pageModePersonal") },
-                  ]}
+                    { value: "pool", label: t("accounts.pageModePool"), icon: Rows3 },
+                    { value: "personal", label: t("accounts.pageModePersonal"), icon: LayoutGrid },
+                  ].map(({ value, label, icon: Icon }) => ({
+                    value,
+                    label,
+                    content: (
+                      <span className="flex items-center gap-2 font-medium">
+                        <Icon aria-hidden="true" className="size-4 shrink-0" />
+                        {label}
+                      </span>
+                    ),
+                  }))}
                 />
               </div>
             }
@@ -5876,7 +5882,7 @@ export default function Accounts() {
                       <Button
                         size="sm"
                         className="min-w-0 sm:flex-none"
-                        onClick={() => setShowAdd(true)}
+                        onClick={openAddAccount}
                       >
                         <Plus className="size-3.5" />
                         {t("accounts.addAccount")}
@@ -5921,7 +5927,10 @@ export default function Accounts() {
                         size="sm"
                         className="shrink-0"
                         disabled={importing}
-                        onClick={() => setShowImportPicker(true)}
+                        onClick={() => {
+                          setImportTimezone("");
+                          setShowImportPicker(true);
+                        }}
                       >
                         <Upload className="size-3.5" />
                         <span className="hidden md:inline">
@@ -6884,7 +6893,7 @@ export default function Accounts() {
                 emptyTitle={t("accounts.noData")}
                 emptyDescription={t("accounts.noDataDesc")}
                 action={
-                  <Button onClick={() => setShowAdd(true)}>
+                  <Button onClick={openAddAccount}>
                     {t("accounts.addAccount")}
                   </Button>
                 }
@@ -7432,6 +7441,7 @@ export default function Accounts() {
                       proxy_url: value,
                     })),
                 })}
+                {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
                   value: addCustomHeadersText,
@@ -7465,6 +7475,7 @@ export default function Accounts() {
                       proxy_url: value,
                     })),
                 })}
+                {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
                   value: addCustomHeadersText,
@@ -7501,6 +7512,7 @@ export default function Accounts() {
                       proxy_url: value,
                     })),
                 })}
+                {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
                   value: addCustomHeadersText,
@@ -7531,6 +7543,7 @@ export default function Accounts() {
                   label: t("accounts.importProxyLabel"),
                   onChange: setSessionProxyUrl,
                 })}
+                {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
                   value: addCustomHeadersText,
@@ -7542,6 +7555,11 @@ export default function Accounts() {
                 <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300">
                   {t("accounts.agentIdentityHint")}
                 </div>
+                {renderProxyInput({
+                  value: agentIdentityProxyUrl,
+                  onChange: setAgentIdentityProxyUrl,
+                })}
+                {addTimezoneField}
                 <div>
                   <label className="block mb-2 text-sm font-semibold text-muted-foreground">
                     {t("accounts.agentIdentityJsonLabel")} *
@@ -7634,11 +7652,6 @@ export default function Accounts() {
                     </div>
                   ) : null}
                 </div>
-
-                {renderProxyInput({
-                  value: agentIdentityProxyUrl,
-                  onChange: setAgentIdentityProxyUrl,
-                })}
               </div>
             ) : (
               <div className="space-y-5">
@@ -7668,6 +7681,7 @@ export default function Accounts() {
                       placeholder: t("accounts.oauthProxyUrlPlaceholder"),
                       onChange: setOauthProxyUrl,
                     })}
+                    {addTimezoneField}
                   </>
                 ) : (
                   <>
@@ -7786,6 +7800,7 @@ export default function Accounts() {
               <p className="text-[11px] text-muted-foreground">
                 {t("accounts.importProxyHint")}
               </p>
+              <NewAccountTimezoneField value={importTimezone} onChange={setImportTimezone} />
               {renderCustomHeadersTextarea({
                 value: importCustomHeadersText,
                 onChange: setImportCustomHeadersText,
@@ -8484,102 +8499,15 @@ export default function Accounts() {
                 )}
 
                 {editTab === "account" && isOAuthAccount(editingAccount) ? (
-                  <div className="space-y-4">
-                    <div className="rounded-xl border border-border/80 bg-muted/30 p-4.5 text-sm text-muted-foreground">
-                      <p className="font-semibold text-foreground mb-1">
-                        {t("accounts.oauthEditIntroTitle")}
-                      </p>
-                      <p>{t("accounts.oauthEditIntroDesc")}</p>
-                    </div>
-                    <div>
-                      <label className="block mb-2 text-xs font-semibold text-muted-foreground">
-                        {t("accounts.oauthCurrentAccount")}
-                      </label>
-                      <div className="rounded-lg border border-dashed border-border bg-muted/20 px-3 py-2 text-sm text-muted-foreground">
-                        {formatAccountName(editingAccount)}
-                      </div>
-                    </div>
-                    {editOAuthStep === "generate" ? (
-                      <>
-                        <div className="rounded-xl border border-border/80 bg-muted/30 p-4.5 text-sm text-muted-foreground">
-                          <p className="font-semibold text-foreground mb-1">
-                            {t("accounts.oauthStep1Title")}
-                          </p>
-                          <p>{t("accounts.oauthStep1Desc")}</p>
-                        </div>
-                        {renderProxyInput({
-                          value: editOAuthProxyUrl,
-                          label: t("accounts.oauthProxyUrl"),
-                          placeholder: t("accounts.oauthProxyUrlPlaceholder"),
-                          onChange: setEditOAuthProxyUrl,
-                        })}
-                      </>
-                    ) : (
-                      <>
-                        <div className="rounded-xl border border-border/80 bg-muted/30 p-4.5 text-sm text-muted-foreground">
-                          <p className="font-semibold text-foreground mb-1">
-                            {t("accounts.oauthStep2Title")}
-                          </p>
-                          <p>{t("accounts.oauthStep2Desc")}</p>
-                        </div>
-                        {editOAuthSession && (
-                          <div className="rounded-xl border border-primary/30 bg-primary/5 p-4.5">
-                            <p className="text-xs font-semibold text-muted-foreground mb-2">
-                              {t("accounts.oauthAuthLinkLabel")}
-                            </p>
-                            <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-start">
-                              <a
-                                href={editOAuthSession.auth_url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title={editOAuthSession.auth_url}
-                                className="inline-flex min-h-10 min-w-0 max-w-full flex-1 items-start gap-1.5 overflow-hidden rounded-lg border bg-background px-3 py-2 text-sm font-semibold text-primary hover:bg-muted/50"
-                              >
-                                <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
-                                <span className="block min-w-0 flex-1 break-all leading-relaxed [overflow-wrap:anywhere]">
-                                  {editOAuthSession.auth_url}
-                                </span>
-                              </a>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                onClick={() => void handleEditOAuthCopyLink()}
-                                className="w-full shrink-0 sm:w-auto"
-                              >
-                                <Copy className="size-4" />
-                                {t("common.copy")}
-                              </Button>
-                            </div>
-                          </div>
-                        )}
-                        <div>
-                          <label className="block mb-2 text-xs font-semibold text-muted-foreground">
-                            {t("accounts.oauthCallbackUrlLabel")}
-                          </label>
-                          <Input
-                            placeholder={t("accounts.oauthCallbackUrlPlaceholder")}
-                            value={editOAuthCallbackUrl}
-                            onChange={(event: ChangeEvent<HTMLInputElement>) =>
-                              setEditOAuthCallbackUrl(event.target.value)
-                            }
-                          />
-                          <p className="mt-1.5 text-xs text-muted-foreground">
-                            {t("accounts.oauthCallbackUrlHint")}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleEditOAuthRestart()}
-                          disabled={editOAuthGenerating}
-                          className="text-xs text-muted-foreground hover:text-foreground underline underline-offset-2"
-                        >
-                          {editOAuthGenerating
-                            ? t("accounts.oauthGenerating")
-                            : t("accounts.oauthRestart")}
-                        </button>
-                      </>
-                    )}
-                  </div>
+                  <AccountReauthorizationForm accountName={formatAccountName(editingAccount)} step={editOAuthStep}
+                    session={editOAuthSession} callbackUrl={editOAuthCallbackUrl} onCallbackChange={setEditOAuthCallbackUrl}
+                    onCopy={handleEditOAuthCopyLink} onRestart={handleEditOAuthRestart} busy={editOAuthGenerating}
+                    extraSettings={editOAuthStep === "generate" && renderProxyInput({
+                      value: editOAuthProxyUrl,
+                      label: t("accounts.oauthProxyUrl"),
+                      placeholder: t("accounts.oauthProxyUrlPlaceholder"),
+                      onChange: setEditOAuthProxyUrl,
+                    })} />
                 ) : (
                   <div className="space-y-6">
                     {/* 分组 1: 调度与并发加权 */}
@@ -10589,7 +10517,11 @@ function RecycleBinView({
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       let exportedCount = data.length;
       if (format === "json") {
-        const blob = new Blob([JSON.stringify(data, null, 2)], {
+        // CPA 要求认证文件顶层是单个 JSON 对象：只导出一个账号时直接写对象，
+        // 多账号仍用数组（供备份/迁移）。
+        const payload =
+          data.length === 1 ? JSON.stringify(data[0], null, 2) : JSON.stringify(data, null, 2);
+        const blob = new Blob([payload], {
           type: "application/json",
         });
         downloadBlob(blob, `codex2api-recycle-${ts}-${data.length}.json`);
@@ -11150,37 +11082,6 @@ function formatJSONText(text: string) {
   }
 }
 
-async function copyTextToClipboard(text: string) {
-  if (window.isSecureContext && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return;
-    } catch {
-      // Fall back for browsers that block clipboard writes.
-    }
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "true");
-  textarea.style.position = "fixed";
-  textarea.style.top = "0";
-  textarea.style.left = "0";
-  textarea.style.width = "1px";
-  textarea.style.height = "1px";
-  textarea.style.opacity = "0";
-  textarea.style.pointerEvents = "none";
-  document.body.appendChild(textarea);
-  textarea.focus({ preventScroll: true });
-  textarea.select();
-  textarea.setSelectionRange(0, text.length);
-  const copied = document.execCommand("copy");
-  document.body.removeChild(textarea);
-  if (!copied) {
-    throw new Error("copy failed");
-  }
-}
-
 function filterExistingAPIKeyIDs(
   selected: number[],
   apiKeys: APIKeyRow[],
@@ -11676,22 +11577,6 @@ function SchedulerPriorityBadge({ account }: { account: AccountRow }) {
 // OpenAI reports the $100 Pro tier as "prolite" and the top Pro tier as
 // "promax" — functionally Pro plans with a different usage cap. Keep behavioral comparisons (usage windows, plan filter,
 // scheduler bias) aligned with the Go side by folding it into "pro".
-function normalizePlanType(planType?: string): string {
-  const raw = (planType || "").toLowerCase().trim();
-  if (raw === "prolite" || raw === "pro_lite" || raw === "pro-lite")
-    return "pro";
-  if (raw === "promax" || raw === "pro_max" || raw === "pro-max")
-    return "pro";
-  if (
-    raw === "ent26" ||
-    raw === "enterprise_cbp_usage_based" ||
-    raw === "enterprise_cbp_automation"
-  )
-    return "enterprise";
-  if (raw === "edu_plus" || raw === "edu_pro") return "edu";
-  return raw;
-}
-
 function isFutureTime(value?: string): boolean {
   if (!value) return false;
   const timestamp = Date.parse(value);
@@ -11759,6 +11644,8 @@ function isRateLimitedAccount(account: AccountRow): boolean {
 function getAccountRateLimitWindow(
   account: AccountRow,
 ): RateLimitWindow | null {
+  const pause = getAccountQuotaPausePresentation(account);
+  if (pause) return pause.window;
   const status = (account.status || "").toLowerCase();
   const reason = (account.cooldown_reason || "").toLowerCase();
   const explicitlyRateLimited =
@@ -12019,105 +11906,8 @@ function OperationProgressToast({
   );
 }
 
-function formatPlanLabel(planType?: string): string {
-  const raw = (planType || "").trim();
-  if (!raw) return "-";
-  const lower = raw.toLowerCase();
-  if (lower === "prolite" || lower === "pro_lite" || lower === "pro-lite")
-    return "ProLite";
-  if (lower === "promax" || lower === "pro_max" || lower === "pro-max")
-    return "ProMax";
-  if (lower === "self_serve_business_prolite") return "team5x";
-  if (lower === "self_serve_business_usage_based") return "Business";
-  if (lower === "ent26" || lower === "enterprise_cbp_usage_based")
-    return "Enterprise";
-  if (lower === "enterprise_cbp_automation") return "Enterprise (Automation)";
-  if (lower === "edu_plus") return "Edu Plus";
-  if (lower === "edu_pro") return "Edu Pro";
-  return raw;
-}
-
-function isWorkspacePlan(planType?: string): boolean {
-  const normalized = normalizePlanType(planType);
-  return (
-    normalized === "team" ||
-    normalized === "teamplus" ||
-    normalized === "k12" ||
-    normalized === "edu" ||
-    normalized === "education"
-  );
-}
-
 function accountWorkspaceId(account: Pick<AccountRow, "effective_workspace_id" | "token_workspace_id">): string {
   return (account.effective_workspace_id || account.token_workspace_id || "").trim();
-}
-
-function PlanBadge({
-  planType,
-  workspaceId,
-}: {
-  planType?: string;
-  workspaceId?: string;
-}) {
-  const { t } = useTranslation();
-  const label = formatPlanLabel(planType);
-  if (label === "-")
-    return <span className="text-[12px] text-muted-foreground">-</span>;
-
-  const style: Record<string, string> = {
-    pro: "bg-violet-100 text-violet-700 ring-violet-500/30 dark:bg-violet-500/20 dark:text-violet-300 dark:ring-violet-400/30",
-    prolite:
-      "bg-purple-50 text-purple-600 ring-purple-400/25 dark:bg-purple-500/15 dark:text-purple-300 dark:ring-purple-400/25",
-    promax:
-      "bg-fuchsia-100 text-fuchsia-700 ring-fuchsia-500/35 dark:bg-fuchsia-500/20 dark:text-fuchsia-300 dark:ring-fuchsia-400/35",
-    plus: "bg-blue-100 text-blue-700 ring-blue-500/30 dark:bg-blue-500/20 dark:text-blue-300 dark:ring-blue-400/30",
-    team: "bg-amber-100 text-amber-700 ring-amber-500/30 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-400/30",
-    k12: "bg-emerald-100 text-emerald-700 ring-emerald-500/30 dark:bg-emerald-500/20 dark:text-emerald-300 dark:ring-emerald-400/30",
-    free: "bg-zinc-100 text-zinc-500 ring-zinc-400/20 dark:bg-zinc-500/10 dark:text-zinc-400 dark:ring-zinc-400/15",
-  };
-
-  const normalized = normalizePlanType(planType);
-  const key =
-    normalized === "pro" && label === "ProLite"
-      ? "prolite"
-      : normalized === "pro" && label === "ProMax"
-        ? "promax"
-        : label === "team5x"
-        ? "team"
-        : normalized;
-  const cls =
-    style[key] ||
-    "bg-slate-100 text-slate-600 ring-slate-400/20 dark:bg-slate-500/15 dark:text-slate-300 dark:ring-slate-400/20";
-  const trimmedWorkspaceId = workspaceId?.trim() ?? "";
-  const badge = (
-    <span
-      className={`inline-flex min-w-0 max-w-full items-center truncate rounded-md px-2.5 py-1 text-[13px] font-semibold ring-1 ring-inset ${cls}`}
-    >
-      {label}
-    </span>
-  );
-  if (!isWorkspacePlan(planType) || !trimmedWorkspaceId) {
-    return badge;
-  }
-
-  return (
-    <TooltipProvider delayDuration={0} skipDelayDuration={0}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className="inline-flex min-w-0 max-w-full cursor-help">
-            {badge}
-          </span>
-        </TooltipTrigger>
-        <TooltipContent
-          side="top"
-          sideOffset={6}
-          className="max-w-[360px] font-mono text-[11px]"
-        >
-          {t("accounts.planWorkspaceId", { id: trimmedWorkspaceId })}
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  );
 }
 
 function getDefaultScoreBias(planType?: string): number {
@@ -12667,7 +12457,7 @@ function AccountMobileCard({
   const showMetadata = showTags || showColumn("groups") || showColumn("proxy");
 
   return (
-    <article
+    <AccountCardSurface
       className={cn(
         "codex-account-card",
         isPersonal && "codex-account-card--personal",
@@ -12685,8 +12475,8 @@ function AccountMobileCard({
           <div className="account-state-overlay__scrim absolute inset-0" />
         </div>
       )}
-      <header className="codex-account-card__header">
-        <div className="codex-account-card__identity">
+      <AccountCardHeader
+        identity={<>
           <button
             type="button"
             className="codex-account-card__avatar"
@@ -12750,8 +12540,8 @@ function AccountMobileCard({
               aria-label={fullName}
             />
           </label>
-        </div>
-        <div className="codex-account-card__topline">
+        </>}
+        topline={<>
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             {showColumn("plan") && (
               <PlanBadge
@@ -12837,8 +12627,8 @@ function AccountMobileCard({
               <AccountConcurrencyBadge account={account} />
             </div>
           ) : null}
-        </div>
-      </header>
+        </>}
+      />
 
       <div className="codex-account-card__notices">
         {overlayKind === "overload" && (
@@ -12867,73 +12657,56 @@ function AccountMobileCard({
         )}
       </div>
 
-      {(showUsage || showMetrics) && (
-        <div className="codex-account-card__body">
-          {showUsage && (
-            <section className="codex-account-card__usage" aria-label={t("accounts.cardUsageTitle")}>
-              <div className="codex-account-card__section-title">
-                <span className="inline-flex items-center gap-1.5 font-medium">
-                  <Gauge className="size-3.5 text-primary/80" />
-                  {t("accounts.cardUsageTitle")}
+      <AccountCardBody
+        usageAction={
+          <AccountCardDetailLink onClick={onUsage} title={t("accounts.usageDetail")} />
+        }
+        usage={showUsage && (
+          <>
+            <UsageCell account={account} wide onRefreshed={onUsageRefreshed} />
+            <div
+              className="codex-account-card__health"
+              title={t("accounts.healthSummary", {
+                health: formatHealthTier(account.health_tier, t),
+                score: Math.round(getDispatchScore(account)),
+                concurrency: account.dynamic_concurrency_limit ?? "-",
+              })}
+            >
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground">
+                <span>{t("accounts.healthBarLabel")}</span>
+                <span className="codex-account-card__health-tier" data-health={account.health_tier}>
+                  {formatHealthTier(account.health_tier, t)}
                 </span>
-                <button
-                  type="button"
-                  className="codex-account-card__usage-link"
-                  onClick={onUsage}
-                  title={t("accounts.usageDetail")}
-                >
-                  {t("accounts.cardDetails")}
-                  <ExternalLink className="size-3" />
-                </button>
               </div>
-              <UsageCell account={account} wide onRefreshed={onUsageRefreshed} />
-              <div
-                className="codex-account-card__health"
-                title={t("accounts.healthSummary", {
-                  health: formatHealthTier(account.health_tier, t),
-                  score: Math.round(getDispatchScore(account)),
-                  concurrency: account.dynamic_concurrency_limit ?? "-",
-                })}
-              >
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground">
-                  <span>{t("accounts.healthBarLabel")}</span>
-                  <span className="codex-account-card__health-tier" data-health={account.health_tier}>
-                    {formatHealthTier(account.health_tier, t)}
-                  </span>
-                </div>
-                <AccountHealthBar buckets={healthBuckets} />
-                <AccountIntelligenceBar bar={intelligenceBar} accountID={account.id} accountName={account.email || account.name} error={intelligenceError} />
-              </div>
-            </section>
-          )}
-
-          {showMetrics && (
-            <div className="codex-account-card__metrics-slot">
-              <div className="codex-account-card__metrics">
-                {showColumn("requests") && (
-                  <AccountCardMetric
-                    label={t("accounts.requests")}
-                    icon={<Activity className="size-3.5 text-muted-foreground/90" />}
-                  >
-                    <RequestCountPills account={account} compact variant="card" />
-                  </AccountCardMetric>
-                )}
-                {showColumn("billed") && (
-                  <AccountCardMetric
-                    label={t("accounts.billed")}
-                    icon={<Wallet className="size-3.5 text-muted-foreground/90" />}
-                  >
-                    <BilledCell
-                      account={account}
-                      onOpenOfficial={onOpenOfficialUsage}
-                    />
-                  </AccountCardMetric>
-                )}
-              </div>
+              <AccountHealthBar buckets={healthBuckets} />
+              <AccountIntelligenceBar bar={intelligenceBar} accountID={account.id} accountName={account.email || account.name} error={intelligenceError} />
             </div>
-          )}
-        </div>
-      )}
+          </>
+        )}
+        metrics={showMetrics && (
+          <>
+            {showColumn("requests") && (
+              <AccountCardMetric
+                label={t("accounts.requests")}
+                icon={<Activity className="size-3.5 text-muted-foreground/90" />}
+              >
+                <RequestCountPills account={account} compact variant="card" />
+              </AccountCardMetric>
+            )}
+            {showColumn("billed") && (
+              <AccountCardMetric
+                label={t("accounts.billed")}
+                icon={<Wallet className="size-3.5 text-muted-foreground/90" />}
+              >
+                <BilledCell
+                  account={account}
+                  onOpenOfficial={onOpenOfficialUsage}
+                />
+              </AccountCardMetric>
+            )}
+          </>
+        )}
+      />
 
       {showMetadata && (
         <div className="codex-account-card__metadata">
@@ -12963,45 +12736,13 @@ function AccountMobileCard({
       {(showColumn("updatedAt") || showColumn("importTime")) && (
         <dl className="codex-account-card__timestamps">
           {showColumn("updatedAt") && (
-            <div>
-              <dt>
-                <RefreshCw className="size-3 text-muted-foreground/75" />
-                <span>{t("accounts.updatedAt")}</span>
-              </dt>
-              <dd>
-                <time dateTime={account.updated_at} title={formatBeijingTime(account.updated_at)}>
-                  {formatRelativeTime(account.updated_at)}
-                </time>
-              </dd>
-            </div>
+            <AccountCardTimestamp icon={<RefreshCw className="size-3 text-muted-foreground/75" />} label={t("accounts.updatedAt")} value={account.updated_at} />
           )}
           {showColumn("updatedAt") && lazyMode && (
-            <div>
-              <dt>
-                <Clock className="size-3 text-muted-foreground/75" />
-                <span>{t("accounts.usageUpdatedAtShort")}</span>
-              </dt>
-              <dd>
-                {account.codex_usage_updated_at ? (
-                  <time dateTime={account.codex_usage_updated_at} title={formatBeijingTime(account.codex_usage_updated_at)}>
-                    {formatRelativeTime(account.codex_usage_updated_at)}
-                  </time>
-                ) : t("accounts.noUsageUpdatedAt")}
-              </dd>
-            </div>
+            <AccountCardTimestamp icon={<Clock className="size-3 text-muted-foreground/75" />} label={t("accounts.usageUpdatedAtShort")} value={account.codex_usage_updated_at} fallback={t("accounts.noUsageUpdatedAt")} />
           )}
           {showColumn("importTime") && (
-            <div>
-              <dt>
-                <FolderOpen className="size-3 text-muted-foreground/75" />
-                <span>{t("accounts.importTime")}</span>
-              </dt>
-              <dd>
-                <time dateTime={account.created_at} title={formatBeijingTime(account.created_at)}>
-                  {formatBeijingTime(account.created_at).slice(0, 10)}
-                </time>
-              </dd>
-            </div>
+            <AccountCardTimestamp icon={<FolderOpen className="size-3 text-muted-foreground/75" />} label={t("accounts.importTime")} value={account.created_at} dateOnly />
           )}
         </dl>
       )}
@@ -13042,27 +12783,7 @@ function AccountMobileCard({
           onDelete={onDelete}
         />
       </footer>
-    </article>
-  );
-}
-
-function AccountCardMetric({
-  label,
-  icon,
-  children,
-}: {
-  label: string;
-  icon: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <div className="codex-account-card__metric">
-      <div className="codex-account-card__metric-label">
-        {icon}
-        <span>{label}</span>
-      </div>
-      <div className="codex-account-card__metric-value">{children}</div>
-    </div>
+    </AccountCardSurface>
   );
 }
 
@@ -13140,70 +12861,14 @@ function hasUsageWindowDetail(detail?: AccountRow["usage_5h_detail"]): boolean {
   );
 }
 
-// 用量进度条颜色
-function usageBarColor(pct: number): string {
-  if (pct >= 90) return "bg-red-500";
-  if (pct >= 70) return "bg-amber-500";
-  return "bg-emerald-500";
-}
-
-// 标签 / 条 / 百分比 三列固定，避免 7d 与 spark 把进度条拉成不同长度。
-const USAGE_BAR_LABEL_CLASS =
-  "w-10 shrink-0 text-[11px] font-medium text-muted-foreground";
-const USAGE_BAR_TRACK_CLASS =
-  "account-usage-track h-1.5 w-[88px] shrink-0 rounded-full bg-muted overflow-hidden";
-const USAGE_BAR_META_CLASS =
-  "account-usage-meta text-[11px] font-medium text-muted-foreground mt-0.5 pl-[46px]";
-
 // 单行用量进度条
-function UsageBar({
-  label,
-  pct,
-  resetAt,
-  detail,
-}: {
-  label: string;
-  pct: number;
-  resetAt?: string;
-  detail?: AccountRow["usage_5h_detail"];
-}) {
-  const resetTime = formatResetAt(resetAt);
+const USAGE_BAR_LABEL_CLASS = "w-10 shrink-0 text-[11px] font-medium text-muted-foreground";
+function UsageBar({ label, pct, resetAt, detail }: { label: string; pct: number; resetAt?: string; detail?: AccountRow["usage_5h_detail"] }) {
   const { t } = useTranslation();
   const detailText = hasUsageWindowDetail(detail)
     ? `${formatCompactUsageNumber(detail?.requests)} ${t("accounts.usageReqUnit")} / ${formatCompactUsageNumber(detail?.tokens)} ${t("accounts.usageTokUnit")}`
-    : "";
-  return (
-    <div className="account-usage-window">
-      <div className="flex items-center gap-1.5">
-        <span className={USAGE_BAR_LABEL_CLASS}>{label}</span>
-        <div
-          className={USAGE_BAR_TRACK_CLASS}
-          role="progressbar"
-          aria-label={label}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.max(0, Math.min(100, pct))}
-          aria-valuetext={`${pct.toFixed(1)}%`}
-        >
-          <div
-            className={`h-full rounded-full transition-all ${usageBarColor(pct)}`}
-            style={{ width: `${Math.min(100, pct)}%` }}
-          />
-        </div>
-        <span className="w-[42px] shrink-0 text-right text-[12px] font-semibold tabular-nums">
-          {pct.toFixed(1)}%
-        </span>
-      </div>
-      <div className="account-usage-window__details">
-        {detailText && <div className={USAGE_BAR_META_CLASS}>{detailText}</div>}
-        {resetTime && (
-          <div className={USAGE_BAR_META_CLASS} title={resetTime.title}>
-            ⏱ {resetTime.label}
-          </div>
-        )}
-      </div>
-    </div>
-  );
+    : undefined;
+  return <AccountUsageBar label={label} pct={pct} resetAt={resetAt} detailText={detailText} />;
 }
 
 function UsageWindowStat({
@@ -13702,6 +13367,8 @@ function formatOfficialUSD(value: number): string {
 function getAccountStatusCountdownUntil(
   account: AccountRow,
 ): string | undefined {
+  const pause = getAccountQuotaPausePresentation(account);
+  if (pause) return pause.resetAt;
   const status = account.status;
   const rateLimited =
     status === "rate_limited" ||

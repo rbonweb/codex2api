@@ -279,10 +279,22 @@ func (db *DB) applyUsageHourlyRollupWithExec(ctx context.Context, execer sqlExec
 	maxID := slices.Max(ids)
 	for start := 0; start < len(ids); start += usageHourlyMaintainIDChunk {
 		chunk := ids[start:min(start+usageHourlyMaintainIDChunk, len(ids))]
-		placeholders := dbPlaceholders(false, 1, len(chunk))
-		where := "u.id IN (" + strings.Join(placeholders, ", ") + `)
+		var where string
+		var args []interface{}
+		if db.isSQLite() {
+			placeholders := dbPlaceholders(false, 1, len(chunk))
+			where = "u.id IN (" + strings.Join(placeholders, ", ") + `)
 			AND u.id > COALESCE((SELECT backfill_to_id FROM usage_log_hourly_state WHERE id = 1), 0)`
-		if _, err := execer.ExecContext(ctx, db.usageHourlyUpsertSQL(where), argsFromInt64s(chunk)...); err != nil {
+			args = argsFromInt64s(chunk)
+		} else {
+			// One array parameter keeps the SQL text identical for every chunk size. A
+			// placeholder per id made a new statement text per size, and the driver caches
+			// each of them in the backend process.
+			where = `u.id = ANY($1)
+			AND u.id > COALESCE((SELECT backfill_to_id FROM usage_log_hourly_state WHERE id = 1), 0)`
+			args = []interface{}{postgresInt8Array(chunk)}
+		}
+		if _, err := execer.ExecContext(ctx, db.usageHourlyUpsertSQL(where), args...); err != nil {
 			return err
 		}
 	}

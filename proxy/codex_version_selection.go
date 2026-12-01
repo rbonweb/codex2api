@@ -74,21 +74,38 @@ func resolveCodexCLISelection(spec *codexUAKindSpec, choice codexVersionSelectio
 }
 
 func selectCodexClientPair(spec *codexUAKindSpec, target, floor string) (codexUAVersionPair, bool) {
-	pairs := make([]codexUAVersionPair, 0)
+	cachedPairs := make([]codexUAVersionPair, 0)
 	for _, cached := range codexClientVersionTarget(string(spec.Kind), target).Pairs {
-		pairs = append(pairs, codexUAVersionPair{CLIVersion: cached.CLIVersion, AppVersion: cached.AppVersion})
+		cachedPairs = append(cachedPairs, codexUAVersionPair{CLIVersion: cached.CLIVersion, AppVersion: cached.AppVersion})
 	}
+	// The cache comes first; when it has no pair that meets the floor, fall back to the built-in
+	// spec.VersionPairs so an unsynchronized deployment still gets a built-in higher-version pair
+	// after the floor is raised, instead of returning codex_client_version_unavailable
+	// (HTTP 503, not retryable).
+	if pair, ok := firstCodexPairMeetingFloor(cachedPairs, floor); ok {
+		return pair, true
+	}
+	if pair, ok := firstCodexPairMeetingFloor(spec.VersionPairs, floor); ok {
+		return pair, true
+	}
+	return codexUAVersionPair{}, false
+}
+
+// firstCodexPairMeetingFloor picks the newest pair that meets the minimum version from the given
+// pairs (sorted by app build number, newest first). A false result means no pair meets the floor.
+func firstCodexPairMeetingFloor(pairs []codexUAVersionPair, floor string) (codexUAVersionPair, bool) {
 	if len(pairs) == 0 {
-		pairs = append(pairs, spec.VersionPairs...)
+		return codexUAVersionPair{}, false
 	}
-	sort.SliceStable(pairs, func(i, j int) bool {
-		if pairs[i].AppVersion != pairs[j].AppVersion {
-			return codexBuildIsNewer(pairs[i].AppVersion, pairs[j].AppVersion)
+	sorted := append([]codexUAVersionPair(nil), pairs...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].AppVersion != sorted[j].AppVersion {
+			return codexBuildIsNewer(sorted[i].AppVersion, sorted[j].AppVersion)
 		}
-		cmp, valid := compareCodexClientVersions(pairs[i].CLIVersion, pairs[j].CLIVersion)
+		cmp, valid := compareCodexClientVersions(sorted[i].CLIVersion, sorted[j].CLIVersion)
 		return valid && cmp > 0
 	})
-	for _, pair := range pairs {
+	for _, pair := range sorted {
 		if codexVersionAtLeast(pair.CLIVersion, floor) {
 			return pair, true
 		}

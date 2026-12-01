@@ -5,9 +5,10 @@ import (
 	"strings"
 )
 
-var gptImage25ModelPattern = regexp.MustCompile(`^(gpt-image-2\.5-(?:flare|sunburst))(?:-\d{4}-\d{2}-\d{2})?(?:-(?:2k|4k))?$`)
+var gptImage25ModelPattern = regexp.MustCompile(`^(gpt-image-2\.[56]-(?:flare|sunburst)|gpt-image-2\.6)(?:-\d{4}-\d{2}-\d{2})?(?:-(?:2k|4k))?$`)
 
 // GPTImage25BillingModel 将日期快照和本地尺寸别名归到对应的图片模型费率。
+// Supports gpt-image-2.5 and gpt-image-2.6 with their flare/sunburst/size variants.
 func GPTImage25BillingModel(model string) string {
 	match := gptImage25ModelPattern.FindStringSubmatch(strings.ToLower(strings.TrimSpace(model)))
 	if len(match) == 0 {
@@ -36,7 +37,9 @@ func UsageLogCostBreakdown(log *UsageLogInput) CostBreakdown {
 	}
 	model = daybreakBillingModel(model, log.DaybreakProgram)
 	if GPTImage25BillingModel(model) == "" {
-		return CalculateCostBreakdownWithCacheWrites(log.InputTokens, log.OutputTokens, log.CachedTokens, log.CacheWrite5mTokens, log.CacheWrite1hTokens, model, usageLogBillingServiceTier(log))
+		// Resolve the Ultrafast multiplier at the record's own billing time so historical logs are
+		// not recomputed on the current clock after the promo period ends; a zero CreatedAt falls back to the current time.
+		return CalculateCostBreakdownWithCacheWritesAt(log.InputTokens, log.OutputTokens, log.CachedTokens, log.CacheWrite5mTokens, log.CacheWrite1hTokens, model, usageLogBillingServiceTier(log), log.CreatedAt)
 	}
 	return imageTokenCostBreakdown(log.InputTokens, log.OutputTokens, log.CachedTokens, log.ImageInputTokens, log.ImageOutputTokens, log.CachedImageInputTokens, GetModelPricing(model))
 }

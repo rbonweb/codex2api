@@ -45,7 +45,8 @@ func TestCodexClientIdentitySelectsCompletePairAndManualOverrides(t *testing.T) 
 	}{
 		{"newest app with alpha", codexVersionSelection{}, "0.158.0-alpha.2.1", "26.928.31416", false},
 		{"stable floor excludes alpha", codexVersionSelection{VersionFloor: "0.158.0"}, "0.159.2", "26.927.1", false},
-		{"unavailable floor", codexVersionSelection{VersionFloor: "0.160.0"}, "", "", true},
+		{"cached below floor falls back to builtin", codexVersionSelection{VersionFloor: "0.160.0"}, "0.170.0", "26.1111.71025", false},
+		{"unavailable floor", codexVersionSelection{VersionFloor: "0.171.0"}, "", "", true},
 		{"CLI override keeps default app", codexVersionSelection{CLIOverride: "0.140.0", VersionFloor: "0.999.0"}, "0.140.0", "26.928.31416", false},
 		{"app override leaves auto CLI floor", codexVersionSelection{AppOverride: "99.1.1", VersionFloor: "0.158.0"}, "0.159.2", "99.1.1", false},
 		{"both overrides", codexVersionSelection{CLIOverride: "0.140.0-alpha.1", AppOverride: "99.1.1", VersionFloor: "9.999.0"}, "0.140.0-alpha.1", "99.1.1", false},
@@ -65,7 +66,13 @@ func TestCodexClientIdentityPreviewMatchesOutboundAndArchitecture(t *testing.T) 
 	codexTestIdentityCache(t)
 	settings := CurrentRuntimeSettings()
 	settings.ClientCompatMode, settings.CodexMinCLIVersion, settings.CodexSyncedCLIVersion = ClientCompatModeForce, "0.999.0", "0.200.0"
-	for _, cfg := range []string{`{"client_kind":"codex-desktop","os_name":"Mac OS","arch":"arm64"}`, `{"client_kind":"codex-desktop","os_name":"Windows","arch":"x86_64"}`} {
+	for _, tc := range []struct {
+		osName, arch, target, cliVersion, source string
+	}{
+		{"Mac OS", "arm64", "darwin-arm64", "0.158.1-alpha.1", "official_appcast"},
+		{"Windows", "x86_64", "win32-x64", "0.158.0-alpha.2.1", "third_party_windows_mapping"},
+	} {
+		cfg := fmt.Sprintf(`{"client_kind":"codex-desktop","os_name":%q,"arch":%q}`, tc.osName, tc.arch)
 		settings.CodexUserAgentConfig = cfg
 		ApplyRuntimeSettings(settings)
 		identity, err := ResolveCodexOutboundClientIdentity(CodexClientIdentityInput{})
@@ -76,8 +83,9 @@ func TestCodexClientIdentityPreviewMatchesOutboundAndArchitecture(t *testing.T) 
 		if err != nil || identity.Version != preview.Persona.Version || identity.UserAgent != preview.Persona.UserAgent || preview.Persona.AppVersion != "26.928.31416" {
 			t.Fatalf("preview mismatch: %+v / %+v / %v", identity, preview, err)
 		}
-		if strings.Contains(cfg, "Mac OS") && identity.Version != "0.158.1-alpha.1" {
-			t.Fatalf("wrong architecture: %+v", identity)
+		if identity.Version != tc.cliVersion || preview.Persona.TargetPlatform != tc.target ||
+			preview.Persona.Source != tc.source || preview.Persona.Status != "verified" {
+			t.Fatalf("wrong version or platform for %s: %+v / %+v", cfg, identity, preview.Persona)
 		}
 	}
 }
