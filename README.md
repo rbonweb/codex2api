@@ -145,7 +145,7 @@ Run it as a full **PostgreSQL + Redis** production stack or as a single-containe
 Standard image mode:
 
 ```bash
-git clone https://github.com/james-6-23/codex2api.git
+git clone https://github.com/rbonweb/codex2api.git
 cd codex2api
 cp .env.example .env
 docker compose pull

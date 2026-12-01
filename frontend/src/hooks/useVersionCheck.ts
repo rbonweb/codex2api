@@ -3,8 +3,10 @@ import { api } from '../api'
 import type { SystemUpdateInfo } from '../types'
 import { hasRemoteUpdate, normalizeVersion, resolveBuildVersions, versionLabel } from '../lib/versionCheck'
 
-const REMOTE_RELEASE_CACHE_KEY = 'codex2api_latest_release'
-const LEGACY_UPDATE_CACHE_KEY = 'codex2api_latest_version'
+// The key changed when the release source moved to this fork: an entry under the
+// old key may hold an upstream release, so it is never read and is removed on sight.
+const REMOTE_RELEASE_CACHE_KEY = 'codex2api_latest_release_fork'
+const LEGACY_UPDATE_CACHE_KEYS = ['codex2api_latest_version', 'codex2api_latest_release']
 const CACHE_TTL = 10 * 60 * 1000
 const POLL_INTERVAL = 30 * 60 * 1000
 
@@ -28,7 +30,7 @@ function remoteReleaseFromInfo(info: Pick<SystemUpdateInfo, 'latest_version' | '
 
 function clearLegacyUpdateCache() {
   try {
-    localStorage.removeItem(LEGACY_UPDATE_CACHE_KEY)
+    for (const key of LEGACY_UPDATE_CACHE_KEYS) localStorage.removeItem(key)
   } catch {
     // ignore localStorage failures
   }
