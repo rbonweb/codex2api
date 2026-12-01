@@ -407,21 +407,26 @@ func (db *DB) Label() string {
 	return "PostgreSQL"
 }
 
-func (db *DB) SetMaxOpenConns(n int) {
+// SetMaxOpenConns resizes the pool and returns the size that was applied. For
+// PostgreSQL the DATABASE_MAX_OPEN_CONNS ceiling clamps n, and the idle limit
+// follows DATABASE_MAX_IDLE_CONNS instead of growing with the pool.
+func (db *DB) SetMaxOpenConns(n int) int {
 	if db == nil || db.conn == nil {
-		return
+		return n
 	}
 	if db.isSQLite() {
 		if db.sqliteSingleConn {
 			db.conn.SetMaxOpenConns(1)
 			db.conn.SetMaxIdleConns(1)
-			return
+			return 1
 		}
 		applySQLiteConnLimits(db.conn, n)
-		return
+		return n
 	}
+	n = db.poolCfg.clampOpen(n)
 	db.conn.SetMaxOpenConns(n)
-	db.conn.SetMaxIdleConns(n / 2)
+	db.conn.SetMaxIdleConns(db.poolCfg.idleFor(n))
+	return n
 }
 
 func (db *DB) insertRowID(ctx context.Context, postgresQuery string, sqliteQuery string, args ...interface{}) (int64, error) {

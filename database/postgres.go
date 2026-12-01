@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/codex2api/internal/openaiidentity"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
@@ -198,6 +200,7 @@ type sqlExecer interface {
 type DB struct {
 	conn              *sql.DB
 	driver            string
+	poolCfg           PostgresPoolConfig // PostgreSQL only; see postgres_pool.go
 	authCacheScope    string
 	runtimeCacheScope string
 
@@ -394,7 +397,15 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 	}
 	sqliteSingleConn := driver == "sqlite" && strings.TrimSpace(dsn) == ":memory:"
 
-	conn, err := sql.Open(driverName, dsn)
+	var poolCfg PostgresPoolConfig
+	var conn *sql.DB
+	var err error
+	if driver == "sqlite" {
+		conn, err = sql.Open(driverName, dsn)
+	} else {
+		poolCfg = LoadPostgresPoolConfig(os.Getenv, log.Printf)
+		conn, err = openPostgresPool(dsn, poolCfg)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("连接数据库失败: %w", err)
 	}
@@ -408,11 +419,15 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 			applySQLiteConnLimits(conn, defaultSQLiteMaxOpenConns)
 		}
 	} else {
-		// 高并发场景：大量 RT 刷新 + 前端查询 + 使用日志写入 并行
-		conn.SetMaxOpenConns(100)                 // 增加最大打开连接数以处理更高并发
-		conn.SetMaxIdleConns(50)                  // 增加空闲连接数以保持热连接
-		conn.SetConnMaxLifetime(60 * time.Minute) // 增加连接最大生存时间
-		conn.SetConnMaxIdleTime(30 * time.Minute) // 增加空闲连接最大闲置时间
+		// Every PostgreSQL connection is a server process holding its own memory, so
+		// the pool is bounded and idle connections are released quickly. The size is
+		// raised or lowered later by the persisted pg_max_conns setting, never above
+		// the DATABASE_MAX_OPEN_CONNS ceiling when that is set.
+		open := poolCfg.clampOpen(poolCfg.MaxOpen)
+		conn.SetMaxOpenConns(open)
+		conn.SetMaxIdleConns(poolCfg.idleFor(open))
+		conn.SetConnMaxLifetime(poolCfg.ConnMaxLifetime)
+		conn.SetConnMaxIdleTime(poolCfg.ConnMaxIdleTime)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -421,11 +436,20 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 	if err := conn.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("数据库连接测试失败: %w", err)
 	}
+	if driver != "sqlite" {
+		// Bound the pool by what the server can serve (small managed plans offer few
+		// connections), then re-apply the sizes with the final ceiling.
+		poolCfg = poolCfg.adaptToServer(ctx, conn, log.Printf)
+		open := poolCfg.clampOpen(poolCfg.MaxOpen)
+		conn.SetMaxOpenConns(open)
+		conn.SetMaxIdleConns(poolCfg.idleFor(open))
+	}
 
 	backgroundTaskCtx, backgroundTaskCancel := context.WithCancel(context.Background())
 	db := &DB{
 		conn:                 conn,
 		driver:               driver,
+		poolCfg:              poolCfg,
 		logStop:              make(chan struct{}),
 		logFlushNotify:       make(chan struct{}, 1),
 		sqliteSingleConn:     sqliteSingleConn,
@@ -1391,6 +1415,7 @@ func (db *DB) migrate(ctx context.Context) error {
 		created_at BIGINT NOT NULL,
 		PRIMARY KEY (api_key_id, rule_id, request_id)
 	);
+	CREATE INDEX IF NOT EXISTS idx_api_key_model_request_ledger_created ON api_key_model_request_ledger(created_at);
 	CREATE TABLE IF NOT EXISTS api_key_scope_counters (
 		api_key_id BIGINT NOT NULL,
 		scope_type VARCHAR(16) NOT NULL,
@@ -5010,7 +5035,13 @@ func (db *DB) batchInsertLogsChunk(ctx context.Context, tx *sql.Tx, batch []usag
 		VALUES %s
 		RETURNING id`, strings.Join(valueStrings, ","))
 
-	rows, err := tx.QueryContext(ctx, query, valueArgs...)
+	// The statement text changes with the row count (up to 900 distinct texts of up to
+	// 64k placeholders). pgx's default statement cache would keep every one of them as a
+	// server-side prepared statement in this connection's backend process, which is the
+	// largest single contributor to backend memory growth. QueryExecModeExec sends the
+	// statement unnamed, in one round trip, so nothing is cached on either side. The
+	// mode is read from the first argument and does not shift the $n numbering.
+	rows, err := tx.QueryContext(ctx, query, append([]interface{}{pgx.QueryExecModeExec}, valueArgs...)...)
 	if err != nil {
 		return nil, err
 	}
