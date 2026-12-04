@@ -103,6 +103,7 @@ export interface AccountRow {
   verified_email?: boolean
   base_url?: string
   models?: string[]
+  models_source?: 'manual' | 'upstream'
   model_mapping?: string
   codex_fingerprint_mode?: CodexFingerprintMode
   timezone?: string
@@ -1342,6 +1343,8 @@ export interface SystemSettings {
   fast_scheduler_enabled: boolean
   scheduler_engine: 'legacy' | 'shadow' | 'indexed'
   codex_force_websocket: boolean
+  codex_plan_model_allowlists: Record<string, string[]>
+  codex_model_auto_sync_mode: 'off' | 'free' | 'all'
   codex_telemetry_enabled: boolean
   codex_telemetry_timing_debug: boolean
   codex_request_compression: boolean
@@ -1444,6 +1447,7 @@ export interface SystemSettings {
   prompt_filter_review_fail_closed: boolean
   client_compat_mode: 'preserve' | 'auto' | 'force' | string
   codex_min_cli_version: string
+  codex_images_native_enabled: boolean
   codex_images_main_model: string
   codex_images_default_main_model?: string
   codex_cli_version_sync_enabled: boolean
@@ -2717,6 +2721,10 @@ export interface UsageLog {
   effective_model: string
   daybreak_program?: string
   /** 上游响应自报的模型名（未自报/历史行为空）。 */
+  image_sent_model?: string
+  image_reported_model?: string
+  image_driver_model?: string
+  imagegen_request_id?: string
   upstream_response_model?: string
   /** 三态：undefined/null=上游未自报无法比对；true/false=自报与实发是否一致。 */
   upstream_model_mismatch?: boolean | null
@@ -3138,7 +3146,7 @@ export interface PublicAPIKeyWindowUsage {
   cost_exempted?: number
   /** 窗口内最早一笔用量时间(无用量时缺省)。 */
   oldest_at?: ISODateString
-  /** fixed=自然日固定窗口(reset_at 清零);sliding=滑动窗口(decay_at 开始回落)。 */
+  /** fixed = calendar day or fixed 7-day cycle (cleared at reset_at); sliding = rolling window (starts decaying at decay_at). */
   window_kind: 'fixed' | 'sliding'
   reset_at?: ISODateString
   decay_at?: ISODateString

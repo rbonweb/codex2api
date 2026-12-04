@@ -242,6 +242,23 @@ API Key 启用多个 RPM/RPD/费用/Token 窗口时，Redis 会通过一次 `MGE
 
 系统设置存储在数据库的 `SystemSettings` 表中，可通过管理后台 `/admin/settings` 实时修改。
 
+### Default model allowlists per Codex plan
+
+Under System settings, Codex, Models you can set the text models that may be scheduled per plan. Model IDs match by full name, ignoring case. The plan name is the account `plan_type`; for example `pro`, `prolite` and `promax` can be configured separately.
+
+An account's own "Supported models" list takes priority; when it is empty the account inherits the list of its current plan. A plan that is not recognized yet, or has no rule, keeps the existing scheduling behavior. After the plan rules are saved they apply to existing and newly added accounts, and follow an account when its plan is upgraded or downgraded. The client model list shows the models of the accounts available to that key; authentication, model limits and the separate image capability keep working as before.
+
+### Automatic and bulk sync of Codex account models
+
+Under System settings, Codex, Models, choose the automatic sync scope. It is off by default. "Free only" requires the account to be identified as `free`; "All" applies to every account whose Codex upstream list can be read. When an eligible account is warmed up after import, refreshes its credentials, or syncs from upstream, the gateway fetches the model list with that account's own credentials and saves a non-empty result as the account's "Supported models". Scheduling and the model list then use that list. Turning the setting off stops further automatic writes.
+
+Warm-up after import and credential refresh sync models in the background. Until the list arrives, the account keeps its current list or plan rule. Automatic sync replaces the list it saved from upstream last time, including removing models that upstream withdrew. A manual list is kept, and a non-empty list saved before the upgrade is treated as manual. If the upstream request fails or the list is empty, the existing setting is kept. To process a batch of existing accounts right away, filter the Codex account list by plan or select accounts and use the bulk actions.
+
+The all-channel refresh on the Model management page still samples one account per plan, and only the sampled accounts that actually fetched a list can be updated automatically. To save each account's own upstream list for a whole plan, use the bulk sync on the filtered account list.
+
+- **Bulk set supported models** writes the same manual list to the target accounts. Clearing the list restores plan inheritance; accounts inside the automatic sync scope get their upstream list again after the next successful sync.
+- **Bulk sync from upstream and save** fetches each account's own model list one by one and replaces the existing list on success, including a manual list. It also works while automatic sync is off. The scope is either the selected accounts or all accounts matching the current filter, and results are shown per account.
+
 ### Default country code for Codex Responses requests
 
 By default Codex forwards the top-level `request_country` as the client sent it. If a deployment needs to set a country for requests that omit the field, add a rule to the `default` array under Admin console "Request body rewrite" (JSON). The example below is complete for the case where no rules exist yet; if rules already exist, only append the entry to the array.
@@ -262,7 +279,9 @@ After saving, requests that omit the field carry `"request_country": "JP"`. An e
 
 管理 API `PUT /api/admin/settings` 使用 `codex_images_main_model` 字段，空字符串表示「使用部署默认值」。优先级为：后台配置 → `CODEX_IMAGES_MAIN_MODEL` → 内置 `gpt-5.6-luna`。`GET /api/admin/settings` 同时返回只读的 `codex_images_default_main_model`，用于展示部署默认值。模型名称长度不超过 128 字节，不含空白或控制字符，不能填 `gpt-image-*` 图像模型。
 
-设置覆盖管理与公开生图工作台、`/v1/images/generations`、`/v1/images/edits`，以及顶层 `model` 填写图像模型的 `/v1/responses` 请求。原生 Responses 请求若显式填写文本 `model`，则继续使用该模型。图像模型由工作台或 API 请求选择；Images 链路在上游明确拒绝文本驱动时仍会按现有候选顺序重试。
+The text driver setting covers the admin and public image studios, `/v1/images/generations`, `/v1/images/edits`, and `/v1/responses` requests whose top-level `model` is an image model. A native Responses request that sets a text `model` explicitly keeps that model. The image model is chosen in the studio or the API request; the Images flow still retries in the existing candidate order when the upstream explicitly rejects the text driver.
+
+The "Use native Codex Images endpoints" switch on the same page only affects external synchronous GPT image generation and edits. Send `{"codex_images_native_enabled":true}` through the admin API to turn it on; new requests use it after saving, and `false` restores the default bridge. Native requests only select usable official OAuth accounts and go directly to the Codex image endpoints; the studio, queued jobs and the Responses endpoint keep their own flows. See [Native Codex image mode](API.md#native-codex-image-mode) for the supported formats.
 
 ### 模型列表读取上限
 
@@ -369,6 +388,8 @@ Codex 瞬时账号限流按 `15s → 30s → 60s → 120s → 240s → 300s` 退
 启用后，类别、精确 HTTP 状态码或精确上游错误代码任一命中即可持续重试；`http_4xx`、403、404、上下文错误以及“全部 `response.failed`”等宽泛或确定性故障需要管理员显式选择，501 则已由默认的 `http_5xx` 类别覆盖。普通自选模式不会把未选中的 `invalid_request` 或结构化安全策略拒绝自动升级为无限重试。
 
 `catch_all` 是默认关闭的超级模式。开启后不再依赖已知类别或错误码清单；除明确的上游 `cyber_policy` 外，任何真实上游 HTTP、传输、流读取、`error`、`response.failed` 或未知失败都会进入持续重试，包括永久额度、余额、鉴权、无效请求和其他结构化安全策略错误。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理只接受上游 HTTP `200` 及协议正常终态；其他状态、失败终态及无终态 EOF 都会丢弃整次尝试并继续。管理界面的超级开关会在一次保存中同时设置 `enabled=true` 和 `catch_all=true`；关闭总开关会同步清除 `catch_all`，避免隐藏启用。
+
+Invalid input image terminal: an upstream failure that matches a structured `invalid_request_error` with code `invalid_value`, `param=input` and the message `The image data you provided does not represent a valid image.` (optionally followed by `Please check your input and try again.`) is never retried. This holds for HTTP errors, in-stream errors and Images requests, even when 400, that error code or catch-all mode is selected. Other `invalid_value` errors, generic 400s and transient errors keep the existing policy. The gateway does not remove or repair images in the request.
 
 持续重试会把每次流式上游尝试完整暂存；失败整次丢弃，正常终态才一次性回放。目标端点等待上游响应头、读取响应体或流数据时保持下游连接：Responses、Chat Completions 和 Images 在首个保活周期到达时建立 SSE 200 并发送 `: keepalive` 注释；Responses、Realtime 与 Live Sideband WebSocket 使用 Ping 控制帧。心跳提交 SSE 后，随后的上游错误会使用协议错误事件，不再改变 HTTP 200。非流式 JSON（包括 native Responses、compact 和 Alpha Search，但不包括 Codex/GPT Images）使用标准 HTTP `102 Processing` 信息响应，不提交最终状态或 JSON；Cloudflare 收到 102 后仍要求在 125 秒内收到最终响应，因此它只能延长等待，不是无限期保活。`max_duration_seconds` 设置无限预算的墙钟时间上限（默认 600 秒，范围 1 到 900 秒），从请求第一次进入无限重试时开始，后续尝试不会重置。期限到达会立即取消上游并返回最近一次真实上游失败；仅在尚无失败可返回时使用 `504 upstream_timeout`。普通自选模式不会无限重试未选中的结构化安全策略拒绝；`catch_all` 可覆盖其他拒绝，但不能覆盖明确的上游 `cyber_policy` 或本地重试期限。
 

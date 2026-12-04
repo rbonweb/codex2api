@@ -615,7 +615,7 @@ function normalizePlanType(planType?: string): string {
 }
 
 export function isPremiumUsagePlan(planType?: string): boolean {
-  return ['plus', 'pro', 'team', 'teamplus', 'k12', 'edu', 'education', 'go'].includes(normalizePlanType(planType))
+  return ['plus', 'pro', 'team', 'teamplus', 'k12', 'edu', 'education', 'go', 'business', 'self_serve_business_usage_based', 'self_serve_business_prolite'].includes(normalizePlanType(planType))
 }
 
 export const POOL_RUNWAY_LOW_CONFIDENCE_THRESHOLD = LOW_CONFIDENCE_THRESHOLD

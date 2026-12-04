@@ -277,9 +277,9 @@ When a request is forwarded to the Codex upstream, both the HTTP body and every 
 
 **端点:** `POST /v1/images/generations`
 
-**说明:** OpenAI Images 兼容入口。外部请求使用 `gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare`、`gpt-image-2.6-sunburst` 或 `gpt-image-2.6`（支持日期快照及 `-2k` / `-4k` 档位后缀），内部按 `CLIProxyAPI/` 与 `sub2api/` 的链路转换为 Codex `/responses`：主模型默认 `gpt-5.6-luna`（优先使用「系统设置 → Codex → 生图设置」中的文本模型，未配置时沿用环境变量 `CODEX_IMAGES_MAIN_MODEL`；被上游拒绝时按 `gpt-5.5` → `gpt-5.6-terra` → `gpt-5.6-sol` → `gpt-6-astra` 顺序换驱动重试），图像模型写入 `tools[0].model`。
+**Description:** OpenAI Images compatible endpoint. External requests use `gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` or `gpt-image-2.6` (dated snapshots and the `-2k` / `-4k` tier suffixes are supported). By default the request is converted to the Codex `/responses` flow along the `CLIProxyAPI/` and `sub2api/` path (the Responses bridge): the main model defaults to `gpt-5.6-luna` (the text model under System settings, Codex, Image generation is used first, then the environment variable `CODEX_IMAGES_MAIN_MODEL`; when the upstream rejects it the gateway retries with the drivers `gpt-5.5`, `gpt-5.6-terra`, `gpt-5.6-sol`, `gpt-6-astra` in that order), and the image model is written to `tools[0].model`. With `codex_images_native_enabled` on, synchronous requests use the native mode described below instead.
 
-The Codex requests that the Images endpoints and background image jobs build do not set `reasoning.effort`: the upstream picks its default, because an explicit effort is now rejected as an unsupported image complexity ("Complexity 'medium' is not supported for this image model."). `reasoning.summary`, encrypted reasoning metadata and the image tool's `quality` keep their meaning.
+In the default Responses bridge mode, the Codex requests that the Images endpoints and background image jobs build do not set `reasoning.effort`: the upstream picks its default, because an explicit effort is now rejected as an unsupported image complexity ("Complexity 'medium' is not supported for this image model."). `reasoning.summary`, encrypted reasoning metadata and the image tool's `quality` keep their meaning.
 
 Codex/GPT 图片生成与编辑在 `stream=false` 或省略 `stream` 时，只返回最终 JSON，不发送 HTTP `102 Processing` 或提前提交 HTTP 200；`stream=true` 仍使用原有 SSE 心跳。`DOWNSTREAM_HTTP_KEEPALIVE_INTERVAL` 不再为这两个入口的 Codex/GPT 非流式分支提供保活。客户端和反向代理仍需给完整生成时长足够的等待/空闲超时；需要异步调用时可使用下文的图片任务接口。
 
@@ -310,11 +310,20 @@ Images 入口的 2.5/2.6 token 计费区分文本输入、图片输入与各自�
 
 省略 `size` 或 `size: "auto"` 时行为不变。`-2k` / `-4k` 别名的超分照常执行，`upscale_fit` 同样生效。
 
+#### Native Codex image mode
+
+When an administrator turns on `codex_images_native_enabled` (System settings, Codex, Image generation), external GPT image generation and edits use the pool of official Codex OAuth accounts. The gateway sends an HTTP POST to `/backend-api/codex/images/generations` and `/backend-api/codex/images/edits` respectively. API key limits, budgets, concurrency limits and explicit model mapping still apply. Image Studio and queued jobs keep using the Responses bridge described above. The protocol follows the [Codex rust-v0.173.0 Images client](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/codex-api/src/endpoint/images.rs).
+
+- Generation accepts JSON. Edits accept JSON `images[].image_url`, or the multipart file fields `image` / `image[]`; uploaded files are converted to JSON image references in order. The original prompt and explicit parameters such as `quality`, `size` and `output_format` are forwarded upstream.
+- The synchronous response uses `data[].b64_json`. `stream=false` and `response_format=b64_json` may be omitted; the gateway handles these two parameters. Streaming, `partial_images`, `response_format=url`, masks, `file_id`, the gateway size aliases `-2k` / `-4k` and `upscale_fit` return HTTP 400 in this mode. To pick a size, use the base image model and set `size`.
+- The final upstream response keeps its status code, body, and the upstream `x-request-id` and `x-codex-imagegen-request-id`. With no eligible account the gateway returns 503; when the upstream does not support the request the caller receives its error. If the connection breaks and the outcome is unknown, the gateway ends the call instead of generating twice.
+- Usage details show the requested model, the image model actually sent and the image model reported by the upstream. The generic response field `model` is shown separately; when the upstream omits the dedicated image model field it is shown as "Unknown (unreported)", and when token usage is omitted only the observable image count is recorded. Bridge requests also record the text model that calls the image tool.
+
 #### 编辑图片
 
 **端点:** `POST /v1/images/edits`
 
-**说明:** 支持 JSON `images[].image_url` 和 multipart `image` / `image[]` 上传。`mask.image_url` 或 multipart `mask` 可用于遮罩编辑（遮罩仅 gpt-image 系列支持）。
+**说明:** 支持 JSON `images[].image_url` 和 multipart `image` / `image[]` 上传。`mask.image_url` 或 multipart `mask` 可用于遮罩编辑(only for the gpt-image models in bridge mode; masks are rejected in native mode).
 
 **JSON 请求示例:**
 
@@ -1272,6 +1281,26 @@ How it works and what to expect:
 }
 ```
 
+#### POST /api/admin/accounts/codex/batch-models
+
+Sets the text model allowlist of Codex accounts in bulk. Provide either `ids` or `selector`. `ids` targets the listed accounts; `selector` targets every account the server matches with the current filter, across pages.
+
+The request below sets the same manual list on two accounts.
+
+```json
+{ "action": "set", "ids": [12, 34], "models": ["gpt-5.4"] }
+```
+
+The request below fetches the upstream list of every Free account one by one and saves it.
+
+```json
+{ "action": "sync", "selector": { "channel": "codex", "plan": "free" } }
+```
+
+`set` requires `models`; an empty array clears the account list and restores plan inheritance. `sync` can replace an existing manual list on the target accounts, and keeps the old list when the upstream call fails or returns an empty list. Add `?stream=true` to receive progress, per-account results and success/failure counts over SSE.
+
+A single account can fetch its list through `POST /api/admin/accounts/:id/models/sync-upstream`. For Codex accounts it returns `models` and `saved`; `saved: true` means the list was stored according to the automatic sync setting. After a non-empty list is saved explicitly with `PATCH /api/admin/accounts/:id/models`, its source is `manual` and later automatic sync keeps it. `models_source` in the account detail distinguishes `manual` from `upstream`; clearing the account list restores plan inheritance.
+
 #### POST /api/admin/accounts/batch-refresh-usage
 
 批量刷新当前运行池中所有支持 WHAM 的 Codex 账号用量，对应账号管理页
@@ -1550,7 +1579,11 @@ data: {"type":"diagnostics","codex_diagnostics":{"model":"gpt-5.5","http_status"
 
 #### POST /api/admin/accounts/import
 
-批量导入账号（支持 TXT/JSON/AT-TXT 三种格式）。
+批量导入账号（支持 TXT/JSON/AT-TXT 三种格式）。This plain API keeps its existing semantics: conflicts are checked within a single request and independent requests are not correlated; an explicit import of an unambiguous OAuth identity can still update an existing account.
+
+When the admin page imports Codex JSON or JSON AT files across several batches, it uses the separate internal session route `/api/admin/accounts/folder/import`. After the server has received all files, it checks every batch against the existing credential parsing and effective workspace routing: when the same email and workspace map to different credentials, the whole group is skipped and no existing account is overwritten; the same identity with the same credential is processed once; records without conflicts are imported as usual. A backend that does not support the session is never replaced by the plain API, so the first batch is not written before the rest.
+
+The admin page sends at most 100 files per batch and at most 150 MiB across several files; a single file above 150 MiB is sent alone and stays subject to the existing request body limit. A session holds at most 100 batches. One service instance stages at most 4 sessions at once and shares a 400 MiB staging budget (file bytes plus parsed record overhead). Requests of one session must reach the same instance and use the same admin key; after 5 idle minutes or an instance restart the import must be started again. Staging, preflight and cancellation before commit write no accounts or proxies. The commit writes batch by batch and is not a cross-batch transaction: a later failure or cancellation does not roll back batches already committed.
 
 **请求:**
 
@@ -2032,11 +2065,27 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
 }
 ```
 
+#### Fixed 7-day cycles for API keys
+
+The key-level `limits.cost_limit_7d` and `limits.token_limit_7d` use a fixed 168-hour cycle that starts at key creation, or at the most recent ordinary quota reset if one was performed. At each cycle boundary the 7-day billed cost and token usage drop to zero as a whole, and unused quota does not carry over to the next cycle. Time keeps advancing even if the whole cycle had no requests, and later requests count in the cycle they fall into. Quota is not released gradually by the time of each individual charge inside a cycle.
+
+An automatic cycle change only updates the 7-day window; it does not clear the cumulative `quota_used` and does not touch the 5-hour, 30-day, calendar-day or account/group limits. The 5-hour and 30-day windows remain rolling windows. In the self-service usage response `usage.windows.last_7d.window_kind` is `fixed` and `reset_at` is the time of the next full reset; no per-charge `decay_at` is returned. This is the downstream key's own cycle and never reads or changes the upstream account's reset time.
+
+| Reset type | 7-day usage | Next fixed reset time | Other effects |
+| --- | --- | --- | --- |
+| Automatic cycle change at expiry | Drops to zero as a whole | Advances 168 hours on the existing schedule | Historical billing and other limits are unchanged |
+| Ordinary reset `POST /api/admin/keys/:id/reset-quota` | Drops to zero immediately | Becomes 168 hours after this reset | Also clears the cumulative `quota_used` and the 5-hour usage; keeps historical totals, 30-day billed cost and usage logs |
+| Gifted reset `POST /api/admin/keys/:id/reset-weekly-quota` | Effective usage already covered in the current cycle drops to zero immediately | Keeps the current schedule, not postponed | The matching actual cost is exempted from the 30-day billed cost up to a cap; the real historical billing is kept |
+
+`POST /api/admin/keys/reset-all-quotas` performs an ordinary reset on every key, and each starts a new fixed 7-day cycle from the time of the operation.
+
+For example, a key created on Nov 1 at 10:00 that uses up its weekly quota on Nov 6 still gets its full weekly quota back at once on Nov 8 at 10:00. If a gifted reset runs on Nov 3 at 10:00, the next automatic reset is still Nov 8 at 10:00; if an ordinary reset runs instead, the next automatic reset moves to Nov 10 at 10:00.
+
 #### POST /api/admin/keys/:id/reset-weekly-quota
 
-管理员为指定 Key 重置已入库的有效 7 天用量，同时将本次覆盖的实际费用从 30 天金额限额的计费用量中免计。适用于上游额度已由管理员重置、需要同步释放下游 Key 周额度的场景；本接口不调用上游重置卡，也不代表上游额度发生变化。
+An administrator grants one reset to the given key. It immediately clears the effective usage already stored in the current fixed 7-day cycle and exempts the actual cost it covers from the billed cost of the 30-day amount limit. The next fixed reset time does not change, and the usage still drops to zero as a whole when it arrives. It suits the case where the upstream quota was reset by an administrator and the downstream key's weekly quota must be released to match; this endpoint does not call an upstream reset card and does not mean the upstream quota changed.
 
-接口仅接受管理鉴权（`X-Admin-Key` 或管理员 Bearer 密钥）。普通 API Key 不能调用，自助用量页没有对应的重置接口。调用前必须为该 Key 同时设置大于 0 的 `limits.cost_limit_7d` 和 `limits.cost_limit_30d`；原有 `reset-quota` 和 `reset-all-quotas` 行为不变。
+The endpoint accepts admin authentication only (`X-Admin-Key` or an administrator Bearer key). Ordinary API keys cannot call it, and the self-service usage page has no matching reset endpoint. Before calling it, set both `limits.cost_limit_7d` and `limits.cost_limit_30d` on the key to values above 0. To clear the cumulative quota and start a complete new 7-day cycle, use the ordinary `reset-quota` or `reset-all-quotas`.
 
 **请求：**
 
@@ -2066,7 +2115,8 @@ Content-Type: application/json
 
 | 项目 | 重置后的行为 |
 | --- | --- |
-| 7 天费用、Token 窗口 | 本次覆盖的已入库有效用量不再计入；后续用量继续使用原有滚动 7 天限额 |
+| 7-day cost and token windows | The stored effective usage covered by this reset no longer counts; later usage counts in the current fixed cycle and drops to zero as a whole at the original boundary |
+| Next 7-day reset time | Unchanged; a gifted reset does not start a new 168-hour countdown |
 | 30 天金额窗口 | 实际费用减去仍处于 30 天窗口内的免计费用，最低为 0 |
 | 免计金额 | 不超过本次覆盖的实际正费用，也不超过当前 7 天金额上限；已覆盖的消费不能再次免计 |
 | 30 天 Token、5 小时、自然日、RPM/RPD、模型请求次数及账号/分组限额 | 保持原有计数和限制 |
@@ -2075,7 +2125,7 @@ Content-Type: application/json
 
 例如 7 天上限为 `$120`、30 天上限为 `$480`，当前 30 天实际消费 `$480`，其中当前有效 7 天已消费 `$120`。执行后 7 天计费用量为 0，30 天计费用量为 `$360`；再消费 `$120` 后分别为 `$120` 和 `$480`，历史实际消费则为 `$600`。如果当前有效 7 天只消费 `$80`，本次只免计 `$80`。
 
-免计记录随对应原始消费移出滚动 30 天窗口，不会形成永久余额。重置以事务内已入库的记录为快照；缓冲中或在途请求随后落库时仍计入新用量。已有普通额度重置之前的消费、499 请求，以及已在周重置中覆盖的记录不属于本次免计范围。
+Exemption records leave the rolling 30-day window together with the original charge, so they never become a permanent balance; this does not change the 7-day window dropping to zero as a whole at the boundary. The reset snapshots the records already stored in the transaction; buffered or in-flight requests that are stored later still count toward usage in the cycle they belong to. Charges before the current fixed cycle, charges before an existing ordinary quota reset, 499 requests and records already covered by a weekly reset are outside the scope of this exemption.
 
 自助用量响应 `usage.windows.last_30d.user_billed` 仍表示实际费用；新增可选字段 `cost_exempted` 表示当前窗口免计金额。30 天金额限额使用 `max(0, user_billed - cost_exempted)`，Token 和请求数仍为真实值。后台 Key 列表的 `cost_30d` 已返回用于限额的净费用。
 
@@ -2225,6 +2275,8 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
   "continuous_retry_error_codes": [],
   "continuous_retry_max_duration_seconds": 600,
   "codex_fingerprint_default_mode": "off",
+  "codex_plan_model_allowlists": {},
+  "codex_model_auto_sync_mode": "off",
   "scheduler_mode": "round_robin",
   "allow_remote_migration": false,
   "database_driver": "postgres",
@@ -2269,6 +2321,10 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
 ```
 
 **响应:** 更新后的完整设置对象
+
+`codex_plan_model_allowlists` 是可选的完整套餐规则表。例如发送 `{"codex_plan_model_allowlists":{"free":["gpt-5.4"]}}` 后，支持模型留空的 Free 账号仅承接名单内的文本模型。提交时以整张表替换，移除某个套餐或将它的列表清空即可撤销该套餐规则。`{}` 作为字段值会清空所有套餐规则，省略字段会保留现有设置。详见 [Codex 套餐默认模型白名单](CONFIGURATION.md#codex-套餐默认模型白名单)。
+
+`codex_model_auto_sync_mode` controls which accounts automatically save the upstream model list on import or refresh. Supported values are `off` (default), `free` (only accounts identified as Free) and `all` (every eligible Codex account). Omit the field when updating other settings. Automatic sync keeps manual lists, while an explicit bulk sync replaces each account's list with the one it just fetched.
 
 `codex_fingerprint_default_mode`（`off`/`device`/`session`/`full`，默认 `off`）是新导入或新建 Codex 账号默认盖上的设备指纹收敛档位，只影响之后新加入的账号；已有账号档位不变，入库后仍可在账号级单独调整。非法取值返回 HTTP 400。
 
@@ -2923,6 +2979,8 @@ curl -X DELETE http://localhost:8080/api/admin/images/jobs/1 \
 - `POST /api/key-usage/accounts/:id/reauth/complete`：用同一 Key 向同一账号提交 `session_id`、回调里的 `code` 和 `state`。只允许重新授权原来的上游用户和工作区，不支持换绑、导入新账号或传入代理。若成功响应中有 `reload_pending: true`，说明凭据已保存但运行池未能重新加载；请刷新账号列表，不要再次提交同一回调。自助页不提供分组、调度、代理等管理设置写入接口。
 
 按 Key 和账号统计的请求数、Token 和费用不受审计日志模式限制。升级前被审计过滤掉的请求没有可回填的明细；跨越升级时间的窗口可能偏低，直到所有写入节点升级并经过相应窗口。
+
+The self-service account card shows the subscription business status and the renewal or expiry date read-only; it does not trigger a background subscription refresh. `updated_at` is the account record update time and differs from the sampling time of each usage window; `using_credits` means credits are being used right now, not merely that a balance exists. Eligible accounts can also return Spark usage and its reset time; unknown usage is not zero. The limit reason uses a public enum, the recovery time is omitted when unknown, and the raw upstream error is never returned. Clicking the reset-credit badge only opens the details; spending a credit requires clicking "Use reset credit" in the reset-credit section of the details and confirming again.
 
 自助账号列表的 5h/长窗口是账号运行态缓存，可能滞后；未知值为 `null`，不是 0。`long_window_seconds` 给出长窗口的实际上游周期（未知为 0）；部分套餐可能是月窗口，而非 7 天。API Key 的金额与请求预算和上游账号用量是不同的额度。空的 API Key 分组限制表示不限分组；公开账号信息之前，管理员应检查 Key 的授权范围。
 

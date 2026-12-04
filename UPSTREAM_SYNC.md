@@ -16,12 +16,92 @@ Port only what applies to this fork: it is Codex (ChatGPT) only, English only, a
 
 | Field | Value |
 |---|---|
-| Upstream commit | `8ecd1860ddfe3f29edbc2cb1fc7d23cd56b40630` ("feat(proxy): forward x-codex-exclude and isolate WS reuse (#922)") |
-| Upstream commit date | 2026-11-25 18:07 UTC |
-| Reviewed on | 2026-11-26 |
+| Upstream commit | `ca8f0f11` ("docs(changelog): v3.2.6", upstream `main` head when reviewed) |
+| Upstream commit date | 2026-12-03 01:50 UTC |
+| Reviewed on | 2026-12-04 |
 | Fork point (first fork commit's upstream base) | `20e4b399` (upstream v3.1.3, 2026-11-04) |
 
 ## History
+
+### 2026-12-04: upstream `8ecd1860..ca8f0f11` (v3.2.0 to v3.2.6)
+
+73 non-merge commits reviewed (12 taken, 13 adapted, 48 skipped). The last reviewed commit is `ca8f0f11` (2026-12-03 01:50 UTC). Owner rules for this sync: prompt recording and replay and its follow-ups stay declined (2026-12-01); the fork's own changes and fixes win when upstream touched code the fork already changed. Calls where the fork's behavior was kept are written as "Adapted: kept ...".
+
+| Upstream commit | Date (UTC) | Subject | Decision |
+|---|---|---|---|
+| `dea5c64a` | 2026-11-26 00:43 | fix(frontend): render agent-message tags in prompt request replies | Skipped (prompt recording and replay, owner declined 2026-12-01). |
+| `a4b779d3` | 2026-11-26 00:48 | fix(frontend): keep fenced code inside agent-message quotes and handle self-closing tags | Skipped (prompt recording and replay, owner declined 2026-12-01). |
+| `0cf4cda5` | 2026-11-26 01:02 | fix(frontend): address review feedback on agent-message formatter | Skipped (prompt recording and replay, owner declined 2026-12-01). |
+| `66dfe1e7` | 2026-11-26 01:14 | fix(frontend): handle same-line fences and invalid fence info strings in agent-message formatter | Skipped (prompt recording and replay, owner declined 2026-12-01). |
+| `3483fcd9` | 2026-11-20 04:38 | fix(admin): include Team 5x in Codex Team filter | Taken. |
+| `a337520c` | 2026-11-26 18:46 | docs(changelog): v3.2.1 | Skipped (upstream release notes). |
+| `253fc478` | 2026-11-26 19:37 | fix(proxy): stop replaying requests with invalid input images | Adapted: the handler test runs on the fork's Resin Codex fixture instead of the relay store; the Chinese doc hunks became an English paragraph in `docs/CONFIGURATION.md`. |
+| `4ce8423c` | 2026-11-26 19:36 | fix(accounts): include observed Codex Business windows in pool forecasts | Taken. |
+| `5113e7b9` | 2026-11-26 19:36 | fix(accounts): omit unchanged groups when saving account settings | Taken. |
+| `64595bdc` | 2026-11-27 01:39 | fix(update): avoid upgrade alerts for incomparable custom builds | Adapted: kept fork's release source (`rbonweb/codex2api`, cache key `codex2api_latest_release_fork`); the new popover test uses them. |
+| `db4952f0` | 2026-11-27 01:48 | fix(auth): require verified recovery before releasing native Codex 401s | Adapted: relay and Claude branches dropped, messages in English. |
+| `e45050e7` | 2026-11-27 01:49 | fix(accounts): preserve OAuth identity conflicts across folder import batches | Taken (Chinese text translated). |
+| `8fab136b` | 2026-11-27 02:08 | fix(auth): preserve cooldown extensions and retry superseded error clears | Adapted: relay and Claude branches dropped. |
+| `a2ec31f0` | 2026-11-27 05:59 | refactor(portal): share the account reset-credit balance badge | Taken. |
+| `7eb42f1e` | 2026-11-27 06:45 | feat(portal): show account renewal and quota details with consistent card actions | Taken (Claude and relay hunks dropped, Chinese text translated). |
+| `eb4b636b` | 2026-11-27 07:27 | fix(portal): preserve known quota reset deadlines | Taken. |
+| `15acd62d` | 2026-11-27 13:57 | fix(accounts): guard folder import batch limit and partial failure handling | Taken. |
+| `24570aa8` | 2026-11-27 14:57 | feat(claude): add independent OAuth keepalive and harden token refresh (#934) | Skipped (Claude). |
+| `c9dac8ff` | 2026-11-27 15:47 | feat(opencode): add OpenCode Go and Zen upstream channel (#921) | Skipped (OpenCode). |
+| `f20bbe3b` | 2026-11-27 17:55 | feat(branding): redesign adaptive 3D glass logo and login routing hero | Skipped (upstream branding; the fork has its own). |
+| `19511249` | 2026-11-27 18:11 | feat(branding): refine login gateway backdrop, adaptive README banners, and archive logo concepts | Skipped (upstream branding and README). |
+| `b032d782` | 2026-11-27 18:41 | fix(admin): don't count keyless probes toward login lockout; show lockout on login page | Taken. |
+| `68496ea4` | 2026-11-27 21:04 | fix(security): update CSP hash for revised inline theme script | Skipped (hash belongs to upstream's redesigned theme script, which is not ported). |
+| `4db0613e` | 2026-11-27 23:11 | `feat(ui): redesign OpenCode modal and elevate global UI with Beautiful Studio theme` | Skipped (OpenCode, and a full visual redesign on pages the fork changed). |
+| `ff07d078` | 2026-11-27 23:29 | `feat(ui): elevate Image Studio portal and workbench UI` | Skipped (visual redesign). |
+| `5017d310` | 2026-11-27 23:31 | test(frontend): expect studio as the bootstrap fallback palette | Skipped (follows the redesign). |
+| `6185d59a` | 2026-11-27 23:40 | test(frontend): locate the status badge by its new data-slot | Skipped (follows the redesign). |
+| `c8474afe` | 2026-11-27 23:45 | `feat(pricing): elevate Model Pricing UI and include default Claude channel models` | Skipped (visual redesign, Claude). |
+| `c096c348` | 2026-11-27 23:53 | feat(ui): redesign Proxies management page layout and styling | Skipped (visual redesign). |
+| `3f6251bc` | 2026-11-27 23:54 | fix(ui): center fullscreen and page loading transitions | Skipped (follows the redesign). |
+| `97e6c850` | 2026-11-28 00:04 | docs(changelog): v3.2.2 | Skipped (upstream release notes). |
+| `54a90d44` | 2026-11-28 12:26 | feat(ui): add system update modal with release notes and metadata | Skipped (built on upstream release notes and its release source; the fork keeps its own). |
+| `de2c2f9b` | 2026-11-28 14:28 | feat(ui): redesign dashboard and usage analytics with enriched chart telemetry | Skipped (visual redesign). |
+| `c5a4a362` | 2026-11-28 14:28 | feat(ops): redesign operations overview UI and surface runtime guards telemetry | Skipped (visual redesign). |
+| `a751d0ee` | 2026-11-28 14:59 | feat(ui): polish usage logs table, custom date range picker, and ultra crystal badge | Skipped (visual redesign). |
+| `ba8a7dc9` | 2026-11-28 16:07 | feat(ui): redesign settings page with top command dock, studio cards, and rich interactions | Skipped (visual redesign of a page the fork changed; its quick-search hunks were also left out of the settings ports below). |
+| `53f777c2` | 2026-11-28 16:25 | fix(ui): fix sidebar, topbar, channel switcher, and mode menu alignment (#936) | Skipped (follows the redesign). |
+| `8e319fbf` | 2026-11-28 15:38 | feat(antigravity): opt-in system prompt as first user turn | Skipped (Antigravity). |
+| `3d7419e6` | 2026-11-28 17:12 | fix(proxy): preserve streamed tools and usage and fail over on exhausted quotas | Adapted: only the Chat translator part is ported (partial tool arguments on a max_output_tokens stop, reasoning token details and `total_tokens` in Chat usage); the Grok, OpenCode, Antigravity/Gemini and Anthropic bridge changes, their tests and docs are skipped. |
+| `243ca22e` | 2026-11-28 18:23 | feat(ui): redesign API keys page with studio command layout and edit drawer | Skipped (visual redesign). |
+| `81fe72b7` | 2026-11-28 18:33 | docs(changelog): v3.2.3 | Skipped (upstream release notes). |
+| `309831c6` | 2026-11-28 18:58 | fix(ui): show up-to-date status on Docker releases and align API keys browser tests | Skipped (follows the update modal and redesign). |
+| `e2fa4a03` | 2026-11-28 19:00 | docs(changelog): v3.2.4 | Skipped (upstream release notes). |
+| `ba9f0f8c` | 2026-11-29 03:37 | fix(antigravity): seed sessions before moving system and neutralize before obfuscation | Skipped (Antigravity). |
+| `a968b739` | 2026-11-29 06:11 | fix(antigravity): keep code-block samples intact when neutralizing identity | Skipped (Antigravity). |
+| `8d10d769` | 2026-11-29 13:40 | fix(api-keys): use fixed weekly periods and preserve gifted reset schedule | Adapted: comments and docs translated; the zh-TW locale only takes the reset and limit strings, not upstream's unrelated redesign keys. |
+| `c54bbd94` | 2026-11-29 15:27 | fix(claude): forward the auto mode classifier beta for OAuth | Skipped (Claude). |
+| `01a9da81` | 2026-11-30 08:57 | fix(admin): 限制远程账号迁移的管理密钥发送范围 | Taken (error strings translated). |
+| `669ade8f` | 2026-11-30 09:29 | fix(admin): 按 IDNA 比较迁移重定向主机名 | Taken (error strings translated). |
+| `ac9737b1` | 2026-11-30 09:43 | feat(images): support cover fitting for public 2K and 4K output | Skipped (superseded: the fork's own exact-size implementation `9d7713c5` already covers the size and `upscale_fit` behavior and conflicted with it). |
+| `ade77f6d` | 2026-11-30 09:45 | Normalize fit only when a target canvas is present | Skipped (follow-up of `ac9737b1`). |
+| `54dfa995` | 2026-11-30 09:52 | fix(admin): 纯 ASCII 主机名跳过 IDNA 转换 | Taken (error strings translated). |
+| `fa6add36` | 2026-11-30 11:49 | feat(codex): add per-plan default model allowlists | Adapted: Claude, relay, Grok and Antigravity parts and the settings quick-search UI dropped; `SelectionOptions` gained only a `Model` field; new `codex_plan_model_allowlists` column is parameter 131 of the fork's hand-numbered settings upsert. |
+| `b00e691c` | 2026-11-30 12:11 | feat(codex): sync per-account model allowlists automatically and in bulk | Adapted: same drops as above; `reloadSchedulerSettings` returns early without a database; new `codex_model_auto_sync_mode` column is parameter 132; the fork's pool and statement-cache settings untouched. |
+| `fa832343` | 2026-11-30 12:57 | fix(antigravity): normalize Codex identity openers and add structured 429 diagnostics (#939) | Skipped (Antigravity). |
+| `60eda78d` | 2026-11-30 14:23 | feat(images): redesign image studio workspace, gallery, prompt library, and history UI | Skipped (visual redesign of pages the fork changed). |
+| `833150ec` | 2026-11-30 14:38 | feat(opencode): select account models from the upstream catalog (#921) | Skipped (OpenCode). |
+| `e94f2100` | 2026-11-30 14:39 | docs(changelog): v3.2.5 | Skipped (upstream release notes). |
+| `eb1b1d94` | 2026-11-30 17:05 | docs: polish README and core documentation | Skipped (README and docs are the fork's own). |
+| `e28a5172` | 2026-11-30 20:23 | fix(database): advance credential_generation on OAuth credential updates (#881) | Adapted: the relay-account hunk (`UpdateOpenAIResponsesAccount`) is dropped. |
+| `a0d9bd4b` | 2026-12-01 15:23 | fix(proxy): preserve delivered identity on HTTP Responses relay stream breaks | Skipped (relay accounts only). |
+| `7036b532` | 2026-12-01 15:22 | fix(accounts): preserve API key allowlists on scheduler saves | Adapted: the fork keeps `APIKeyMultiSelect` inline in `Accounts.tsx`, so the option-type change was applied there; the unit test fixture supplies the Codex fields the fork's handler always sends. |
+| `54cb8630` | 2026-12-01 15:48 | feat(prompt): unify inspection controls and scope retained evidence | Skipped (prompt recording and replay, owner declined 2026-12-01). |
+| `cba62cca` | 2026-12-01 18:57 | 修复 OpenCode 账号删除无反应 | Skipped (OpenCode, Chinese-only). |
+| `d5d31c8a` | 2026-12-01 19:48 | ci(render): trigger Render deploy directly from docker-image workflow | Skipped (upstream deployment). |
+| `8c343db4` | 2026-12-01 19:54 | fix(frontend): upgrade react-router-dom to 7.18.7 for security advisories | Adapted: only the `react-router-dom`, `react-router` and `set-cookie-parser` entries changed; upstream's `react-markdown` and `remark-gfm` belong to the skipped prompt replay UI. |
+| `73b1a5cf` | 2026-12-01 22:59 | test(admin): persist credentials for batch model sync fixtures | Adapted: fits the fork's two-value paged accounts fixture (no Grok rows). |
+| `e84ffab7` | 2026-12-01 23:43 | fix(admin): report the recording scope applied on this replica | Skipped (prompt recording, owner declined 2026-12-01). |
+| `2c1560db` | 2026-12-02 00:35 | fix(kiro): 频率限流连续命中才冷却，映射 Kiro 不接受的工具调用 ID | Skipped (Kiro). |
+| `c826b007` | 2026-12-02 20:12 | fix(antigravity): stop sending both model and agent in API-key Interactions requests | Skipped (Antigravity). |
+| `a823753f` | 2026-12-02 21:38 | fix: resolve settings page icon misalignment and selected border clipping | Skipped (belongs to the settings page redesign). |
+| `7f29ac51` | 2026-12-03 01:15 | feat(images): support native Codex image generation and edits | Adapted: kept fork's Postgres batch insert (`QueryExecModeExec`, bind-parameter row cap derived from `usageLogInsertColumnCount`, now 75 columns), pool settings and the removal of the outer `response.model` and New API effective-model inference in the image path; relay, Grok, video and Claude keepalive pieces and the settings quick-search UI left out; relay cases of the native test dropped. |
+| `ca8f0f11` | 2026-12-03 01:50 | docs(changelog): v3.2.6 | Skipped (upstream release notes). |
 
 ### 2026-11-26: upstream `9676bfe8..8ecd1860` (v3.1.4 to v3.2.0 and later)
 

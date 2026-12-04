@@ -10,6 +10,9 @@ import (
 // Policy is the usage gate (Standard or Spark).
 type SelectionOptions struct {
 	Policy DispatchPolicy
+	// Model is the effective request model. It only lets the retry queue skip
+	// its wait when the Codex plan rules exclude every account in the key's scope.
+	Model string
 }
 
 // NextForSessionWithDispatchGuardForProvider is the session selection entry that carries SelectionOptions.

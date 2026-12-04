@@ -329,7 +329,7 @@ func (s *Store) applySchedulerOutboxEvent(ctx context.Context, event database.Sc
 		// admin request. Cross-instance engine/settings pickup is handled by the
 		// persisted scheduler-engine setting when that field is present; unknown
 		// settings events are safe no-ops for older schemas.
-		engineErr := s.reloadSchedulerEngineSetting(ctx)
+		engineErr := s.reloadSchedulerSettings(ctx)
 		// A settings change can alter dispatch rules, so wake local scheduler waiters to re-evaluate immediately.
 		if s != nil && s.db != nil {
 			s.notifySchedulerAvailability()
@@ -492,7 +492,10 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	dst.ProxyURL = src.ProxyURL
 	dst.CustomHeaders = cloneStringMap(src.CustomHeaders)
 	dst.UpstreamType = src.UpstreamType
-	dst.Models = cloneStringSlice(src.Models)
+	if src.CredentialGeneration > dst.CredentialGeneration || (src.CredentialGeneration == dst.CredentialGeneration && src.codexModelsRevision >= dst.codexModelsRevision) {
+		dst.Models = cloneStringSlice(src.Models)
+		dst.codexModelsSource, dst.codexModelsRevision = src.codexModelsSource, src.codexModelsRevision
+	}
 	dst.CodexFingerprintMode = src.CodexFingerprintMode
 	dst.Timezone = src.Timezone
 	dst.CodexAuthMode = src.CodexAuthMode
@@ -682,17 +685,20 @@ func (s *Store) reloadAccountGroupRoutingByID(ctx context.Context, groupID int64
 	return nil
 }
 
-// reloadSchedulerEngineSetting is completed by the persisted setting layer.
-// Keeping it as a method now makes settings events forward-compatible with a
-// rolling deployment where older replicas do not know the new column yet.
-func (s *Store) reloadSchedulerEngineSetting(ctx context.Context) error {
-	if strings.TrimSpace(os.Getenv("CODEX_SCHEDULER_ENGINE")) != "" {
+// reloadSchedulerSettings applies the scheduler engine and the Codex plan model
+// allowlists persisted on the system settings row.
+func (s *Store) reloadSchedulerSettings(ctx context.Context) error {
+	if s == nil || s.db == nil {
 		return nil
 	}
-	settings, err := s.db.GetSystemSettings(ctx)
+	settings, err := s.db.GetSchedulerRuntimeSettings(ctx)
 	if err != nil || settings == nil {
 		return err
 	}
-	s.SetSchedulerEngine(settings.SchedulerEngine)
+	s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+	s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
+	if strings.TrimSpace(os.Getenv("CODEX_SCHEDULER_ENGINE")) == "" {
+		s.SetSchedulerEngine(settings.SchedulerEngine)
+	}
 	return nil
 }

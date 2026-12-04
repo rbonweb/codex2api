@@ -160,16 +160,17 @@ func nextImagesMainModelAfterUnsupported(responsesBody, errBody []byte, tried ma
 }
 
 type imageCallResult struct {
-	Result        string
-	RevisedPrompt string
-	OutputFormat  string
-	Size          string
-	ByteSize      int
-	Width         int
-	Height        int
-	Background    string
-	Quality       string
-	Model         string
+	Result             string
+	RevisedPrompt      string
+	OutputFormat       string
+	Size               string
+	ByteSize           int
+	Width              int
+	Height             int
+	Background         string
+	Quality            string
+	Model              string
+	ReportedImageModel string // model on an image_generation_call output item.
 }
 
 type imageOutputStats struct {
@@ -179,12 +180,13 @@ type imageOutputStats struct {
 }
 
 type imageUsageLogInfo struct {
-	Count  int
-	Width  int
-	Height int
-	Bytes  int
-	Format string
-	Size   string
+	Count              int
+	Width              int
+	Height             int
+	Bytes              int
+	Format             string
+	Size               string
+	ReportedImageModel string
 }
 
 func decodeImageBase64(raw string) ([]byte, bool) {
@@ -358,6 +360,8 @@ func imageUsageLogInfoFromImage(image imageCallResult) imageUsageLogInfo {
 		Bytes:  image.ByteSize,
 		Format: strings.TrimSpace(image.OutputFormat),
 		Size:   strings.TrimSpace(image.Size),
+
+		ReportedImageModel: image.ReportedImageModel,
 	}
 	return info
 }
@@ -384,6 +388,9 @@ func mergeImageUsageLogInfo(current imageUsageLogInfo, next imageUsageLogInfo) i
 	}
 	if current.Size == "" {
 		current.Size = next.Size
+	}
+	if current.ReportedImageModel == "" {
+		current.ReportedImageModel = next.ReportedImageModel
 	}
 	return current
 }
@@ -438,6 +445,46 @@ func applyImageUsageLogInfo(input *database.UsageLogInput, info imageUsageLogInf
 	input.ImageBytes = info.Bytes
 	input.ImageFormat = info.Format
 	input.ImageSize = info.Size
+}
+
+// A Responses model describes the outer call. The nested tool declaration is
+// request metadata; only an image output can separately report its model.
+// Adapted: the fork does not record the outer response.model or infer an
+// effective model from it (that only served New API relays), so only the three
+// image model roles are stored.
+func applyImageUpstreamModelObservation(input *database.UsageLogInput, info imageUsageLogInfo, sentModel, driverModel string) {
+	input.ImageSentModel = sentModel
+	input.ImageDriverModel = driverModel
+	input.ImageReportedModel = info.ReportedImageModel
+}
+
+func applyNativeImageModelObservation(input *database.UsageLogInput, sentModel string, body []byte) {
+	input.ImageSentModel = strings.TrimSpace(sentModel)
+	if model := gjson.GetBytes(body, "model"); model.Type == gjson.String {
+		input.UpstreamResponseModel = strings.TrimSpace(model.String())
+	}
+	if model := gjson.GetBytes(body, "image_model"); model.Type == gjson.String {
+		input.ImageReportedModel = strings.TrimSpace(model.String())
+	}
+	// The Codex response schema does not assign an image-engine role to the
+	// top-level model. Keep that value as a generic response observation.
+	if input.ImageReportedModel == "" {
+		gjson.GetBytes(body, "data.#.image_model").ForEach(func(_, value gjson.Result) bool {
+			if value.Type != gjson.String || strings.TrimSpace(value.String()) == "" {
+				return true
+			}
+			reported := strings.TrimSpace(value.String())
+			if input.ImageReportedModel != "" && !strings.EqualFold(input.ImageReportedModel, reported) {
+				input.ImageReportedModel = "" // Mixed per-image reports have no single model.
+				return false
+			}
+			input.ImageReportedModel = reported
+			return true
+		})
+	}
+	if input.ImageSentModel != "" {
+		input.UpstreamModelMismatch = upstreamModelMismatch(input.ImageSentModel, input.ImageReportedModel)
+	}
 }
 
 func isImageOnlyModel(model string) bool {
@@ -1147,7 +1194,7 @@ func parseBoolField(raw string, fallback bool) bool {
 	}
 }
 
-func multipartFileToDataURL(fileHeader *multipart.FileHeader) (string, error) {
+func multipartFileToDataURL(fileHeader *multipart.FileHeader, sniffGenericType bool) (string, error) {
 	if fileHeader == nil {
 		return "", fmt.Errorf("upload file is nil")
 	}
@@ -1173,13 +1220,17 @@ func multipartFileToDataURL(fileHeader *multipart.FileHeader) (string, error) {
 	}
 
 	mediaType := strings.TrimSpace(fileHeader.Header.Get("Content-Type"))
-	if mediaType == "" {
+	if mediaType == "" || (sniffGenericType && strings.EqualFold(mediaType, "application/octet-stream")) {
 		mediaType = http.DetectContentType(data)
 	}
 	return "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
 func (h *Handler) ImagesGenerations(c *gin.Context) {
+	h.imagesGenerations(c, CurrentRuntimeSettings().CodexImagesNativeEnabled)
+}
+
+func (h *Handler) imagesGenerations(c *gin.Context, native bool) {
 	releaseImage, admitted := admitDirectImageExecution(c)
 	if !admitted {
 		return
@@ -1240,6 +1291,10 @@ func (h *Handler) ImagesGenerations(c *gin.Context) {
 	if releaseAPIKeyConcurrency != nil {
 		defer releaseAPIKeyConcurrency()
 	}
+	if native {
+		h.handleNativeImagesJSON(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, rawBody)
+		return
+	}
 	tool := []byte(`{"type":"image_generation","action":"generate","model":""}`)
 	toolModel, defaultSize := normalizeImageToolModelForPrompt(imageModel, promptForRequest)
 	tool, _ = sjson.SetBytes(tool, "model", toolModel)
@@ -1262,6 +1317,10 @@ func (h *Handler) ImagesGenerations(c *gin.Context) {
 }
 
 func (h *Handler) ImagesEdits(c *gin.Context) {
+	h.imagesEdits(c, CurrentRuntimeSettings().CodexImagesNativeEnabled)
+}
+
+func (h *Handler) imagesEdits(c *gin.Context, native bool) {
 	releaseImage, admitted := admitDirectImageExecution(c)
 	if !admitted {
 		return
@@ -1269,11 +1328,11 @@ func (h *Handler) ImagesEdits(c *gin.Context) {
 	defer releaseImage()
 	contentType := strings.ToLower(strings.TrimSpace(c.GetHeader("Content-Type")))
 	if strings.HasPrefix(contentType, "application/json") {
-		h.imagesEditsFromJSON(c)
+		h.imagesEditsFromJSON(c, native)
 		return
 	}
 	if strings.HasPrefix(contentType, "multipart/form-data") || contentType == "" {
-		h.imagesEditsFromMultipart(c)
+		h.imagesEditsFromMultipart(c, native)
 		return
 	}
 
@@ -1282,7 +1341,7 @@ func (h *Handler) ImagesEdits(c *gin.Context) {
 	})
 }
 
-func (h *Handler) imagesEditsFromMultipart(c *gin.Context) {
+func (h *Handler) imagesEditsFromMultipart(c *gin.Context, native bool) {
 	if err := h.captureSignedMultipartIngress(c); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
 		return
@@ -1346,13 +1405,17 @@ func (h *Handler) imagesEditsFromMultipart(c *gin.Context) {
 	if h.enforceAPIKeyLimitsAndReply(c, imageModel) {
 		return
 	}
+	if native {
+		h.handleNativeMultipartEdit(c, form, imageFiles, imageModel, requestModel, logEffectiveModel)
+		return
+	}
 
 	// Multipart parsing may have used bounded temporary storage before the
 	// prompt field was known, but image bytes must not be decoded or expanded to
 	// Base64 until the current-user prompt has passed the guard.
 	images := make([]string, 0, len(imageFiles))
 	for _, fileHeader := range imageFiles {
-		dataURL, err := multipartFileToDataURL(fileHeader)
+		dataURL, err := multipartFileToDataURL(fileHeader, false)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
 			return
@@ -1362,7 +1425,7 @@ func (h *Handler) imagesEditsFromMultipart(c *gin.Context) {
 
 	var maskDataURL string
 	if maskFiles := form.File["mask"]; len(maskFiles) > 0 && maskFiles[0] != nil {
-		dataURL, err := multipartFileToDataURL(maskFiles[0])
+		dataURL, err := multipartFileToDataURL(maskFiles[0], false)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
 			return
@@ -1426,7 +1489,7 @@ func buildImagesEditToolFromForm(c *gin.Context, imageModel, maskDataURL string)
 	return tool
 }
 
-func (h *Handler) imagesEditsFromJSON(c *gin.Context) {
+func (h *Handler) imagesEditsFromJSON(c *gin.Context, native bool) {
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
@@ -1445,7 +1508,7 @@ func (h *Handler) imagesEditsFromJSON(c *gin.Context) {
 	}
 
 	images := make([]string, 0)
-	imagesResult := gjson.GetBytes(rawBody, "images")
+	imagesResult := jsonbody.GetView(rawBody, "images")
 	if imagesResult.Exists() && !imagesResult.IsArray() {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: invalid images field type", "type": "invalid_request_error"}})
 		return
@@ -1512,6 +1575,10 @@ func (h *Handler) imagesEditsFromJSON(c *gin.Context) {
 	}
 	if releaseAPIKeyConcurrency != nil {
 		defer releaseAPIKeyConcurrency()
+	}
+	if native {
+		h.handleNativeImagesJSON(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, rawBody)
+		return
 	}
 	tool := []byte(`{"type":"image_generation","action":"edit","model":""}`)
 	toolModel, defaultSize := normalizeImageToolModelForPrompt(imageModel, promptForRequest)
@@ -1583,18 +1650,26 @@ func imagePreferredAccountFilter(account *auth.Account) bool {
 // 无指纹分流同样要覆盖两层：否则生图流量既能落到分流组账号上，无指纹的生图请求
 // 又不会被关进分流组，两个方向都跟配置意图相反。
 func (h *Handler) nextImageAccount(c *gin.Context, apiKeyID int64, exclude map[int64]bool, model string, identity requestSessionIdentity) (*auth.Account, string) {
+	preferred := h.imageDispatchFilter(c, model, identity, imagePreferredAccountFilter)
+	fallback := h.imageDispatchFilter(c, model, identity, imageCapableAccountFilter)
+	return h.nextImageAccountWithFilters(apiKeyID, exclude, preferred, fallback)
+}
+
+func (h *Handler) imageDispatchFilter(c *gin.Context, model string, identity requestSessionIdentity, eligible auth.AccountFilter) auth.AccountFilter {
 	ctx := context.Background()
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
 	}
-	preferredFilter := applyAffinityGroupRouting(c, identity, h.withModelCooldownFilter(ctx, model, imagePreferredAccountFilter))
-	preferredFilter = h.applyScopeBudgetFilter(c, preferredFilter)
-	account, stickyProxyURL := h.nextAccountForSessionWithFilter("", apiKeyID, exclude, preferredFilter)
+	filter := applyAffinityGroupRouting(c, identity, h.withModelCooldownFilter(ctx, model, eligible))
+	return h.applyScopeBudgetFilter(c, filter)
+}
+
+func (h *Handler) nextImageAccountWithFilters(apiKeyID int64, exclude map[int64]bool, preferred, fallback auth.AccountFilter) (*auth.Account, string) {
+	account, stickyProxyURL := h.nextAccountForSessionWithFilter("", apiKeyID, exclude, preferred)
 	if account != nil {
 		return account, stickyProxyURL
 	}
-	fallbackFilter := applyAffinityGroupRouting(c, identity, h.withModelCooldownFilter(ctx, model, imageCapableAccountFilter))
-	return h.nextAccountForSessionWithFilter("", apiKeyID, exclude, h.applyScopeBudgetFilter(c, fallbackFilter))
+	return h.nextAccountForSessionWithFilter("", apiKeyID, exclude, fallback)
 }
 
 // forwardImagesRequest 执行 Images 请求的账号调度、上游重试、响应聚合和下游输出。
@@ -1644,6 +1719,9 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 	}
 	upscalePlan := imageUpscalePlanForRequest(requestModel, responsesBody).withExactSize(imageExactSizeFromContext(c))
 
+	// The spool keeps only the retryable driver in memory. Capture the actual
+	// tool model before dropping the original body (including size-alias normalization).
+	sentImageModel := strings.Clone(gjson.GetBytes(responsesBody, "tools.0.model").String())
 	var replay *os.File
 	if pipeline := pipelineFromContext(c.Request.Context()); pipeline != nil {
 		var err error
@@ -1752,6 +1830,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 			deviceCfg = &DeviceProfileConfig{StabilizeDeviceProfile: false}
 		}
 
+		driverModel := gjson.GetBytes(responsesBody, "model").String()
 		resp, reqErr := executeHTTPWithContinuousRetryKeepalive(c.Request.Context(), func() (*http.Response, error) {
 			if replay != nil {
 				return executePipelineImage(c.Request.Context(), replay, gjson.GetBytes(responsesBody, "model").String(), func(body []byte) (*http.Response, error) {
@@ -1841,6 +1920,8 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 						DurationMs:        durationMs,
 						InboundEndpoint:   inboundEndpoint,
 						UpstreamEndpoint:  "/v1/responses",
+						ImageSentModel:    sentImageModel,
+						ImageDriverModel:  driverModel,
 						Stream:            stream,
 						IsRetryAttempt:    true,
 						AttemptIndex:      attempt + 1,
@@ -1870,6 +1951,8 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 				DurationMs:             durationMs,
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       "/v1/responses",
+				ImageSentModel:         sentImageModel,
+				ImageDriverModel:       driverModel,
 				Stream:                 stream,
 				IsRetryAttempt:         shouldRetry,
 				AttemptIndex:           attempt + 1,
@@ -1951,7 +2034,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 				}
 				// Always record the failed attempt so it appears in usage stats,
 				// matching the chat completions error path.
-				failedLog := buildImageErrorUsageLog(account, inboundEndpoint, logModel, logEffectiveModel, stream, int(time.Since(start).Milliseconds()), attempt, willRetry, readErr, usage, imageLogInfo)
+				failedLog := buildImageErrorUsageLog(account, inboundEndpoint, logModel, logEffectiveModel, sentImageModel, driverModel, stream, int(time.Since(start).Milliseconds()), attempt, willRetry, readErr, usage, imageLogInfo)
 				failedLog.PromptPolicyIncidentID = promptPolicyIncidentID
 				if promptPolicyIncidentID != "" {
 					failedLog.UpstreamErrorKind = "cyber_policy"
@@ -2016,7 +2099,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 				sameAccountRetryID = accountID
 			}
 			// Always record the failed attempt so it appears in usage stats.
-			failedLog := buildImageErrorUsageLog(account, inboundEndpoint, logModel, logEffectiveModel, stream, int(time.Since(start).Milliseconds()), attempt, willRetry, readErr, usage, imageLogInfo)
+			failedLog := buildImageErrorUsageLog(account, inboundEndpoint, logModel, logEffectiveModel, sentImageModel, driverModel, stream, int(time.Since(start).Milliseconds()), attempt, willRetry, readErr, usage, imageLogInfo)
 			if localReplayFailure {
 				failedLog.StatusCode = http.StatusInternalServerError
 				failedLog.UpstreamErrorKind = "local"
@@ -2081,7 +2164,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 			if commitErr := h.commitStreamAttempt(c, streamAttempt); commitErr != nil {
 				if isContinuousRetryLocalFailure(commitErr) {
 					localErr := errors.New(continuousRetryLocalFailureMessage)
-					failedLog := buildImageErrorUsageLog(account, inboundEndpoint, logModel, logEffectiveModel, stream, int(time.Since(start).Milliseconds()), attempt, false, localErr, usage, imageLogInfo)
+					failedLog := buildImageErrorUsageLog(account, inboundEndpoint, logModel, logEffectiveModel, sentImageModel, driverModel, stream, int(time.Since(start).Milliseconds()), attempt, false, localErr, usage, imageLogInfo)
 					failedLog.StatusCode = http.StatusInternalServerError
 					failedLog.UpstreamErrorKind = "local"
 					failedLog.ErrorMessage = usageLogFailureMessage(http.StatusInternalServerError, continuousRetryLocalFailureMessage)
@@ -2132,6 +2215,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 			logInput.TotalTokens = logInput.PromptTokens + imageCount
 		}
 		applyImageUsageLogInfo(logInput, imageLogInfo)
+		applyImageUpstreamModelObservation(logInput, imageLogInfo, sentImageModel, driverModel)
 		h.logUsageForRequest(c, logInput)
 
 		resp.Body.Close()
@@ -2169,7 +2253,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 // so that failures -- including retried attempts -- still appear in usage stats.
 // Previously the read-error retry paths called continue without logging, so
 // failed image requests were silently missing from the statistics.
-func buildImageErrorUsageLog(account *auth.Account, inboundEndpoint, logModel, logEffectiveModel string, stream bool, durationMs, attempt int, willRetry bool, readErr error, usage *UsageInfo, imageLogInfo imageUsageLogInfo) *database.UsageLogInput {
+func buildImageErrorUsageLog(account *auth.Account, inboundEndpoint, logModel, logEffectiveModel, sentModel, driverModel string, stream bool, durationMs, attempt int, willRetry bool, readErr error, usage *UsageInfo, imageLogInfo imageUsageLogInfo) *database.UsageLogInput {
 	statusCode := imageErrorStatusCode(readErr)
 	logInput := &database.UsageLogInput{
 		AccountID:         account.ID(),
@@ -2197,6 +2281,7 @@ func buildImageErrorUsageLog(account *auth.Account, inboundEndpoint, logModel, l
 		logInput.ImageInputTokens, logInput.ImageOutputTokens, logInput.CachedImageInputTokens = usage.ImageInputTokens, usage.ImageOutputTokens, usage.CachedImageInputTokens
 	}
 	applyImageUsageLogInfo(logInput, imageLogInfo)
+	applyImageUpstreamModelObservation(logInput, imageLogInfo, sentModel, driverModel)
 	return logInput
 }
 
@@ -2216,7 +2301,7 @@ func shouldRetryImageStreamError(err error, generalRetries *int, maxGeneralRetri
 	if isImageStreamTerminalLocalError(err) {
 		return false
 	}
-	if isExplicitUpstreamCyberPolicyError(err) {
+	if isExplicitUpstreamCyberPolicyError(err) || isInvalidInputImageRequestError(err) {
 		return false
 	}
 	if payload := imageResponseFailedPayload(err); len(payload) > 0 &&
@@ -2755,6 +2840,9 @@ func imageNoOutputDetails(err error) *imageNoOutputError {
 }
 
 func imageErrorStatusCode(err error) int {
+	if isInvalidInputImageRequestError(err) {
+		return http.StatusBadRequest
+	}
 	if outcome := imageNoOutputDetails(err); outcome != nil && outcome.statusCode > 0 {
 		return outcome.statusCode
 	}
@@ -3463,16 +3551,17 @@ func extractImagesFromResponsesCompleted(payload []byte, fallbackModel string, s
 				continue
 			}
 			image := imageCallResult{
-				Result:        result,
-				RevisedPrompt: strings.TrimSpace(item.Get("revised_prompt").String()),
-				OutputFormat:  strings.TrimSpace(item.Get("output_format").String()),
-				Size:          strings.TrimSpace(item.Get("size").String()),
-				ByteSize:      int(item.Get("bytes").Int()),
-				Width:         int(item.Get("width").Int()),
-				Height:        int(item.Get("height").Int()),
-				Background:    strings.TrimSpace(item.Get("background").String()),
-				Quality:       strings.TrimSpace(item.Get("quality").String()),
-				Model:         fallbackModel,
+				Result:             result,
+				RevisedPrompt:      strings.TrimSpace(item.Get("revised_prompt").String()),
+				ReportedImageModel: strings.TrimSpace(item.Get("model").String()),
+				OutputFormat:       strings.TrimSpace(item.Get("output_format").String()),
+				Size:               strings.TrimSpace(item.Get("size").String()),
+				ByteSize:           int(item.Get("bytes").Int()),
+				Width:              int(item.Get("width").Int()),
+				Height:             int(item.Get("height").Int()),
+				Background:         strings.TrimSpace(item.Get("background").String()),
+				Quality:            strings.TrimSpace(item.Get("quality").String()),
+				Model:              fallbackModel,
 			}
 			if len(skipStats) == 0 || !skipStats[0] {
 				populateImageStats(&image)
@@ -3515,16 +3604,17 @@ func extractImageFromOutputItemDone(payload []byte, fallbackModel string, skipSt
 		return imageCallResult{}, false
 	}
 	image := imageCallResult{
-		Result:        result,
-		RevisedPrompt: strings.TrimSpace(item.Get("revised_prompt").String()),
-		OutputFormat:  strings.TrimSpace(item.Get("output_format").String()),
-		Size:          strings.TrimSpace(item.Get("size").String()),
-		ByteSize:      int(item.Get("bytes").Int()),
-		Width:         int(item.Get("width").Int()),
-		Height:        int(item.Get("height").Int()),
-		Background:    strings.TrimSpace(item.Get("background").String()),
-		Quality:       strings.TrimSpace(item.Get("quality").String()),
-		Model:         fallbackModel,
+		Result:             result,
+		RevisedPrompt:      strings.TrimSpace(item.Get("revised_prompt").String()),
+		ReportedImageModel: strings.TrimSpace(item.Get("model").String()),
+		OutputFormat:       strings.TrimSpace(item.Get("output_format").String()),
+		Size:               strings.TrimSpace(item.Get("size").String()),
+		ByteSize:           int(item.Get("bytes").Int()),
+		Width:              int(item.Get("width").Int()),
+		Height:             int(item.Get("height").Int()),
+		Background:         strings.TrimSpace(item.Get("background").String()),
+		Quality:            strings.TrimSpace(item.Get("quality").String()),
+		Model:              fallbackModel,
 	}
 	if len(skipStats) == 0 || !skipStats[0] {
 		populateImageStats(&image)

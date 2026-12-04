@@ -2803,7 +2803,7 @@ func isRetryableStatus(code int) bool {
 
 func shouldRetryHTTPStatus(statusCode int, body []byte, generalRetries *int, rateLimitRetries *int, maxGeneralRetries, maxRateLimitRetries int, policies ...database.ContinuousRetryPolicy) bool {
 	policy := continuousRetryPolicyForCall(policies)
-	if isExplicitUpstreamCyberPolicy(body) {
+	if isExplicitUpstreamCyberPolicy(body) || isInvalidInputImagePayload(body) {
 		return false
 	}
 	if isExplicitUpstreamSafetyPolicy(body) && !policy.CatchesAllUpstreamFailures() {
@@ -2856,7 +2856,7 @@ func shouldRetryRequestError(err error, generalRetries *int, maxGeneralRetries i
 // ErrUpstream(0, ..., cause) for failures from http.Client.Do; those remain
 // retryable even though a status-less Error cannot set Retryable by status.
 func isRetryableRequestError(err error) bool {
-	if err == nil {
+	if err == nil || isInvalidInputImageRequestError(err) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
@@ -3445,7 +3445,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	capacityShedRetries := map[int64]int{}
 	dispatchPolicy := dispatchPolicyForModel(effectiveModel)
 	// native remote compaction 的候选池不沿用请求渠道，只带调度策略。
-	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy}
+	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy, Model: strings.TrimSpace(effectiveModel)}
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	for attempt := 0; ; attempt++ {
@@ -4736,7 +4736,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	invalidEncryptedContentRetried := false
 
 	dispatchPolicy := dispatchPolicyForModel(effectiveModel)
-	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy}
+	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy, Model: strings.TrimSpace(effectiveModel)}
 	for attempt := 0; ; attempt++ {
 		var account *auth.Account
 		var stickyProxyURL string
@@ -5369,7 +5369,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 
 	capacityShedRetries := map[int64]int{}
 	dispatchPolicy := dispatchPolicyForModel(effectiveModel)
-	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy}
+	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy, Model: strings.TrimSpace(effectiveModel)}
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	for attempt := 0; ; attempt++ {
@@ -5949,9 +5949,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					}
 					finishReasonOverride = responsesIncompleteFinishReason(eventType,
 						parsed.Get("response.incomplete_details.reason").String())
-					// 从 response.output 提取 function_call 项。普通 function 的
-					// arguments 若被截断，整次上游响应按协议错误处理，不能把坏调用
-					// 返回并在下一轮继续污染历史。
+					// Finished calls must carry valid JSON. On a length stop the unfinished
+					// arguments are kept so the client can recognize the truncation via
+					// finish_reason=length.
 					var toolErr error
 					toolCalls, toolErr = ExtractToolCallsFromOutputValidated(restoreMissingResponseOutputsInEvent(data, outputCollector.Items()))
 					if toolErr != nil {
@@ -7421,7 +7421,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 	// historical global list only for direct/internal calls that bypass the
 	// middleware (including older embedders); a real key always gets an
 	// isolated, read-only account snapshot.
-	if row := apiKeyRowFromContext(c); row != nil {
+	if row := h.modelDiscoveryKey(c); row != nil {
 		api.SendList(c, "list", h.scopedModels(ctx, row))
 		return
 	}

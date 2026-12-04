@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/proxy"
+	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -65,7 +67,12 @@ func (h *Handler) ProbeAccountModels(c *gin.Context) {
 		return
 	}
 
-	h.refreshImportedDaybreak(c.Request.Context(), id)
+	if isCodexOAuthAccount(account) && !account.IsCodexAgentIdentity() {
+		// A probe previews actual responses. Refresh capability metadata but preserve model rules.
+		if _, err := h.loadCodexAccountModelList(c.Request.Context(), account); err != nil {
+			log.Printf("[account %d] capability list refresh before model probe failed: %s", id, security.SanitizeLog(err.Error()))
+		}
+	}
 	models := proxy.TextTestModelIDs(c.Request.Context(), h.db)
 	streaming := strings.EqualFold(c.Query("stream"), "true")
 

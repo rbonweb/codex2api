@@ -1,12 +1,23 @@
+import { CooldownTimer, UsingCreditsBadge } from "../components/AccountStatusIndicators";
+import AccountResetCreditBadge from "../components/AccountResetCreditBadge";
 import AccountReauthorizationForm from "../components/AccountReauthorizationForm";
 import { parseOAuthCallbackParams } from "../utils/oauthCallback";
 import { copyTextToClipboard } from "../utils/copyTextToClipboard";
 import { AccountCardSurface, AccountCardHeader, AccountCardBody, AccountCardDetailLink, AccountCardMetric, AccountCardTimestamp } from "../components/AccountCardSurface";
 import AccountUsageBar from "../components/AccountUsageBar";
-import PlanBadge, { normalizePlanType } from "../components/AccountPlanBadge";
+import {
+  exceedsFolderImportBatchLimit,
+  MAX_FOLDER_IMPORT_BATCHES,
+  runMixedAccountImport,
+  sendAccountImportBatches,
+  splitAccountImportFiles,
+} from "../lib/accountImportBatches";
+import PlanBadge, { isSparkUsagePlan, normalizePlanType } from "../components/AccountPlanBadge";
 import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
+import { accountGroupChanges } from "../lib/accountQuickConfig";
+import { saveAccountScheduler, schedulerAPIKeyOptions } from "../lib/accountScheduler";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
 
@@ -27,6 +38,8 @@ import {
 import Modal from "../components/Modal";
 import ChannelLogo from "../components/ChannelLogo";
 import OperationResultsModal from "../components/OperationResultsModal";
+import { mergeModelLists, syncedModelDraft } from "../lib/codexModelAllowlists";
+import CodexBatchModelsModal, { type CodexBatchScope, type CodexBatchModelChange } from "../components/CodexBatchModelsModal";
 import { cn } from "@/lib/utils";
 import TestConnectionModal from "../components/TestConnectionModal";
 import {
@@ -256,11 +269,8 @@ import ChipInput from "../components/ChipInput";
 
 const OPERATION_PROGRESS_FLUSH_INTERVAL_MS = 200;
 
-// 账号导入的体积约束。后端对导入端点放宽到 200MB;单个文件无法再切分,超过
-// 上限直接拒绝。多文件按累计大小切成多批,每批控制在 150MB 内(留余量给
-// multipart 边界与其它表单字段),避免单个请求体触发后端上限。
+// Single files cannot be split; multipart batch limits are applied separately.
 const IMPORT_MAX_FILE_BYTES = 200 * 1024 * 1024;
-const IMPORT_BATCH_MAX_BYTES = 150 * 1024 * 1024;
 const formatMB = (bytes: number): string =>
   `${Math.round(bytes / (1024 * 1024))}MB`;
 
@@ -303,25 +313,6 @@ function AccountConcurrencyBadge({ account }: { account: AccountRow }) {
       )}
     </span>
   );
-}
-
-// splitFilesIntoBatches 按累计字节大小把文件分批。单个文件即便超过 batchMax
-// 也自成一批(交由后端上限兜底),保证每个文件都被投递。
-function splitFilesIntoBatches(files: File[], batchMax: number): File[][] {
-  const batches: File[][] = [];
-  let current: File[] = [];
-  let currentSize = 0;
-  for (const file of files) {
-    if (current.length > 0 && currentSize + file.size > batchMax) {
-      batches.push(current);
-      current = [];
-      currentSize = 0;
-    }
-    current.push(file);
-    currentSize += file.size;
-  }
-  if (current.length > 0) batches.push(current);
-  return batches.length > 0 ? batches : [[]];
 }
 
 const ACCOUNT_ANALYSIS_VISIBILITY_KEY = "codex2api:accounts:analysis-visible";
@@ -835,20 +826,6 @@ function serializeModelMappingEntries(
   return { ok: true, value: JSON.stringify(out, null, 2) };
 }
 
-function mergeModelLists(current: string[], incoming: string[]): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const item of [...current, ...incoming]) {
-    const value = item.trim();
-    if (!value) continue;
-    const key = value.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(value);
-  }
-  return result;
-}
-
 function isOAuthAccount(account: AccountRow | null): boolean {
   return account?.account_type === "oauth";
 }
@@ -924,7 +901,7 @@ function useMediaQuery(query: string) {
   return matches;
 }
 
-type BatchOperationAction = "batch_test" | "batch_delete" | "batch_refresh" | "batch_usage_refresh" | "clean";
+type BatchOperationAction = "batch_test" | "batch_delete" | "batch_refresh" | "batch_usage_refresh" | "batch_codex_models" | "clean";
 
 interface BatchOperationEvent {
   type: "start" | "progress" | "complete";
@@ -1078,41 +1055,6 @@ interface AccountRowActions {
   openModelsEditor: (account: AccountRow) => void;
   remove: (account: AccountRow) => void;
   usageRefreshed: () => void;
-}
-
-function formatCountdownRemaining(untilMs: number, nowMs: number): string {
-  const diff = Math.max(0, untilMs - nowMs);
-  if (diff <= 0) return "";
-  const hours = Math.floor(diff / 3600000);
-  const minutes = Math.floor((diff % 3600000) / 60000);
-  const seconds = Math.floor((diff % 60000) / 1000);
-  if (hours > 0) {
-    return `${hours}h ${String(minutes).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
-  }
-  if (minutes > 0) {
-    return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
-  }
-  return `${seconds}s`;
-}
-
-function useCountdownRemaining(until?: string): string {
-  const [remaining, setRemaining] = useState("");
-
-  useEffect(() => {
-    if (!until) {
-      setRemaining("");
-      return;
-    }
-    const target = new Date(until).getTime();
-    const update = () => {
-      setRemaining(formatCountdownRemaining(target, Date.now()));
-    };
-    update();
-    const id = setInterval(update, 1000);
-    return () => clearInterval(id);
-  }, [until]);
-
-  return remaining;
 }
 
 // memo 边界:宿主 Accounts 组件有上百个 state,任何弹窗/表单/进度条状态变化都会
@@ -1889,6 +1831,7 @@ export default function Accounts() {
   const [detailAccountData, setDetailAccountData] = useState<AccountRow | null>(null);
   const detailNavigationTargetRef = useRef<"first" | "last" | null>(null);
   const [editingAccount, setEditingAccount] = useState<AccountRow | null>(null);
+  const schedulerEditorRequest = useRef(0);
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editTab, setEditTab] = useState<"scheduler" | "account">("scheduler");
   const [scoreMode, setScoreMode] = useState<"default" | "custom">("default");
@@ -1914,9 +1857,9 @@ export default function Accounts() {
     useState("");
   const [editSchedulerPriorityInput, setEditSchedulerPriorityInput] =
     useState("");
-  const [allowedAPIKeySelection, setAllowedAPIKeySelection] = useState<
-    number[]
-  >([]);
+  const [editAPIKeyDraft, setEditAPIKeyDraft] = useState<number[] | null>(null);
+  const originalAPIKeyIDs = editingAccount?.allowed_api_key_ids;
+  const allowedAPIKeySelection = editAPIKeyDraft ?? originalAPIKeyIDs ?? [];
   const [editProxyUrl, setEditProxyUrl] = useState("");
   const [editCustomHeadersText, setEditCustomHeadersText] = useState("");
   const [editCodexFingerprintMode, setEditCodexFingerprintMode] =
@@ -1991,6 +1934,7 @@ export default function Accounts() {
     failed: 0,
     done: false,
   });
+  const [importPreflight, setImportPreflight] = useState<{ current: number; total: number } | null>(null);
   // 导入后的邀请积分引导。ids 是本次导入新建的账号,后端会过滤出能发邀请的。
   const [inviteGuide, setInviteGuide] = useState<{ show: boolean; ids: number[] }>({
     show: false,
@@ -2057,8 +2001,11 @@ export default function Accounts() {
   );
   // 跳转地址快捷编辑：配置 account_href。
   const [hrefAccount, setHrefAccount] = useState<AccountRow | null>(null);
-  // OAuth 账号“支持模型”白名单编辑器状态;空白名单表示该账号可调度所有模型。
+  // Every open/close invalidates pending results, even when reopening the same account.
+  const modelsEditorGeneration = useRef(0);
+  useEffect(() => () => { modelsEditorGeneration.current++; }, []);
   const [modelsAccount, setModelsAccount] = useState<AccountRow | null>(null);
+  const [batchModelScope, setBatchModelScope] = useState<CodexBatchScope | null>(null);
   const [modelsDraft, setModelsDraft] = useState<string[]>([]);
   const [modelsInputDraft, setModelsInputDraft] = useState("");
   const [modelsSyncing, setModelsSyncing] = useState(false);
@@ -2078,7 +2025,11 @@ export default function Accounts() {
     () => allGroups.filter((group) => group.channel === "codex"),
     [allGroups],
   );
-  const [apiKeys, setAPIKeys] = useState<APIKeyRow[]>([]);
+  const [apiKeys, setAPIKeys] = useState<APIKeyRow[] | null>(null);
+  const editAPIKeyOptions = useMemo(
+    () => apiKeys === null ? [] : schedulerAPIKeyOptions(apiKeys, originalAPIKeyIDs),
+    [apiKeys, originalAPIKeyIDs],
+  );
   // 代理徽章的判定上下文。fail-closed(钉住的托管代理已不在启用池)只在代理池
   // 开启时成立,所以开关与全局代理都得跟着代理池一起进来。
   const [proxyPoolEnabled, setProxyPoolEnabled] = useState(false);
@@ -2341,10 +2292,10 @@ export default function Accounts() {
       }));
       if (event.type === "complete") {
         if (
-          showOperationResultsRef.current &&
-          (event.action === "batch_test" ||
-            event.action === "batch_refresh" ||
-            event.action === "batch_usage_refresh")
+          event.action === "batch_codex_models" ||
+          (showOperationResultsRef.current && (
+            event.action === "batch_test" || event.action === "batch_refresh" || event.action === "batch_usage_refresh"
+          ))
         ) {
           setOperationResults({
             action: event.action,
@@ -2503,6 +2454,7 @@ export default function Accounts() {
   // failures or slow settings/overview/group calls must not hold up the first row.
   useEffect(() => {
     let cancelled = false;
+    setAPIKeys(null);
     void api.getAPIKeys({ view: 'lite' })
       .then((response) => { if (!cancelled) setAPIKeys(response.keys ?? []); })
       .catch(() => undefined);
@@ -3764,9 +3716,19 @@ export default function Accounts() {
       return false;
     }
 
-    // 按累计大小把文件切成多批,每批控制在 IMPORT_BATCH_MAX_BYTES 内,避免单个
-    // 请求体过大触发后端限制;后端导入无状态且按凭据幂等去重,分批完全安全。
-    const batches = splitFilesIntoBatches(files, IMPORT_BATCH_MAX_BYTES);
+    if (!files.length) return false;
+    const isJSON = format === "json" || format === "json_at";
+    const batches = splitAccountImportFiles(files);
+    if (exceedsFolderImportBatchLimit(batches, isJSON)) {
+      showToast(
+        t("accounts.importTooManyBatches", {
+          count: batches.length,
+          max: MAX_FOLDER_IMPORT_BATCHES,
+        }),
+        "error",
+      );
+      return false;
+    }
 
     setImporting(true);
     setImportProgress({
@@ -3794,40 +3756,49 @@ export default function Accounts() {
     // 本次导入注册进代理池的代理统计,跨批累加后在结束 toast 里汇报。
     const proxySummary = { imported: 0, skipped: 0, warnings: [] as string[] };
     // 只有 JSON 系格式的文件才可能携带代理,后端也只对这两种格式认这个开关。
-    const carriesFileProxies =
-      importFileProxies && (format === "json" || format === "json_at");
+    const carriesFileProxies = importFileProxies && isJSON;
 
+    const makeForm = (batch: File[]) => {
+      const formData = new FormData();
+      if (format !== "txt") formData.append("format", format);
+      const trimmedImportProxy = (options.proxyUrl ?? importProxyUrl).trim();
+      if (trimmedImportProxy) formData.append("proxy_url", trimmedImportProxy);
+      const timezone = options.timezone?.trim();
+      if (timezone) formData.append("timezone", timezone);
+      if (carriesFileProxies) formData.append("import_proxy", "true");
+      const routedHeaders = applyOptionalWorkspaceRouteHeader(
+        parsedCustomHeaders.value,
+        options.workspaceRouteID,
+      );
+      if (routedHeaders) {
+        formData.append("custom_headers", JSON.stringify(routedHeaders));
+      }
+      if (allowDuplicate) formData.append("allow_duplicate", "true");
+      if (importGroupIds.length > 0) {
+        formData.append("group_ids", JSON.stringify(importGroupIds));
+      }
+      for (const f of batch) formData.append("file", f);
+      return formData;
+    };
+
+    let completedBatches = 0;
     try {
-      for (let i = 0; i < batches.length; i++) {
-        const batch = batches[i];
-        const formData = new FormData();
-        if (format !== "txt") formData.append("format", format);
-        const trimmedImportProxy = (options.proxyUrl ?? importProxyUrl).trim();
-        if (trimmedImportProxy) formData.append("proxy_url", trimmedImportProxy);
-        const timezone = options.timezone?.trim();
-        if (timezone) formData.append("timezone", timezone);
-        if (carriesFileProxies) formData.append("import_proxy", "true");
-        const routedHeaders = applyOptionalWorkspaceRouteHeader(
-          parsedCustomHeaders.value,
-          options.workspaceRouteID,
-        );
-        if (routedHeaders) {
-          formData.append("custom_headers", JSON.stringify(routedHeaders));
-        }
-        if (allowDuplicate) formData.append("allow_duplicate", "true");
-        if (importGroupIds.length > 0) {
-          formData.append("group_ids", JSON.stringify(importGroupIds));
-        }
-        for (const f of batch) formData.append("file", f);
-
-        const res = await fetch("/api/admin/accounts/import", {
+      const adminKey = getAdminKey();
+      const responses = sendAccountImportBatches(
+        batches,
+        isJSON,
+        makeForm,
+        (path, headers, body) => fetch(path, {
           method: "POST",
-          body: formData,
-          headers: getAdminKey() ? { "X-Admin-Key": getAdminKey() } : {},
-        });
-
+          body,
+          headers: { ...headers, ...(adminKey ? { "X-Admin-Key": adminKey } : {}) },
+        }),
+        setImportPreflight,
+      );
+      let batchIndex = 0;
+      for await (const res of responses) {
         // 只有最后一批完成后才标记 done,让进度条在多批之间保持运行态。
-        const isLastBatch = i === batches.length - 1;
+        const isLastBatch = ++batchIndex === batches.length;
         if (res.headers.get("content-type")?.includes("text/event-stream")) {
           await readImportSSE(
             res,
@@ -3836,16 +3807,33 @@ export default function Accounts() {
             importedAccountIDs,
             proxySummary,
           );
+          completedBatches++;
         } else {
-          const data = await res.json();
+          const data = res.ok ? await res.json() : await res.json().catch(() => ({}));
           if (!res.ok) {
-            setImportProgress((p) => ({ ...p, show: false }));
-            showToast(
-              data.error
-                ? t("accounts.importFailedWithReason", { error: data.error })
-                : t("accounts.importFailed"),
-              "error",
-            );
+            if (completedBatches > 0) {
+              setImportProgress({ show: true, ...totals, done: true });
+              void reload();
+              showToast(
+                data.error
+                  ? t("accounts.importPartialFailedWithReason", {
+                      completed: completedBatches,
+                      error: data.error,
+                    })
+                  : t("accounts.importPartialFailed", {
+                      completed: completedBatches,
+                    }),
+                "error",
+              );
+            } else {
+              setImportProgress((p) => ({ ...p, show: false }));
+              showToast(
+                data.error
+                  ? t("accounts.importFailedWithReason", { error: data.error })
+                  : t("accounts.importFailed"),
+                "error",
+              );
+            }
             return false;
           }
           totals.current += data.total ?? 0;
@@ -3860,6 +3848,7 @@ export default function Accounts() {
           if (data.warning && !proxySummary.warnings.includes(data.warning)) {
             proxySummary.warnings.push(data.warning);
           }
+          completedBatches++;
           setImportProgress({ show: true, ...totals, done: isLastBatch });
           if (isLastBatch) void reload();
         }
@@ -3888,6 +3877,9 @@ export default function Accounts() {
       }
       return true;
     } catch (error) {
+      if (completedBatches > 0) {
+        void reload();
+      }
       setImportProgress({
         show: true,
         current: Math.max(totals.current, 1),
@@ -3899,7 +3891,12 @@ export default function Accounts() {
         done: true,
       });
       showToast(
-        t("accounts.importFailedWithReason", { error: getErrorMessage(error) }),
+        completedBatches > 0
+          ? t("accounts.importPartialFailedWithReason", {
+              completed: completedBatches,
+              error: getErrorMessage(error),
+            })
+          : t("accounts.importFailedWithReason", { error: getErrorMessage(error) }),
         "error",
       );
       return false;
@@ -4006,12 +4003,12 @@ export default function Accounts() {
         (f) => f.name.split(".").pop()?.toLowerCase() === "json",
       );
 
-      if (jsonFiles.length > 0) {
-        await importFiles(jsonFiles, "json");
-      }
-      if (txtFiles.length > 0) {
-        await importFiles(txtFiles, "txt");
-      }
+      await runMixedAccountImport(
+        jsonFiles.length > 0,
+        txtFiles.length > 0,
+        () => importFiles(jsonFiles, "json"),
+        () => importFiles(txtFiles, "txt"),
+      );
       return;
     }
 
@@ -4031,12 +4028,12 @@ export default function Accounts() {
       }
     }
 
-    if (jsonFiles.length > 0) {
-      await importFiles(jsonFiles, "json");
-    }
-    if (txtFiles.length > 0) {
-      await importFiles(txtFiles, "txt");
-    }
+    await runMixedAccountImport(
+      jsonFiles.length > 0,
+      txtFiles.length > 0,
+      () => importFiles(jsonFiles, "json"),
+      () => importFiles(txtFiles, "txt"),
+    );
   };
 
   const fileImportOptions = {
@@ -4108,14 +4105,16 @@ export default function Accounts() {
       (f) => f.name.split(".").pop()?.toLowerCase() === "json",
     );
 
-    if (jsonFiles.length > 0) {
-      await importFiles(jsonFiles, "json", fileImportOptions);
+    try {
+      await runMixedAccountImport(
+        jsonFiles.length > 0,
+        txtFiles.length > 0,
+        () => importFiles(jsonFiles, "json", fileImportOptions),
+        () => importFiles(txtFiles, "txt", fileImportOptions),
+      );
+    } finally {
+      if (folderInputRef.current) folderInputRef.current.value = "";
     }
-    if (txtFiles.length > 0) {
-      await importFiles(txtFiles, "txt", fileImportOptions);
-    }
-
-    if (folderInputRef.current) folderInputRef.current.value = "";
   };
 
   const handlePasteImport = async () => {
@@ -4728,11 +4727,15 @@ export default function Accounts() {
 
   const handleQuickGroupSave = async () => {
     if (!quickGroupAccount) return;
+    const changes = accountGroupChanges(quickGroupAccount.group_ids ?? [], quickGroupIds);
+    if (!changes.group_ids) {
+      setQuickGroupAccount(null);
+      setQuickGroupIds([]);
+      return;
+    }
     setQuickGroupSubmitting(true);
     try {
-      await api.updateAccountScheduler(quickGroupAccount.id, {
-        group_ids: quickGroupIds,
-      });
+      await api.updateAccountScheduler(quickGroupAccount.id, changes);
       showToast(t("accounts.groupQuickSaveDone"));
       await Promise.all([reload(), reloadGroups()]);
       setQuickGroupAccount(null);
@@ -4755,9 +4758,14 @@ export default function Accounts() {
   };
 
   const openModelsEditor = (account: AccountRow) => {
+    const generation = ++modelsEditorGeneration.current;
+    setModelsSyncing(false);
+    setModelsSaving(false);
+    setModelsProbing(false);
+    setModelsAccount(null);
     void loadAccountDetail(account)
-      .then(populateModelsEditor)
-      .catch((error) => showToast(getErrorMessage(error), "error"));
+      .then(detail => { if (generation === modelsEditorGeneration.current) populateModelsEditor(detail); })
+      .catch(error => { if (generation === modelsEditorGeneration.current) showToast(getErrorMessage(error), "error"); });
   };
 
   const openTestingAccount = (account: AccountRow) => {
@@ -4773,7 +4781,9 @@ export default function Accounts() {
   };
 
   const closeModelsEditor = () => {
-    if (modelsSaving || modelsSyncing || modelsProbing) return;
+    if (modelsSaving || modelsProbing) return;
+    modelsEditorGeneration.current++;
+    setModelsSyncing(false);
     setModelsAccount(null);
     setModelsDraft([]);
     setModelsInputDraft("");
@@ -4797,16 +4807,22 @@ export default function Accounts() {
 
   const handleSyncModelsUpstream = async () => {
     if (!modelsAccount) return;
+    const generation = modelsEditorGeneration.current;
     setModelsSyncing(true);
     try {
       const result = await api.syncAccountModelsUpstream(modelsAccount.id);
       const fetched = result.models ?? [];
       void reloadSilently();
-      setModelsDraft((current) => mergeModelLists(current, fetched));
+      if (generation !== modelsEditorGeneration.current) return;
+      setModelsDraft(current => syncedModelDraft(modelsAccount.models ?? [], current, fetched, Boolean(result.saved)));
+      if (result.saved) {
+        setModelsAccount({ ...modelsAccount, models: fetched, models_source: "upstream" });
+      }
       showToast(
-        t("accounts.supportedModelsSyncDone", { count: fetched.length }),
+        t(result.saved ? "accounts.batchModels.syncSaved" : "accounts.batchModels.syncPreview", { count: fetched.length }),
       );
     } catch (error) {
+      if (generation !== modelsEditorGeneration.current) return;
       showToast(
         t("accounts.supportedModelsSyncFailed", {
           error: getErrorMessage(error),
@@ -4814,12 +4830,13 @@ export default function Accounts() {
         "error",
       );
     } finally {
-      setModelsSyncing(false);
+      if (generation === modelsEditorGeneration.current) setModelsSyncing(false);
     }
   };
 
   const handleProbeModels = async () => {
     if (!modelsAccount) return;
+    const generation = modelsEditorGeneration.current;
     setModelsProbing(true);
     setProbeBoard([]);
     let available: string[] = [];
@@ -4841,6 +4858,7 @@ export default function Accounts() {
       let buffer = "";
       for (;;) {
         const { done, value } = await reader.read();
+        if (generation !== modelsEditorGeneration.current) { await reader.cancel(); return; }
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
@@ -4898,6 +4916,7 @@ export default function Accounts() {
         );
       }
     } catch (error) {
+      if (generation !== modelsEditorGeneration.current) return;
       showToast(
         t("accounts.supportedModelsProbeFailed", {
           error: getErrorMessage(error),
@@ -4905,22 +4924,25 @@ export default function Accounts() {
         "error",
       );
     } finally {
-      setModelsProbing(false);
+      if (generation === modelsEditorGeneration.current) setModelsProbing(false);
       void reloadSilently();
     }
   };
 
   const handleSaveModels = async () => {
     if (!modelsAccount) return;
+    const generation = modelsEditorGeneration.current;
     setModelsSaving(true);
     try {
       await api.updateAccountModels(modelsAccount.id, modelsDraft);
+      if (generation !== modelsEditorGeneration.current) return;
       showToast(t("accounts.supportedModelsSaveDone"));
       void reloadSilently();
       setModelsAccount(null);
       setModelsDraft([]);
       setModelsInputDraft("");
     } catch (error) {
+      if (generation !== modelsEditorGeneration.current) return;
       showToast(
         t("accounts.supportedModelsSaveFailed", {
           error: getErrorMessage(error),
@@ -4928,7 +4950,7 @@ export default function Accounts() {
         "error",
       );
     } finally {
-      setModelsSaving(false);
+      if (generation === modelsEditorGeneration.current) setModelsSaving(false);
     }
   };
 
@@ -5063,6 +5085,33 @@ export default function Accounts() {
       );
     } finally {
       setBatchQuotaAutoPauseSubmitting(false);
+    }
+  };
+
+  const handleBatchModels = async (scope: CodexBatchScope, change: CodexBatchModelChange) => {
+    if (batchLoading || batchTesting) return;
+    setBatchLoading(true);
+    operationResultMap.current.clear();
+    try {
+      const target = scope === "selected" ? { ids: Array.from(selected) } : { selector: currentAccountSelector };
+      const result = await runStreamingAccountOperation(
+        "/accounts/codex/batch-models?stream=true", { ...target, ...change }, t("accounts.batchModels.title"),
+      );
+      if (!result) throw new Error(t("accounts.batchModels.interrupted"));
+      setBatchModelScope(null);
+      showToast(t("accounts.batchModels.done", { success: result.success ?? 0, failed: result.failed ?? 0 }),
+        (result.failed ?? 0) > 0 ? "error" : "success");
+    } catch (error) {
+      closeOperationProgress();
+      const partial = snapshotAccountOperationResults(operationResultMap.current);
+      if (partial.length) {
+        setBatchModelScope(null);
+        setOperationResults({ action: "batch_codex_models", results: partial });
+      }
+      showToast(getErrorMessage(error), "error");
+    } finally {
+      setBatchLoading(false);
+      void reloadSilently();
     }
   };
 
@@ -5238,9 +5287,7 @@ export default function Accounts() {
     setEditSchedulerPriorityInput(
       formatSchedulerPriorityInput(account.scheduler_priority),
     );
-    setAllowedAPIKeySelection(
-      filterExistingAPIKeyIDs(account.allowed_api_key_ids ?? [], apiKeys),
-    );
+    setEditAPIKeyDraft(null);
     setEditProxyUrl(account.proxy_url ?? "");
     setEditCustomHeadersText(formatCustomHeadersText(account.custom_headers));
     setEditCodexFingerprintMode(account.codex_fingerprint_mode ?? "off");
@@ -5259,13 +5306,20 @@ export default function Accounts() {
   };
 
   const openSchedulerEditor = (account: AccountRow) => {
+    if (editSubmitting) return;
+    const request = ++schedulerEditorRequest.current;
     void loadAccountDetail(account)
-      .then(populateSchedulerEditor)
-      .catch((error) => showToast(getErrorMessage(error), "error"));
+      .then((detail) => {
+        if (request === schedulerEditorRequest.current) populateSchedulerEditor(detail);
+      })
+      .catch((error) => {
+        if (request === schedulerEditorRequest.current) showToast(getErrorMessage(error), "error");
+      });
   };
 
   const closeSchedulerEditor = (force = false) => {
     if (editSubmitting && !force) return;
+    schedulerEditorRequest.current++;
     setEditingAccount(null);
     setEditTab("scheduler");
     setScoreMode("default");
@@ -5281,7 +5335,7 @@ export default function Accounts() {
     setEditIgnoreUsageLimitStatusMode("inherit");
     setEditDispatchCountLimitInput("");
     setEditSchedulerPriorityInput("");
-    setAllowedAPIKeySelection([]);
+    setEditAPIKeyDraft(null);
     setEditProxyUrl("");
     setEditCustomHeadersText("");
     setEditCodexFingerprintMode("off");
@@ -5378,7 +5432,7 @@ export default function Accounts() {
   ]);
 
   const handleSaveScheduler = async () => {
-    if (!editingAccount) return;
+    if (!editingAccount || editSubmitting) return;
     if (
       scoreInputInvalid ||
       concurrencyInputInvalid ||
@@ -5396,6 +5450,7 @@ export default function Accounts() {
       return;
     }
 
+    schedulerEditorRequest.current++;
     setEditSubmitting(true);
     try {
       const payload = {
@@ -5404,10 +5459,9 @@ export default function Accounts() {
           concurrencyMode === "custom" ? parsedBaseConcurrency : null,
         skip_warm_tier: skipWarmTier,
         keep_concurrency_on_degrade: keepConcurrencyOnDegrade,
-        allowed_api_key_ids: allowedAPIKeySelection,
         proxy_url: editProxyUrl.trim() || null,
         tags: editTags,
-        group_ids: editGroupIds,
+        ...accountGroupChanges(editingAccount.group_ids ?? [], editGroupIds),
         auto_pause_5h_threshold: percentThresholdInputToRatio(
           editAutoPause5hThresholdInput,
         ),
@@ -5430,7 +5484,19 @@ export default function Accounts() {
         codex_fingerprint_mode: editCodexFingerprintMode,
         timezone: editTimezone.trim(),
       };
-      await api.updateAccountScheduler(editingAccount.id, payload);
+      const saved = await saveAccountScheduler({
+        payload,
+        originalKeyIDs: originalAPIKeyIDs,
+        keyDraft: editAPIKeyDraft,
+        apiKeysReady: apiKeys !== null,
+        confirmClear: () => confirm({
+          title: t("accounts.allowedAPIKeysLabel"),
+          description: t("accounts.allowedAPIKeysClearConfirm"),
+          confirmText: t("common.save"),
+        }),
+        save: (changes) => api.updateAccountScheduler(editingAccount.id, changes),
+      });
+      if (!saved) return;
       showToast(t("accounts.schedulerSaveSuccess"));
       await Promise.all([reload(), reloadGroups()]);
       closeSchedulerEditor(true);
@@ -5686,7 +5752,7 @@ export default function Accounts() {
         onClose={closeOperationProgress}
       />
       <OperationResultsModal
-        state={showOperationResults ? operationResults : null}
+        state={showOperationResults || operationResults?.action === "batch_codex_models" ? operationResults : null}
         accounts={accounts}
         channel="codex"
         onClose={() => setOperationResults(null)}
@@ -5787,6 +5853,13 @@ export default function Accounts() {
                           disabled: batchLoading || batchTesting,
                           title: t("accounts.refreshAllUsageHint"),
                           onSelect: () => void handleBatchUsageRefresh(),
+                        },
+                        {
+                          key: "batch-models",
+                          label: t("accounts.batchModels.title"),
+                          icon: <Layers className="size-3.5" />,
+                          disabled: batchLoading || batchTesting || data.total === 0,
+                          onSelect: () => setBatchModelScope("filtered"),
                         },
                         {
                           key: "lock-subscription",
@@ -6832,6 +6905,13 @@ export default function Accounts() {
                       icon: <Unlock className="size-3.5" />,
                       disabled: batchLoading || batchTesting,
                       onSelect: () => void handleBatchLock(false),
+                    },
+                    {
+                      key: "models",
+                      label: t("accounts.batchModels.title"),
+                      icon: <Layers className="size-3.5" />,
+                      disabled: batchLoading || batchTesting,
+                      onSelect: () => setBatchModelScope("selected"),
                     },
                     {
                       key: "meta",
@@ -8873,10 +8953,11 @@ export default function Accounts() {
                           </p>
                           <div className="mt-3">
                             <APIKeyMultiSelect
-                              options={apiKeys}
+                              key={editingAccount.id}
+                              options={editAPIKeyOptions}
                               value={allowedAPIKeySelection}
-                              disabled={apiKeys.length === 0}
-                              onChange={setAllowedAPIKeySelection}
+                              disabled={editSubmitting || apiKeys === null || editAPIKeyOptions.length === 0}
+                              onChange={setEditAPIKeyDraft}
                               allLabel={t("accounts.allowedAPIKeysAll")}
                               selectedLabel={t(
                                 "accounts.allowedAPIKeysSelected",
@@ -8886,7 +8967,11 @@ export default function Accounts() {
                               )}
                               placeholder={t("accounts.allowedAPIKeysPlaceholder")}
                               emptyLabel={t("accounts.allowedAPIKeysNoOptions")}
-                              emptyHint={t("accounts.allowedAPIKeysNoOptionsHint")}
+                              emptyHint={t(apiKeys === null
+                                ? "accounts.allowedAPIKeysUnavailable"
+                                : editAPIKeyOptions.length === 0
+                                  ? "accounts.allowedAPIKeysNoOptionsHint"
+                                  : "accounts.allowedAPIKeysPlaceholder")}
                             />
                           </div>
                         </div>
@@ -9162,6 +9247,10 @@ export default function Accounts() {
             </div>
           </Modal>
 
+          {batchModelScope !== null && (
+            <CodexBatchModelsModal initialScope={batchModelScope} selectedCount={selected.size} filteredCount={data.total}
+              busy={batchLoading} onClose={() => setBatchModelScope(null)} onApply={(scope, change) => void handleBatchModels(scope, change)} />
+          )}
           <Modal
             show={Boolean(modelsAccount)}
             title={t("accounts.supportedModelsTitle")}
@@ -9172,7 +9261,7 @@ export default function Accounts() {
                 <Button
                   type="button"
                   variant="outline"
-                  disabled={modelsSaving || modelsSyncing || modelsProbing}
+                  disabled={modelsSaving || modelsProbing}
                   onClick={closeModelsEditor}
                 >
                   {t("common.cancel")}
@@ -9186,7 +9275,7 @@ export default function Accounts() {
                     ? t("common.saving")
                     : modelsDraft.length === 0
                       ? t("accounts.supportedModelsClearSave")
-                      : t("common.save")}
+                      : t("accounts.batchModels.saveManual")}
                 </Button>
               </>
             }
@@ -9197,6 +9286,7 @@ export default function Accounts() {
                   {modelsAccount ? formatAccountName(modelsAccount) : ""}
                 </div>
                 <div className="mt-1">{t("accounts.supportedModelsDesc")}</div>
+                <div className="mt-1">{t(`accounts.batchModels.source.${modelsAccount?.models_source ?? (modelsAccount?.models?.length ? "manual" : "inherit")}`)}</div>
               </div>
 
               {/* 自动获取：探测/同步按钮 + 说明，成一体 */}
@@ -9234,6 +9324,7 @@ export default function Accounts() {
                 <p className="mt-2 text-xs text-muted-foreground">
                   {t("accounts.supportedModelsProbeHint")}
                 </p>
+                <p className="mt-1 text-xs text-muted-foreground">{t("accounts.batchModels.previewHint")}</p>
                 {probeBoard.length > 0 && (
                   <div className="mt-3">
                     <ModelProbeBoard items={probeBoard} t={t} />
@@ -9242,6 +9333,7 @@ export default function Accounts() {
               </div>
 
               {/* 手动添加 */}
+              <fieldset className="space-y-4" disabled={modelsSaving || modelsSyncing || modelsProbing}>
               <div className="flex gap-2">
                 <Input
                   placeholder={t("accounts.openaiModelsPlaceholder")}
@@ -9303,6 +9395,7 @@ export default function Accounts() {
                   emptyLabel={t("accounts.supportedModelsEmpty")}
                 />
               </div>
+              </fieldset>
             </div>
           </Modal>
 
@@ -10104,16 +10197,20 @@ export default function Accounts() {
                   className="h-full bg-primary rounded-full transition-all duration-300 ease-out"
                   style={{
                     width:
-                      importProgress.total > 0
-                        ? `${Math.round((importProgress.current / importProgress.total) * 100)}%`
-                        : "0%",
+                      importPreflight
+                        ? `${Math.round((importPreflight.current / importPreflight.total) * 100)}%`
+                        : importProgress.total > 0
+                          ? `${Math.round((importProgress.current / importProgress.total) * 100)}%`
+                          : "0%",
                   }}
                 />
               </div>
               <div className="text-center text-sm text-muted-foreground">
-                {importProgress.total > 0
-                  ? `${importProgress.current} / ${importProgress.total}  (${Math.round((importProgress.current / importProgress.total) * 100)}%)`
-                  : t("accounts.importPreparing")}
+                {importPreflight
+                  ? `${t("accounts.importPreparing")} ${importPreflight.current} / ${importPreflight.total}`
+                  : importProgress.total > 0
+                    ? `${importProgress.current} / ${importProgress.total}  (${Math.round((importProgress.current / importProgress.total) * 100)}%)`
+                    : t("accounts.importPreparing")}
               </div>
               <div className="grid grid-cols-4 gap-2 text-center">
                 <div className="rounded-xl bg-emerald-500/10 px-2 py-2">
@@ -11082,22 +11179,11 @@ function formatJSONText(text: string) {
   }
 }
 
-function filterExistingAPIKeyIDs(
-  selected: number[],
-  apiKeys: APIKeyRow[],
-): number[] {
-  if (!selected.length || !apiKeys.length) {
-    return [];
-  }
-  const existing = new Set(apiKeys.map((item) => item.id));
-  return [...new Set(selected.filter((id) => existing.has(id)))].sort(
-    (a, b) => a - b,
-  );
-}
+type APIKeyOption = Pick<APIKeyRow, "id"> & Partial<Pick<APIKeyRow, "name" | "key">>;
 
-function formatAPIKeyOptionLabel(apiKey: APIKeyRow): string {
+function formatAPIKeyOptionLabel(apiKey: APIKeyOption): string {
   const name = apiKey.name?.trim() || `API Key #${apiKey.id}`;
-  return `${name} · ${apiKey.key}`;
+  return apiKey.key ? `${name} · ${apiKey.key}` : name;
 }
 
 function APIKeyMultiSelect({
@@ -11111,7 +11197,7 @@ function APIKeyMultiSelect({
   emptyLabel,
   emptyHint,
 }: {
-  options: APIKeyRow[];
+  options: APIKeyOption[];
   value: number[];
   disabled: boolean;
   onChange: (value: number[]) => void;
@@ -11533,26 +11619,6 @@ function getSchedulerPriority(account: AccountRow): number {
     : 0;
 }
 
-// UsingCreditsBadge 紧跟在限流徽章后面：账号显示仍是「限流」（用量窗口客观上确实打满了），
-// 这个积分徽章表示"正在用积分顶替限流，因此仍在参与调度"。
-// 后端 using_credits 已经算过全部前提（两个开关 + 当下确有余额 + 窗口真打满），
-// 这里只负责显示，不重算，避免两边判定漂移。
-function UsingCreditsBadge({ account }: { account: AccountRow }) {
-  const { t } = useTranslation();
-  if (!account.using_credits) return null;
-  // 纯图标：余额已经在邮箱下方的徽章里显示过，这里再写一遍是重复信息，
-  // 而且会把「限流 | 7d」和倒计时之间撑开。语义靠 title / aria-label 承载。
-  return (
-    <span
-      className="inline-flex size-5 shrink-0 items-center justify-center rounded-md border border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300"
-      title={t("accounts.usingCreditsBadgeTooltip")}
-      aria-label={t("accounts.usingCreditsBadge")}
-    >
-      <Coins className="size-3" />
-    </span>
-  );
-}
-
 function SchedulerPriorityBadge({ account }: { account: AccountRow }) {
   const { t } = useTranslation();
   const priority = getSchedulerPriority(account);
@@ -11614,10 +11680,6 @@ function isActiveAutoPauseWindowReached(
 
 // Plans that carry a rolling 5h usage window (mirrors Go isPremium5hPlan).
 // k12/edu are paid education workspaces with 5h limits (issue #307/#309).
-function isSparkUsagePlan(planType?: string): boolean {
-  return normalizePlanType(planType) === "pro";
-}
-
 function isPremiumUsagePlan(planType?: string): boolean {
   return [
     "plus",
@@ -11811,7 +11873,7 @@ function OperationProgressToast({
             tone: "text-red-600 dark:text-red-400",
           },
         ]
-      : progress.action === "batch_refresh"
+      : progress.action === "batch_refresh" || progress.action === "batch_codex_models"
         ? [
             {
               label: t("accounts.operationProgressSuccess"),
@@ -12582,17 +12644,7 @@ function AccountMobileCard({
                 </>
               )}
               <DaybreakBadge models={account.daybreak_models} />
-              {isFullCard && resetCredits > 0 && (
-                <button
-                  type="button"
-                  onClick={onUsage}
-                  className="codex-account-card__flag codex-account-card__flag--clickable"
-                  title={t("accounts.resetCreditsBadge", { count: resetCredits })}
-                >
-                  <RotateCcw className="size-3" />
-                  {resetCredits}
-                </button>
-              )}
+              {isFullCard && <AccountResetCreditBadge count={resetCredits} onClick={onUsage} />}
               {isFullCard && creditBalance !== null && (
                 <button
                   type="button"
@@ -13406,23 +13458,6 @@ function AccountStatusCountdown({ account }: { account: AccountRow }) {
   const until = getAccountStatusCountdownUntil(account);
   if (!until) return null;
   return <CooldownTimer until={until} />;
-}
-
-// 冷却倒计时组件
-function CooldownTimer({ until }: { until: string }) {
-  const remaining = useCountdownRemaining(until);
-  const title = formatBeijingTime(until);
-
-  if (!remaining) return null;
-  return (
-    <span
-      className="inline-flex h-6 min-w-[112px] shrink-0 items-center justify-center gap-1.5 rounded-full bg-amber-50 px-2 text-[11px] font-mono leading-none tabular-nums text-amber-700 ring-1 ring-inset ring-amber-200/70 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-400/20"
-      title={title}
-    >
-      <Hourglass className="size-3 shrink-0" aria-hidden="true" />
-      {remaining}
-    </span>
-  );
 }
 
 // 自助提交待审核面板:列出 enabled=false 且带 self-service 标签的账号,

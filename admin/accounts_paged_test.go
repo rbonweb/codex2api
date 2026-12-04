@@ -16,17 +16,21 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func newPagedAccountsHandler(t *testing.T) (*Handler, []int64) {
+func newPagedAccountsHandler(t *testing.T, codexAccessTokens ...string) (*Handler, []int64) {
 	t.Helper()
 	db := newTestAdminDB(t)
 	ctx := context.Background()
 	codexIDs := make([]int64, 0, 3)
 	for index, plan := range []string{"plus", "team", "free"} {
-		id, err := db.InsertAccountWithCredentials(ctx, "codex-"+strconv.Itoa(index+1), map[string]interface{}{
+		credentials := map[string]interface{}{
 			"refresh_token": "secret-codex-" + strconv.Itoa(index+1),
 			"email":         "codex" + strconv.Itoa(index+1) + "@example.com",
 			"plan_type":     plan,
-		}, "")
+		}
+		if index < len(codexAccessTokens) {
+			credentials["access_token"] = codexAccessTokens[index]
+		}
+		id, err := db.InsertAccountWithCredentials(ctx, "codex-"+strconv.Itoa(index+1), credentials, "")
 		if err != nil {
 			t.Fatalf("insert codex account: %v", err)
 		}
@@ -182,6 +186,27 @@ func TestAccountListItemMatchesEveryFilter(t *testing.T) {
 		if accountListItemMatches(item, failing, database.UpstreamChannelCodex) {
 			t.Fatalf("failing filter %d unexpectedly matched: %+v", index, failing)
 		}
+	}
+}
+
+func TestAccountListTeamPlanIncludesCodexTeam5x(t *testing.T) {
+	const team5x = "self_serve_business_prolite"
+	for _, tc := range []struct {
+		name, channel, plan, filter, status string
+		want                                bool
+	}{
+		{"team", database.UpstreamChannelCodex, "team", "team", "active", true},
+		{"team5x", database.UpstreamChannelCodex, team5x, "team", "active", true},
+		{"team5x raw plan", database.UpstreamChannelCodex, team5x, team5x, "active", true},
+		{"prolite", database.UpstreamChannelCodex, "prolite", "team", "active", false},
+		{"unauthorized", database.UpstreamChannelCodex, team5x, "team", "unauthorized", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := &accountListSnapshotItem{PlanType: tc.plan, Status: tc.status, Enabled: true, UsagePercent5hOK: true}
+			if got := accountListItemMatches(item, accountPageQuery{Plan: tc.filter, Status: "normal"}, tc.channel); got != tc.want {
+				t.Fatalf("matched = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

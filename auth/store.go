@@ -64,6 +64,7 @@ func NormalizeTestContent(content string) string {
 // Account 运行时账号状态
 type Account struct {
 	daybreak                  database.DaybreakSnapshot
+	codexPlanModels           *codexPlanModelPolicy
 	codexLiteSupport          map[string]bool
 	codexCapabilityGeneration int64
 	codexCapabilityObservedAt int64
@@ -85,6 +86,8 @@ type Account struct {
 	ProxyURL               string
 	CustomHeaders          map[string]string
 	UpstreamType           string
+	codexModelsSource      string
+	codexModelsRevision    int64
 	Models                 []string
 	// CodexFingerprintMode 见 codex_fingerprint_mode.go：Codex 官方出站请求的
 	// 设备指纹收敛档位（off / device / session / full），默认 off。
@@ -411,8 +414,7 @@ func (a *Account) hasDispatchCredentialLocked() bool {
 	return strings.TrimSpace(a.AccessToken) != ""
 }
 
-// SupportsCodexModel 判断 Codex OAuth 账号能否服务指定模型。
-// Models 为空表示未配置白名单，放行全部模型；非空时按大小写不敏感精确匹配。
+// SupportsCodexModel matches the effective text-model allowlist for a Codex account.
 func (a *Account) SupportsCodexModel(model string) bool {
 	if a == nil {
 		return false
@@ -423,10 +425,11 @@ func (a *Account) SupportsCodexModel(model string) bool {
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if len(a.Models) == 0 {
+	models := a.effectiveCodexModelsLocked()
+	if len(models) == 0 {
 		return true
 	}
-	for _, candidate := range a.Models {
+	for _, candidate := range models {
 		if strings.EqualFold(strings.TrimSpace(candidate), model) {
 			return true
 		}
@@ -434,7 +437,7 @@ func (a *Account) SupportsCodexModel(model string) bool {
 	return false
 }
 
-// CodexModels 返回 Codex OAuth 账号配置的支持模型白名单（空表示放行全部）。
+// CodexModels returns only the account override so editing it preserves inheritance.
 func (a *Account) CodexModels() []string {
 	if a == nil {
 		return []string{}
@@ -480,10 +483,30 @@ func (a *Account) EffectiveAccountID() string {
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	return a.effectiveAccountIDLocked()
+}
+
+func (a *Account) effectiveAccountIDLocked() string {
 	if v := openaiidentity.WorkspaceOverrideFromHeaders(a.CustomHeaders); v != "" {
 		return v
 	}
 	return strings.TrimSpace(a.AccountID)
+}
+
+// CodexOAuthCredentials snapshots the bearer token and workspace for official
+// Codex accounts. Legacy records have no upstream_type. Relay or agent identity
+// records must not supply their credentials to an official OAuth-only endpoint.
+func (a *Account) CodexOAuthCredentials() (token, workspace string) {
+	if a == nil {
+		return "", ""
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	upstream := strings.TrimSpace(a.UpstreamType)
+	if (upstream != "" && !strings.EqualFold(upstream, "codex")) || strings.EqualFold(strings.TrimSpace(a.CodexAuthMode), CodexAuthModeAgentIdentity) {
+		return "", ""
+	}
+	return strings.TrimSpace(a.AccessToken), a.effectiveAccountIDLocked()
 }
 
 // AccountIDOverridden 判断自定义请求头是否把流量导向了与 OAuth 身份不同的空间。
@@ -2034,6 +2057,12 @@ func cooldownMatchesReset(cooldownUntil, resetAt time.Time) bool {
 // Authentication failures retain the higher priority used by the runtime cache.
 // The caller must hold a.mu.
 func (a *Account) usageCooldownTargetLocked(now, resetAt time.Time, reason string) (time.Time, string, bool) {
+	// An expired 401 is eligible for verification, not for replacement by a
+	// quota cooldown. While it is active, the normal max-deadline rule below
+	// can extend it without changing the authorization reason.
+	if a.hasCodexAuthorizationCooldownLocked() && !now.Before(a.CooldownUtil) {
+		return a.CooldownUtil, a.CooldownReason, false
+	}
 	if a.Status == StatusCooldown && now.Before(a.CooldownUtil) {
 		if reason == ResponsesRateLimitedCooldownReason && a.usageWindowCooldownLocked() {
 			if resetAt.Before(a.CooldownUtil) {
@@ -2299,20 +2328,26 @@ func (a *Account) MarkUsageFrameObserved(kind string, at time.Time) {
 // It intentionally avoids GetSchedulerDebugSnapshot and other recomputing
 // getters, which are too expensive for a one-second cadence over a large page.
 type AccountLiveUsageSnapshot struct {
-	QuotaPauseWindow    string
-	Status              string
-	UsingCredits        bool
-	PlanType            string
-	CreditsValid        bool
-	Credits             CreditBalanceSnapshot
-	UsagePercent5h      float64
-	UsagePercent5hValid bool
-	Reset5hAt           time.Time
-	UsageUpdatedAt5h    time.Time
-	UsagePercent7d      float64
-	UsagePercent7dValid bool
-	Reset7dAt           time.Time
-	UsageUpdatedAt      time.Time
+	CooldownUntil          time.Time
+	Window7dSeconds        int64
+	UsagePercentSpark      float64
+	UsagePercentSparkValid bool
+	ResetSparkAt           time.Time
+	UsageUpdatedAtSpark    time.Time
+	QuotaPauseWindow       string
+	Status                 string
+	UsingCredits           bool
+	PlanType               string
+	CreditsValid           bool
+	Credits                CreditBalanceSnapshot
+	UsagePercent5h         float64
+	UsagePercent5hValid    bool
+	Reset5hAt              time.Time
+	UsageUpdatedAt5h       time.Time
+	UsagePercent7d         float64
+	UsagePercent7dValid    bool
+	Reset7dAt              time.Time
+	UsageUpdatedAt         time.Time
 	// UsageFrameLastAt/Kind record the last WS quota frame ingested for this
 	// account, as opposed to snapshots that only advance on WHAM probes.
 	UsageFrameLastAt   time.Time
@@ -2329,22 +2364,28 @@ func (a *Account) GetAccountLiveUsageSnapshot() AccountLiveUsageSnapshot {
 	defer a.mu.RUnlock()
 	now := time.Now()
 	return AccountLiveUsageSnapshot{
-		QuotaPauseWindow:    a.quotaAutoPauseWindowLocked(now),
-		Status:              a.runtimeStatusLocked(now),
-		UsingCredits:        a.usingCreditsLocked(now),
-		PlanType:            a.PlanType,
-		CreditsValid:        a.CreditsValid,
-		Credits:             a.creditSnapshotLocked(),
-		UsagePercent5h:      a.UsagePercent5h,
-		UsagePercent5hValid: a.UsagePercent5hValid,
-		Reset5hAt:           a.Reset5hAt,
-		UsageUpdatedAt5h:    a.UsageUpdatedAt5h,
-		UsagePercent7d:      a.UsagePercent7d,
-		UsagePercent7dValid: a.UsagePercent7dValid,
-		Reset7dAt:           a.Reset7dAt,
-		UsageUpdatedAt:      a.UsageUpdatedAt,
-		UsageFrameLastAt:    a.usageFrameLastAt,
-		UsageFrameLastKind:  a.usageFrameLastKind,
+		CooldownUntil:          a.CooldownUtil,
+		Window7dSeconds:        a.Window7dSeconds,
+		UsagePercentSpark:      a.UsagePercentSpark,
+		UsagePercentSparkValid: a.UsagePercentSparkValid,
+		ResetSparkAt:           a.ResetSparkAt,
+		UsageUpdatedAtSpark:    a.UsageUpdatedAtSpark,
+		QuotaPauseWindow:       a.quotaAutoPauseWindowLocked(now),
+		Status:                 a.runtimeStatusLocked(now),
+		UsingCredits:           a.usingCreditsLocked(now),
+		PlanType:               a.PlanType,
+		CreditsValid:           a.CreditsValid,
+		Credits:                a.creditSnapshotLocked(),
+		UsagePercent5h:         a.UsagePercent5h,
+		UsagePercent5hValid:    a.UsagePercent5hValid,
+		Reset5hAt:              a.Reset5hAt,
+		UsageUpdatedAt5h:       a.UsageUpdatedAt5h,
+		UsagePercent7d:         a.UsagePercent7d,
+		UsagePercent7dValid:    a.UsagePercent7dValid,
+		Reset7dAt:              a.Reset7dAt,
+		UsageUpdatedAt:         a.UsageUpdatedAt,
+		UsageFrameLastAt:       a.usageFrameLastAt,
+		UsageFrameLastKind:     a.usageFrameLastKind,
 	}
 }
 
@@ -3276,8 +3317,8 @@ func (a *Account) NeedsUsageProbe(maxAge time.Duration) bool {
 	if a.usageProbeInFlight || a.AccessToken == "" || a.Status == StatusError {
 		return false
 	}
-	if a.Status == StatusCooldown && a.CooldownReason == "unauthorized" && (a.CooldownUtil.IsZero() || now.Before(a.CooldownUtil)) {
-		return false // token 失效，wham 也会 401，探针无意义
+	if a.hasCodexAuthorizationCooldownLocked() || (a.Status == StatusCooldown && a.CooldownReason == "unauthorized" && (a.CooldownUtil.IsZero() || now.Before(a.CooldownUtil))) {
+		return false // A native Codex 401 is verified by the dedicated recovery probe.
 	}
 	// 「主动重置次数」只能由 wham 探针刷新（普通 /responses 流量不携带该字段），
 	// 因此用独立的 resetCreditsProbedAt 判断它是否过期。否则活跃账号的用量快照被
@@ -3412,7 +3453,14 @@ func (a *Account) NeedsRecoveryProbe(minInterval time.Duration) bool {
 	if a.recoveryProbeInFlight || a.healthTierLocked() != HealthTierBanned {
 		return false
 	}
-	if a.RefreshToken == "" {
+	if a.isNativeCodexBearerLocked() && a.Status == StatusError {
+		return false
+	}
+	if a.hasCodexAuthorizationCooldownLocked() {
+		if !a.hasUsableCodexProbeTokenLocked(time.Now()) && strings.TrimSpace(a.RefreshToken) == "" {
+			return false
+		}
+	} else if a.RefreshToken == "" {
 		return false
 	}
 	if a.PermanentRefreshFailures >= permanentRefreshFailureTerminalLimit {
@@ -3509,6 +3557,7 @@ type Store struct {
 	usageProbeMu                       sync.RWMutex
 	usageProbe                         func(context.Context, *Account) error
 	usageProbeCompletion               func()
+	codexModelRefreshHook              func(*Account)
 	usageProbeBatch                    atomic.Bool
 	recoveryProbeBatch                 atomic.Bool
 	autoCleanUnauthorized              atomic.Bool
@@ -3617,6 +3666,8 @@ type Store struct {
 	allowRemoteMigration     atomic.Bool  // 是否允许远程迁移拉取账号
 	modelMapping             atomic.Value // 模型映射 JSON 字符串
 	codexModelMapping        atomic.Value // Codex 模型映射 JSON 字符串
+	codexPlanModels          codexPlanModelPolicy
+	codexModelAutoSyncMode   atomic.Value // string, off/free/all
 	payloadRules             atomic.Value // Payload 请求体重写规则 JSON 字符串
 	reasoningEffortModels    atomic.Value // 带思考强度的模型别名 JSON 数组
 	schedulerMode            atomic.Value // string: "round_robin" / "remaining_quota" / "fill_first" / "reset_5h_first"
@@ -4229,6 +4280,8 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	if settings.CodexModelMapping != "" {
 		s.codexModelMapping.Store(settings.CodexModelMapping)
 	}
+	s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+	s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
 	if settings.PayloadRules != "" {
 		s.payloadRules.Store(settings.PayloadRules)
 	}
@@ -5377,6 +5430,16 @@ func (s *Store) Init(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("读取调度 outbox 水位失败: %w", err)
 		}
+		// Other replicas may have changed the rules after NewStore received
+		// its settings and before this watermark. Later updates arrive via outbox.
+		settings, err := s.db.GetSchedulerRuntimeSettings(ctx)
+		if err != nil {
+			return fmt.Errorf("读取 Codex 套餐模型设置失败: %w", err)
+		}
+		if settings != nil {
+			s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+			s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
+		}
 	}
 	// 1. 从数据库加载账号到内存
 	if err := s.loadFromDB(ctx); err != nil {
@@ -5482,7 +5545,8 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		log.Printf("[账号 %d] 上游类型 %q 已不再支持（仅支持 ChatGPT/Codex 账号），跳过", row.ID, strings.ToLower(strings.TrimSpace(upstreamType)))
 		return nil
 	}
-	models := normalizeModelList(row.GetCredentialStringSlice("models"))
+	modelState := row.CodexModelState()
+	models := normalizeModelList(modelState.Models)
 	codexFingerprintMode := NormalizeCodexFingerprintMode(row.GetCredential(CodexFingerprintModeCredentialKey))
 	accountTimezone := NormalizeAccountTimezone(row.GetCredential(AccountTimezoneCredentialKey))
 	// Agent Identity：无 AT/RT，凭 agent_private_key 动态签名，不能被下面的空凭据 guard 拒绝。
@@ -5496,6 +5560,7 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 
 	account := &Account{
 		DBID:                    row.ID,
+		codexPlanModels:         &s.codexPlanModels,
 		CredentialGeneration:    row.CredentialGeneration,
 		CredentialFamilyID:      row.CredentialFamilyID,
 		RefreshToken:            rt,
@@ -5506,6 +5571,8 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		HealthTier:              HealthTierWarm,
 		UpstreamType:            upstreamType,
 		Models:                  models,
+		codexModelsSource:       modelState.Source,
+		codexModelsRevision:     modelState.Revision,
 		CodexFingerprintMode:    codexFingerprintMode,
 		Timezone:                accountTimezone,
 	}
@@ -5549,6 +5616,11 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.ErrorMsg = row.ErrorMessage
 		account.HealthTier = HealthTierRisky
 	}
+	// A native Codex account may already have a known plan while waiting for its first access token.
+	if at != "" || row.IsNativeCodexModelRow() {
+		account.PlanType = row.GetCredential("plan_type")
+	}
+
 	// Agent Identity：填充签名凭据与身份信息（无 AT/RT，健康档直接置为 healthy）
 	if isAgentIdentityAccount {
 		account.CodexAuthMode = CodexAuthModeAgentIdentity
@@ -5557,7 +5629,6 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.AgentTaskID = strings.TrimSpace(row.GetCredential("task_id"))
 		account.AccountID = row.GetCredential("account_id")
 		account.Email = row.GetCredential("email")
-		account.PlanType = row.GetCredential("plan_type")
 		if account.PlanType == "" {
 			account.PlanType = "free"
 		}
@@ -5571,7 +5642,6 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.AccessToken = at
 		account.AccountID = row.GetCredential("account_id")
 		account.Email = row.GetCredential("email")
-		account.PlanType = row.GetCredential("plan_type")
 		if account.Status != StatusError {
 			account.HealthTier = HealthTierHealthy
 		}
@@ -5589,11 +5659,17 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		}
 	}
 	account.subscriptionMeta = SubscriptionMetaFromCredentials(row.GetCredential)
-	if row.CooldownUntil.Valid {
-		if time.Now().Before(row.CooldownUntil.Time) {
+	nativeCodex := account.isNativeCodexBearerLocked()
+	if row.CooldownUntil.Valid && (!nativeCodex || account.Status != StatusError) {
+		// An expired native Codex 401 permits verification, not dispatch.
+		keepUnauthorized := nativeCodex && row.CooldownReason == "unauthorized"
+		if keepUnauthorized || time.Now().Before(row.CooldownUntil.Time) {
 			account.SetCooldownUntil(row.CooldownUntil.Time, row.CooldownReason)
+			if keepUnauthorized {
+				account.ErrorMsg = row.ErrorMessage
+			}
 		} else if row.CooldownReason != "" {
-			if err := s.db.ClearCooldown(ctx, row.ID); err != nil {
+			if _, err := s.db.ClearCooldownIfReasonAndUntil(ctx, row.ID, row.CooldownReason, row.CooldownUntil.Time); err != nil {
 				log.Printf("[账号 %d] 清理过期冷却状态失败: %v", row.ID, err)
 			}
 		}
@@ -8639,6 +8715,7 @@ func (s *Store) AddAccounts(accounts []*Account) {
 			acc.AddedAt.Store(now)
 		}
 		acc.mu.Lock()
+		acc.codexPlanModels = &s.codexPlanModels
 		acc.recomputeEffectiveIgnoreUsageLimitStatus(ignoreUsageLimit)
 		acc.recomputeEffectiveGroupBaseConcurrency(s)
 		acc.recomputeSchedulerLocked(maxConcurrency)
@@ -9252,7 +9329,7 @@ func NormalizeAccountModels(values []string) []string {
 	return normalizeModelList(values)
 }
 
-// ApplyAccountModels 更新运行时账号的支持模型白名单（空列表 = 清空白名单，放行全部模型）。
+// ApplyAccountModels updates the account override. An empty list restores the Codex plan default.
 func (s *Store) ApplyAccountModels(dbID int64, models []string) bool {
 	acc := s.FindByID(dbID)
 	if acc == nil {
@@ -9261,6 +9338,7 @@ func (s *Store) ApplyAccountModels(dbID int64, models []string) bool {
 	acc.mu.Lock()
 	acc.Models = normalizeModelList(models)
 	acc.mu.Unlock()
+	s.notifySchedulerAvailability()
 	return true
 }
 
@@ -11008,6 +11086,13 @@ func (s *Store) parallelRecoveryProbe(ctx context.Context) {
 
 			probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
+			account.mu.RLock()
+			codex401 := account.hasCodexAuthorizationCooldownLocked()
+			account.mu.RUnlock()
+			if codex401 {
+				s.probeCodexAuthorization(probeCtx, account, probeFn)
+				return
+			}
 
 			if account.NeedsRefresh() {
 				if err := s.refreshAccount(probeCtx, account); err != nil {
@@ -11018,16 +11103,19 @@ func (s *Store) parallelRecoveryProbe(ctx context.Context) {
 			if err := probeFn(probeCtx, account); err != nil {
 				log.Printf("[账号 %d] 恢复探测失败: %v", account.DBID, err)
 			} else {
+				account.mu.Lock()
+				// A 401 observed during a legacy probe still needs dedicated evidence.
+				if account.hasCodexAuthorizationCooldownLocked() {
+					account.mu.Unlock()
+					return
+				}
 				// 用量已耗尽的账号不重置状态
-				account.mu.RLock()
-				exhausted := account.usageExhaustedLocked()
-				account.mu.RUnlock()
-				if exhausted {
+				if account.usageExhaustedLocked() {
+					account.mu.Unlock()
 					log.Printf("[账号 %d] 恢复探测成功但用量已耗尽，保持当前状态", account.DBID)
 				} else {
 					// 探测成功：将账号从 banned 升级到 warm，给予重新调度的机会
 					atomic.StoreInt32(&account.Disabled, 0) // 清除原子禁用标志
-					account.mu.Lock()
 					if account.HealthTier == HealthTierBanned {
 						account.HealthTier = HealthTierWarm
 						account.SchedulerScore = 80
