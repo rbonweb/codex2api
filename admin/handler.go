@@ -1405,6 +1405,16 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
+		// A missing key is not a guess and does not count as a failure: while signed out,
+		// every load of the admin page probes /api/admin/health without a key, so counting
+		// it would lock the local IP after a few refreshes of the login page.
+		if strings.TrimSpace(adminKey) == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error": "管理密钥无效或缺失",
+			})
+			return
+		}
+
 		// 清理输入
 		adminKey = security.SanitizeInput(adminKey)
 
