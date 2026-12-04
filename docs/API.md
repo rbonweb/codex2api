@@ -2056,11 +2056,27 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
 }
 ```
 
+#### Fixed 7-day cycles for API keys
+
+The key-level `limits.cost_limit_7d` and `limits.token_limit_7d` use a fixed 168-hour cycle that starts at key creation, or at the most recent ordinary quota reset if one was performed. At each cycle boundary the 7-day billed cost and token usage drop to zero as a whole, and unused quota does not carry over to the next cycle. Time keeps advancing even if the whole cycle had no requests, and later requests count in the cycle they fall into. Quota is not released gradually by the time of each individual charge inside a cycle.
+
+An automatic cycle change only updates the 7-day window; it does not clear the cumulative `quota_used` and does not touch the 5-hour, 30-day, calendar-day or account/group limits. The 5-hour and 30-day windows remain rolling windows. In the self-service usage response `usage.windows.last_7d.window_kind` is `fixed` and `reset_at` is the time of the next full reset; no per-charge `decay_at` is returned. This is the downstream key's own cycle and never reads or changes the upstream account's reset time.
+
+| Reset type | 7-day usage | Next fixed reset time | Other effects |
+| --- | --- | --- | --- |
+| Automatic cycle change at expiry | Drops to zero as a whole | Advances 168 hours on the existing schedule | Historical billing and other limits are unchanged |
+| Ordinary reset `POST /api/admin/keys/:id/reset-quota` | Drops to zero immediately | Becomes 168 hours after this reset | Also clears the cumulative `quota_used` and the 5-hour usage; keeps historical totals, 30-day billed cost and usage logs |
+| Gifted reset `POST /api/admin/keys/:id/reset-weekly-quota` | Effective usage already covered in the current cycle drops to zero immediately | Keeps the current schedule, not postponed | The matching actual cost is exempted from the 30-day billed cost up to a cap; the real historical billing is kept |
+
+`POST /api/admin/keys/reset-all-quotas` performs an ordinary reset on every key, and each starts a new fixed 7-day cycle from the time of the operation.
+
+For example, a key created on Nov 1 at 10:00 that uses up its weekly quota on Nov 6 still gets its full weekly quota back at once on Nov 8 at 10:00. If a gifted reset runs on Nov 3 at 10:00, the next automatic reset is still Nov 8 at 10:00; if an ordinary reset runs instead, the next automatic reset moves to Nov 10 at 10:00.
+
 #### POST /api/admin/keys/:id/reset-weekly-quota
 
-管理员为指定 Key 重置已入库的有效 7 天用量，同时将本次覆盖的实际费用从 30 天金额限额的计费用量中免计。适用于上游额度已由管理员重置、需要同步释放下游 Key 周额度的场景；本接口不调用上游重置卡，也不代表上游额度发生变化。
+An administrator grants one reset to the given key. It immediately clears the effective usage already stored in the current fixed 7-day cycle and exempts the actual cost it covers from the billed cost of the 30-day amount limit. The next fixed reset time does not change, and the usage still drops to zero as a whole when it arrives. It suits the case where the upstream quota was reset by an administrator and the downstream key's weekly quota must be released to match; this endpoint does not call an upstream reset card and does not mean the upstream quota changed.
 
-接口仅接受管理鉴权（`X-Admin-Key` 或管理员 Bearer 密钥）。普通 API Key 不能调用，自助用量页没有对应的重置接口。调用前必须为该 Key 同时设置大于 0 的 `limits.cost_limit_7d` 和 `limits.cost_limit_30d`；原有 `reset-quota` 和 `reset-all-quotas` 行为不变。
+The endpoint accepts admin authentication only (`X-Admin-Key` or an administrator Bearer key). Ordinary API keys cannot call it, and the self-service usage page has no matching reset endpoint. Before calling it, set both `limits.cost_limit_7d` and `limits.cost_limit_30d` on the key to values above 0. To clear the cumulative quota and start a complete new 7-day cycle, use the ordinary `reset-quota` or `reset-all-quotas`.
 
 **请求：**
 
@@ -2090,7 +2106,8 @@ Content-Type: application/json
 
 | 项目 | 重置后的行为 |
 | --- | --- |
-| 7 天费用、Token 窗口 | 本次覆盖的已入库有效用量不再计入；后续用量继续使用原有滚动 7 天限额 |
+| 7-day cost and token windows | The stored effective usage covered by this reset no longer counts; later usage counts in the current fixed cycle and drops to zero as a whole at the original boundary |
+| Next 7-day reset time | Unchanged; a gifted reset does not start a new 168-hour countdown |
 | 30 天金额窗口 | 实际费用减去仍处于 30 天窗口内的免计费用，最低为 0 |
 | 免计金额 | 不超过本次覆盖的实际正费用，也不超过当前 7 天金额上限；已覆盖的消费不能再次免计 |
 | 30 天 Token、5 小时、自然日、RPM/RPD、模型请求次数及账号/分组限额 | 保持原有计数和限制 |
@@ -2099,7 +2116,7 @@ Content-Type: application/json
 
 例如 7 天上限为 `$120`、30 天上限为 `$480`，当前 30 天实际消费 `$480`，其中当前有效 7 天已消费 `$120`。执行后 7 天计费用量为 0，30 天计费用量为 `$360`；再消费 `$120` 后分别为 `$120` 和 `$480`，历史实际消费则为 `$600`。如果当前有效 7 天只消费 `$80`，本次只免计 `$80`。
 
-免计记录随对应原始消费移出滚动 30 天窗口，不会形成永久余额。重置以事务内已入库的记录为快照；缓冲中或在途请求随后落库时仍计入新用量。已有普通额度重置之前的消费、499 请求，以及已在周重置中覆盖的记录不属于本次免计范围。
+Exemption records leave the rolling 30-day window together with the original charge, so they never become a permanent balance; this does not change the 7-day window dropping to zero as a whole at the boundary. The reset snapshots the records already stored in the transaction; buffered or in-flight requests that are stored later still count toward usage in the cycle they belong to. Charges before the current fixed cycle, charges before an existing ordinary quota reset, 499 requests and records already covered by a weekly reset are outside the scope of this exemption.
 
 自助用量响应 `usage.windows.last_30d.user_billed` 仍表示实际费用；新增可选字段 `cost_exempted` 表示当前窗口免计金额。30 天金额限额使用 `max(0, user_billed - cost_exempted)`，Token 和请求数仍为真实值。后台 Key 列表的 `cost_30d` 已返回用于限额的净费用。
 

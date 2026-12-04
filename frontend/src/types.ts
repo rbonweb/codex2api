@@ -3141,7 +3141,7 @@ export interface PublicAPIKeyWindowUsage {
   cost_exempted?: number
   /** 窗口内最早一笔用量时间(无用量时缺省)。 */
   oldest_at?: ISODateString
-  /** fixed=自然日固定窗口(reset_at 清零);sliding=滑动窗口(decay_at 开始回落)。 */
+  /** fixed = calendar day or fixed 7-day cycle (cleared at reset_at); sliding = rolling window (starts decaying at decay_at). */
   window_kind: 'fixed' | 'sliding'
   reset_at?: ISODateString
   decay_at?: ISODateString
