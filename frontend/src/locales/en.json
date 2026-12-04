@@ -900,8 +900,11 @@
     "addFailed": "Failed to add account: {{error}}",
     "importFailed": "Import failed",
     "importFailedWithReason": "Import failed: {{error}}",
+    "importPartialFailed": "Import failed partway through ({{completed}} batch(es) already committed; remaining batches were not completed)",
+    "importPartialFailedWithReason": "Import failed partway through ({{completed}} batch(es) already committed; remaining batches were not completed): {{error}}",
     "importCompleted": "Import completed",
     "importFileTooLarge": "File {{name}} is too large (exceeds the {{max}} import limit); please split it before importing",
+    "importTooManyBatches": "Selected JSON files require {{count}} batches, exceeding the {{max}}-batch limit; please reduce the selection and import in smaller groups",
     "deleteTitle": "Delete Account",
     "deleteDesc": "Account {{account}} will be moved to the recycle bin. You can restore it or delete it permanently there.",
     "deleteConfirm": "Confirm Delete",
@@ -1835,6 +1838,7 @@
     }
   },
   "status": {
+    "forbidden": "Forbidden",
     "active": "Available",
     "ready": "Ready",
     "cooldown": "Cooling Down",
@@ -5272,6 +5276,7 @@
     "keyGroupsReconcileHint": "Group totals include repeated usage for multi-group accounts. {{ungrouped}} ungrouped account(s) are added and repeated assignments from {{multi}} multi-group account(s) are subtracted to match the deduplicated key total."
   },
   "keyUsageAccounts": {
+    "usageSampled": "Usage sampled",
     "reauthReloadPending": "Authorization was saved, but the account has not reloaded yet. Refresh the account list; do not submit the callback again.",
     "reauthorize": "Reauthorize",
     "keyRequests": "Requests by this key",

@@ -1550,7 +1550,11 @@ data: {"type":"diagnostics","codex_diagnostics":{"model":"gpt-5.5","http_status"
 
 #### POST /api/admin/accounts/import
 
-批量导入账号（支持 TXT/JSON/AT-TXT 三种格式）。
+批量导入账号（支持 TXT/JSON/AT-TXT 三种格式）。This plain API keeps its existing semantics: conflicts are checked within a single request and independent requests are not correlated; an explicit import of an unambiguous OAuth identity can still update an existing account.
+
+When the admin page imports Codex JSON or JSON AT files across several batches, it uses the separate internal session route `/api/admin/accounts/folder/import`. After the server has received all files, it checks every batch against the existing credential parsing and effective workspace routing: when the same email and workspace map to different credentials, the whole group is skipped and no existing account is overwritten; the same identity with the same credential is processed once; records without conflicts are imported as usual. A backend that does not support the session is never replaced by the plain API, so the first batch is not written before the rest.
+
+The admin page sends at most 100 files per batch and at most 150 MiB across several files; a single file above 150 MiB is sent alone and stays subject to the existing request body limit. A session holds at most 100 batches. One service instance stages at most 4 sessions at once and shares a 400 MiB staging budget (file bytes plus parsed record overhead). Requests of one session must reach the same instance and use the same admin key; after 5 idle minutes or an instance restart the import must be started again. Staging, preflight and cancellation before commit write no accounts or proxies. The commit writes batch by batch and is not a cross-batch transaction: a later failure or cancellation does not roll back batches already committed.
 
 **请求:**
 
@@ -2923,6 +2927,8 @@ curl -X DELETE http://localhost:8080/api/admin/images/jobs/1 \
 - `POST /api/key-usage/accounts/:id/reauth/complete`：用同一 Key 向同一账号提交 `session_id`、回调里的 `code` 和 `state`。只允许重新授权原来的上游用户和工作区，不支持换绑、导入新账号或传入代理。若成功响应中有 `reload_pending: true`，说明凭据已保存但运行池未能重新加载；请刷新账号列表，不要再次提交同一回调。自助页不提供分组、调度、代理等管理设置写入接口。
 
 按 Key 和账号统计的请求数、Token 和费用不受审计日志模式限制。升级前被审计过滤掉的请求没有可回填的明细；跨越升级时间的窗口可能偏低，直到所有写入节点升级并经过相应窗口。
+
+The self-service account card shows the subscription business status and the renewal or expiry date read-only; it does not trigger a background subscription refresh. `updated_at` is the account record update time and differs from the sampling time of each usage window; `using_credits` means credits are being used right now, not merely that a balance exists. Eligible accounts can also return Spark usage and its reset time; unknown usage is not zero. The limit reason uses a public enum, the recovery time is omitted when unknown, and the raw upstream error is never returned. Clicking the reset-credit badge only opens the details; spending a credit requires clicking "Use reset credit" in the reset-credit section of the details and confirming again.
 
 自助账号列表的 5h/长窗口是账号运行态缓存，可能滞后；未知值为 `null`，不是 0。`long_window_seconds` 给出长窗口的实际上游周期（未知为 0）；部分套餐可能是月窗口，而非 7 天。API Key 的金额与请求预算和上游账号用量是不同的额度。空的 API Key 分组限制表示不限分组；公开账号信息之前，管理员应检查 Key 的授权范围。
 
