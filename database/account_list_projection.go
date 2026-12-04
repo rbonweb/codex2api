@@ -16,7 +16,7 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 	fromClause := `FROM accounts
 		CROSS JOIN LATERAL jsonb_to_record(accounts.credentials) AS account_public(
 			upstream_type text, email text, base_url text, plan_type text,
-			models jsonb, api_key text, refresh_token text, scheduler_priority text,
+			models jsonb, models_source text, api_key text, refresh_token text, scheduler_priority text,
 			avatar_url text, verified_email boolean, project_id text,
 			subscription_expires_at text, subscription_sync_state text, subscription_grace_until text
 		)`
@@ -25,7 +25,7 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 		COALESCE(account_public.email, ''),
 		COALESCE(account_public.base_url, ''),
 		COALESCE(account_public.plan_type, ''),
-		COALESCE(account_public.models, '[]'::jsonb)::text,
+		COALESCE(account_public.models, '[]'::jsonb)::text, COALESCE(account_public.models_source,''),
 		COALESCE(account_public.api_key, '') <> '',
 		COALESCE(account_public.refresh_token, '') <> '',
 		COALESCE(account_public.scheduler_priority, ''),
@@ -42,7 +42,7 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 			COALESCE(json_extract(credentials, '$.email'), ''),
 			COALESCE(json_extract(credentials, '$.base_url'), ''),
 			COALESCE(json_extract(credentials, '$.plan_type'), ''),
-			COALESCE(json_extract(credentials, '$.models'), '[]'),
+			COALESCE(json_extract(credentials, '$.models'), '[]'), COALESCE(json_extract(credentials,'$.models_source'),''),
 			CASE WHEN COALESCE(json_extract(credentials, '$.api_key'), '') <> '' THEN 1 ELSE 0 END,
 			CASE WHEN COALESCE(json_extract(credentials, '$.refresh_token'), '') <> '' THEN 1 ELSE 0 END,
 			COALESCE(CAST(json_extract(credentials, '$.scheduler_priority') AS TEXT), ''),
@@ -88,12 +88,13 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 	var avatarURL, projectID string
 	var subscriptionExpiresAt, subscriptionSyncState, subscriptionGraceUntil string
 	var modelsRaw interface{}
+	var modelsSource string
 	var hasAPIKey, hasRefreshToken, verifiedEmail bool
 	if err := scanner.Scan(
 		&row.ID, &row.Name, &row.Type, &row.ProxyURL, &row.Status, &row.CooldownReason, &cooldownRaw,
 		&row.ErrorMessage, &row.Enabled, &row.Locked, &row.ScoreBiasOverride, &row.BaseConcurrencyOverride,
 		&tagsRaw, &createdRaw, &updatedRaw, &row.CredentialGeneration, &row.CredentialFamilyID,
-		&upstreamType, &email, &baseURL, &planType, &modelsRaw,
+		&upstreamType, &email, &baseURL, &planType, &modelsRaw, &modelsSource,
 		&hasAPIKey, &hasRefreshToken, &schedulerPriority,
 		&avatarURL, &verifiedEmail, &projectID,
 		&subscriptionExpiresAt, &subscriptionSyncState, &subscriptionGraceUntil,
@@ -147,6 +148,9 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 	}
 	if models := decodeProjectionStringSlice(modelsRaw); len(models) > 0 {
 		row.Credentials["models"] = models
+		if modelsSource != "" {
+			row.Credentials["models_source"] = modelsSource
+		}
 	}
 	if hasAPIKey {
 		row.Credentials["api_key"] = "configured"

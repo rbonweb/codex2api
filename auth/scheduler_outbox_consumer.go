@@ -492,7 +492,10 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	dst.ProxyURL = src.ProxyURL
 	dst.CustomHeaders = cloneStringMap(src.CustomHeaders)
 	dst.UpstreamType = src.UpstreamType
-	dst.Models = cloneStringSlice(src.Models)
+	if src.CredentialGeneration > dst.CredentialGeneration || (src.CredentialGeneration == dst.CredentialGeneration && src.codexModelsRevision >= dst.codexModelsRevision) {
+		dst.Models = cloneStringSlice(src.Models)
+		dst.codexModelsSource, dst.codexModelsRevision = src.codexModelsSource, src.codexModelsRevision
+	}
 	dst.CodexFingerprintMode = src.CodexFingerprintMode
 	dst.Timezone = src.Timezone
 	dst.CodexAuthMode = src.CodexAuthMode
@@ -685,13 +688,17 @@ func (s *Store) reloadAccountGroupRoutingByID(ctx context.Context, groupID int64
 // reloadSchedulerSettings applies the scheduler engine and the Codex plan model
 // allowlists persisted on the system settings row.
 func (s *Store) reloadSchedulerSettings(ctx context.Context) error {
-	engine, rules, err := s.db.GetSchedulerRoutingSettings(ctx)
-	if err != nil || rules == nil {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	settings, err := s.db.GetSchedulerRuntimeSettings(ctx)
+	if err != nil || settings == nil {
 		return err
 	}
-	s.SetCodexPlanModelAllowlists(rules)
+	s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+	s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
 	if strings.TrimSpace(os.Getenv("CODEX_SCHEDULER_ENGINE")) == "" {
-		s.SetSchedulerEngine(engine)
+		s.SetSchedulerEngine(settings.SchedulerEngine)
 	}
 	return nil
 }

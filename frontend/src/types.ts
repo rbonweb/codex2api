@@ -103,6 +103,7 @@ export interface AccountRow {
   verified_email?: boolean
   base_url?: string
   models?: string[]
+  models_source?: 'manual' | 'upstream'
   model_mapping?: string
   codex_fingerprint_mode?: CodexFingerprintMode
   timezone?: string
@@ -1343,6 +1344,7 @@ export interface SystemSettings {
   scheduler_engine: 'legacy' | 'shadow' | 'indexed'
   codex_force_websocket: boolean
   codex_plan_model_allowlists: Record<string, string[]>
+  codex_model_auto_sync_mode: 'off' | 'free' | 'all'
   codex_telemetry_enabled: boolean
   codex_telemetry_timing_debug: boolean
   codex_request_compression: boolean

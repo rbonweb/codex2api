@@ -86,6 +86,8 @@ type Account struct {
 	ProxyURL               string
 	CustomHeaders          map[string]string
 	UpstreamType           string
+	codexModelsSource      string
+	codexModelsRevision    int64
 	Models                 []string
 	// CodexFingerprintMode 见 codex_fingerprint_mode.go：Codex 官方出站请求的
 	// 设备指纹收敛档位（off / device / session / full），默认 off。
@@ -3535,6 +3537,7 @@ type Store struct {
 	usageProbeMu                       sync.RWMutex
 	usageProbe                         func(context.Context, *Account) error
 	usageProbeCompletion               func()
+	codexModelRefreshHook              func(*Account)
 	usageProbeBatch                    atomic.Bool
 	recoveryProbeBatch                 atomic.Bool
 	autoCleanUnauthorized              atomic.Bool
@@ -3644,7 +3647,8 @@ type Store struct {
 	modelMapping             atomic.Value // 模型映射 JSON 字符串
 	codexModelMapping        atomic.Value // Codex 模型映射 JSON 字符串
 	codexPlanModels          codexPlanModelPolicy
-	payloadRules            atomic.Value // Payload 请求体重写规则 JSON 字符串
+	codexModelAutoSyncMode   atomic.Value // string, off/free/all
+	payloadRules             atomic.Value // Payload 请求体重写规则 JSON 字符串
 	reasoningEffortModels    atomic.Value // 带思考强度的模型别名 JSON 数组
 	schedulerMode            atomic.Value // string: "round_robin" / "remaining_quota" / "fill_first" / "reset_5h_first"
 	affinityMode             atomic.Value // string: "bounded" / "off" / "strict"
@@ -4257,6 +4261,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 		s.codexModelMapping.Store(settings.CodexModelMapping)
 	}
 	s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+	s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
 	if settings.PayloadRules != "" {
 		s.payloadRules.Store(settings.PayloadRules)
 	}
@@ -5407,12 +5412,13 @@ func (s *Store) Init(ctx context.Context) error {
 		}
 		// Other replicas may have changed the rules after NewStore received
 		// its settings and before this watermark. Later updates arrive via outbox.
-		_, rules, err := s.db.GetSchedulerRoutingSettings(ctx)
+		settings, err := s.db.GetSchedulerRuntimeSettings(ctx)
 		if err != nil {
 			return fmt.Errorf("读取 Codex 套餐模型设置失败: %w", err)
 		}
-		if rules != nil {
-			s.SetCodexPlanModelAllowlists(rules)
+		if settings != nil {
+			s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+			s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
 		}
 	}
 	// 1. 从数据库加载账号到内存
@@ -5519,7 +5525,8 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		log.Printf("[账号 %d] 上游类型 %q 已不再支持（仅支持 ChatGPT/Codex 账号），跳过", row.ID, strings.ToLower(strings.TrimSpace(upstreamType)))
 		return nil
 	}
-	models := normalizeModelList(row.GetCredentialStringSlice("models"))
+	modelState := row.CodexModelState()
+	models := normalizeModelList(modelState.Models)
 	codexFingerprintMode := NormalizeCodexFingerprintMode(row.GetCredential(CodexFingerprintModeCredentialKey))
 	accountTimezone := NormalizeAccountTimezone(row.GetCredential(AccountTimezoneCredentialKey))
 	// Agent Identity：无 AT/RT，凭 agent_private_key 动态签名，不能被下面的空凭据 guard 拒绝。
@@ -5544,6 +5551,8 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		HealthTier:              HealthTierWarm,
 		UpstreamType:            upstreamType,
 		Models:                  models,
+		codexModelsSource:       modelState.Source,
+		codexModelsRevision:     modelState.Revision,
 		CodexFingerprintMode:    codexFingerprintMode,
 		Timezone:                accountTimezone,
 	}
@@ -5587,6 +5596,11 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.ErrorMsg = row.ErrorMessage
 		account.HealthTier = HealthTierRisky
 	}
+	// A native Codex account may already have a known plan while waiting for its first access token.
+	if at != "" || row.IsNativeCodexModelRow() {
+		account.PlanType = row.GetCredential("plan_type")
+	}
+
 	// Agent Identity：填充签名凭据与身份信息（无 AT/RT，健康档直接置为 healthy）
 	if isAgentIdentityAccount {
 		account.CodexAuthMode = CodexAuthModeAgentIdentity
@@ -5595,7 +5609,6 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.AgentTaskID = strings.TrimSpace(row.GetCredential("task_id"))
 		account.AccountID = row.GetCredential("account_id")
 		account.Email = row.GetCredential("email")
-		account.PlanType = row.GetCredential("plan_type")
 		if account.PlanType == "" {
 			account.PlanType = "free"
 		}
@@ -5609,7 +5622,6 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.AccessToken = at
 		account.AccountID = row.GetCredential("account_id")
 		account.Email = row.GetCredential("email")
-		account.PlanType = row.GetCredential("plan_type")
 		if account.Status != StatusError {
 			account.HealthTier = HealthTierHealthy
 		}

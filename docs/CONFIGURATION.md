@@ -248,6 +248,17 @@ Under System settings, Codex, Models you can set the text models that may be sch
 
 An account's own "Supported models" list takes priority; when it is empty the account inherits the list of its current plan. A plan that is not recognized yet, or has no rule, keeps the existing scheduling behavior. After the plan rules are saved they apply to existing and newly added accounts, and follow an account when its plan is upgraded or downgraded. The client model list shows the models of the accounts available to that key; authentication, model limits and the separate image capability keep working as before.
 
+### Automatic and bulk sync of Codex account models
+
+Under System settings, Codex, Models, choose the automatic sync scope. It is off by default. "Free only" requires the account to be identified as `free`; "All" applies to every account whose Codex upstream list can be read. When an eligible account is warmed up after import, refreshes its credentials, or syncs from upstream, the gateway fetches the model list with that account's own credentials and saves a non-empty result as the account's "Supported models". Scheduling and the model list then use that list. Turning the setting off stops further automatic writes.
+
+Warm-up after import and credential refresh sync models in the background. Until the list arrives, the account keeps its current list or plan rule. Automatic sync replaces the list it saved from upstream last time, including removing models that upstream withdrew. A manual list is kept, and a non-empty list saved before the upgrade is treated as manual. If the upstream request fails or the list is empty, the existing setting is kept. To process a batch of existing accounts right away, filter the Codex account list by plan or select accounts and use the bulk actions.
+
+The all-channel refresh on the Model management page still samples one account per plan, and only the sampled accounts that actually fetched a list can be updated automatically. To save each account's own upstream list for a whole plan, use the bulk sync on the filtered account list.
+
+- **Bulk set supported models** writes the same manual list to the target accounts. Clearing the list restores plan inheritance; accounts inside the automatic sync scope get their upstream list again after the next successful sync.
+- **Bulk sync from upstream and save** fetches each account's own model list one by one and replaces the existing list on success, including a manual list. It also works while automatic sync is off. The scope is either the selected accounts or all accounts matching the current filter, and results are shown per account.
+
 ### Default country code for Codex Responses requests
 
 By default Codex forwards the top-level `request_country` as the client sent it. If a deployment needs to set a country for requests that omit the field, add a rule to the `default` array under Admin console "Request body rewrite" (JSON). The example below is complete for the case where no rules exist yet; if rules already exist, only append the entry to the array.

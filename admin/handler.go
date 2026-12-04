@@ -44,28 +44,29 @@ import (
 
 // Handler 管理后台 API 处理器
 type Handler struct {
-	reauth                   scopedReauthStore
-	reauthExchange           scopedCodeExchange
-	accountImportFolders     accountImportFolderStore
-	intelligenceDeviceConfig *proxy.DeviceProfileConfig
-	intelligenceOnce         sync.Once
-	intelligenceWG           sync.WaitGroup
-	imageQueue               *imageJobQueue
-	qualityTestContext       context.Context
-	qualityTestWG            sync.WaitGroup
-	store                    *auth.Store
-	modelRefreshFuncs        map[string]channelModelRefreshFunc // nil = 各渠道默认实现；测试注入用
-	proxyRiskJobsMu          sync.RWMutex
-	proxyRiskJobs            map[string]*proxyRiskScoringJob
-	cache                    cache.TokenCache
-	authCacheProxy           *proxy.Handler
-	db                       *database.DB
-	cacheCfgStore            responseCacheSettingsStore
-	rateLimiter              *proxy.RateLimiter
-	systemUpdate             *systemUpdater
-	systemUpdateOnce         sync.Once
-	refreshAccount           func(context.Context, int64) error
-	probeUsage               func(context.Context, *auth.Account) error
+	reauth                    scopedReauthStore
+	readCodexAccountModelList func(context.Context, *auth.Account) ([]string, error)
+	reauthExchange            scopedCodeExchange
+	accountImportFolders      accountImportFolderStore
+	intelligenceDeviceConfig  *proxy.DeviceProfileConfig
+	intelligenceOnce          sync.Once
+	intelligenceWG            sync.WaitGroup
+	imageQueue                *imageJobQueue
+	qualityTestContext        context.Context
+	qualityTestWG             sync.WaitGroup
+	store                     *auth.Store
+	modelRefreshFuncs         map[string]channelModelRefreshFunc // nil = 各渠道默认实现；测试注入用
+	proxyRiskJobsMu           sync.RWMutex
+	proxyRiskJobs             map[string]*proxyRiskScoringJob
+	cache                     cache.TokenCache
+	authCacheProxy            *proxy.Handler
+	db                        *database.DB
+	cacheCfgStore             responseCacheSettingsStore
+	rateLimiter               *proxy.RateLimiter
+	systemUpdate              *systemUpdater
+	systemUpdateOnce          sync.Once
+	refreshAccount            func(context.Context, int64) error
+	probeUsage                func(context.Context, *auth.Account) error
 
 	codexUsageRefreshRunning atomic.Bool
 
@@ -1059,6 +1060,7 @@ func NewHandler(store *auth.Store, db *database.DB, tc cache.TokenCache, rl *pro
 		handler.imageProxy.SetRuntimeCache(tc)
 	}
 	store.SetUsageProbeCompletionFunc(handler.invalidateAccountSnapshotCaches)
+	store.SetCodexModelRefreshHook(handler.queueCodexModelSyncAfterRefresh)
 	handler.refreshAccount = handler.refreshSingleAccount
 	handler.probeUsage = handler.ProbeUsageSnapshot
 	handler.syncAccountPlanOnReset = handler.syncSingleAccountPlanOnReset
@@ -1152,6 +1154,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/accounts/:id", h.GetAccount)
 	api.POST("/accounts", h.AddAccount)
 	api.POST("/accounts/at", h.AddATAccount)
+	api.POST("/accounts/codex/batch-models", h.BatchCodexModels)
 	api.POST("/accounts/codex/agent-identity", h.ImportCodexAgentIdentity)
 	api.POST("/accounts/codex/agent-identity/import", h.BatchImportCodexAgentIdentity)
 	api.POST("/accounts/:id/oauth/exchange-code", h.UpdateOAuthAccountCode)
@@ -1653,6 +1656,7 @@ type accountResponse struct {
 	ProjectID                     string                     `json:"project_id,omitempty"`
 	BaseURL                       string                     `json:"base_url,omitempty"`
 	Models                        []string                   `json:"models,omitempty"`
+	ModelsSource                  string                     `json:"models_source,omitempty"`
 	ModelMapping                  string                     `json:"model_mapping,omitempty"`
 	CodexPassthroughMode          string                     `json:"codex_passthrough_mode,omitempty"`
 	ResponsesUpstreamTransport    string                     `json:"responses_upstream_transport,omitempty"`
@@ -3909,17 +3913,24 @@ func (h *Handler) UpdateAccountModels(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	if err := h.db.UpdateCredentials(ctx, id, map[string]interface{}{"models": models}); err != nil {
+	if isCodexOAuthAccount(account) {
+		err = h.saveManualCodexModels(ctx, account, models)
+	} else {
+		err = h.db.UpdateCredentials(ctx, id, map[string]interface{}{"models": models})
+		if err == nil {
+			h.store.ApplyAccountModels(id, models)
+		}
+	}
+	if err != nil {
 		writeInternalError(c, err)
 		return
 	}
-	h.store.ApplyAccountModels(id, models)
 	h.db.InsertAccountEventAsync(id, "updated", "account_models")
 	c.JSON(http.StatusOK, gin.H{"models": models})
 }
 
 // SyncAccountUpstreamModels 用账号自身凭据实时拉取上游模型清单，
-// 返回该账号真实可用的模型 slug 列表。账号白名单本身只读不落库，由管理端确认后再保存；
+// 返回本次清单的模型 slug。Codex accounts inside the automatic sync scope are saved directly and manual allowlists are kept;
 // 但清单里注册表尚不认识的模型会顺手学习进注册表（只增不改不删，与客户端刷新
 // 选单时的学习同一实现）：否则 Trusted Access for Cyber 这类只有个别账号才有的模型
 // 探测看得见、保存进白名单后 /v1/models 却不列、调用直接报模型不存在（issue #624）。
@@ -3934,35 +3945,16 @@ func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
 		writeError(c, http.StatusNotFound, "账号不在运行时池中")
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
-	defer cancel()
-	daybreakSnapshot := account.BeginDaybreakObservation()
-	manifest, err := proxy.FetchCodexModelsManifest(ctx, account, h.store.ResolveProxyForAccount(account), "", "", nil)
+	models, saved, err := h.syncCodexModels(c.Request.Context(), account, false)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, fmt.Sprintf("拉取上游模型清单失败: %s", err.Error()))
+		if errors.Is(err, database.ErrCodexModelsChanged) {
+			writeError(c, http.StatusConflict, err.Error())
+		} else {
+			writeError(c, http.StatusBadGateway, err.Error())
+		}
 		return
 	}
-	proxy.RecordResponsesLiteSupportFromManifest(manifest.Body)
-	if err := manifest.SaveCapabilities(ctx, h.db); err != nil {
-		writeError(c, http.StatusBadGateway, "保存 Codex 能力快照失败: "+err.Error())
-		return
-	}
-	if err := (proxy.DaybreakObservation{Account: account, Snapshot: daybreakSnapshot, Body: manifest.Body}).Save(ctx, h.db); err != nil {
-		writeError(c, http.StatusBadGateway, "保存 Daybreak 能力失败: "+err.Error())
-		return
-	}
-	models := auth.NormalizeAccountModels(proxy.ExtractManifestModelSlugs(manifest.Body))
-	if len(models) == 0 {
-		writeError(c, http.StatusBadGateway, "上游模型清单未返回可用模型")
-		return
-	}
-	// 学习失败只记日志，不影响本次探测结果的返回。
-	if added, learnErr := proxy.LearnModelsFromManifest(ctx, h.db, manifest.Body, time.Now().UTC()); learnErr != nil {
-		log.Printf("[账号 %d] 模型清单学习失败（不影响探测结果）: %v", id, learnErr)
-	} else if len(added) > 0 {
-		log.Printf("[账号 %d] 已从上游模型清单学习 %d 个新模型进注册表: %s", id, len(added), strings.Join(added, ", "))
-	}
-	c.JSON(http.StatusOK, gin.H{"models": models})
+	c.JSON(http.StatusOK, gin.H{"models": models, "saved": saved})
 }
 
 // importToken 导入时的统一 token 载体
@@ -6187,7 +6179,7 @@ func (h *Handler) refreshAccountByID(ctx context.Context, id int64) error {
 }
 
 func (h *Handler) refreshAccountByIDWithProbe(ctx context.Context, id int64, probeAfterRefresh bool) error {
-	refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	refreshCtx, cancel := context.WithTimeout(auth.WithScheduledCodexModelWarmup(ctx, id), 30*time.Second)
 	defer cancel()
 
 	refreshFn := h.refreshAccount
@@ -6202,17 +6194,17 @@ func (h *Handler) refreshAccountByIDWithProbe(ctx context.Context, id int64, pro
 	// 续费后 access/id token 里的 chatgpt_subscription_active_until 不一定立即更新（会滞后），
 	// 仅靠 token 刷新会让"有效期"长期停留在旧值；wham/usage 返回的是服务端当前订阅到期时间。
 	// （issue #300）
-	if probeAfterRefresh {
-		probe := h.usageProbeFunc()
-		if probe == nil || h.store == nil {
-			return nil
-		}
+	if probeAfterRefresh && h.store != nil {
 		if acc := h.store.FindByID(id); acc != nil {
-			probeCtx, probeCancel := context.WithTimeout(ctx, 15*time.Second)
-			if err := probe(probeCtx, acc); err != nil {
-				log.Printf("[账号 %d] 刷新后用量/订阅到期探针失败（忽略）: %v", id, err)
+			if probe := h.usageProbeFunc(); probe != nil {
+				probeCtx, probeCancel := context.WithTimeout(ctx, 15*time.Second)
+				if err := probe(probeCtx, acc); err != nil {
+					log.Printf("[account %d] usage/subscription expiry probe after refresh failed (ignored): %v", id, err)
+				}
+				probeCancel()
 			}
-			probeCancel()
+			// The usage probe may have resolved an unknown plan to free.
+			h.queueCodexModelSyncAfterRefresh(acc)
 		}
 	}
 	return nil
@@ -8473,36 +8465,37 @@ type settingsResponse struct {
 
 	// CodexEffectiveCLIVersion 是当前实际用于出站 UA 的版本(内置常量与同步值取大),
 	// 供设置页"设为同步版本"按钮使用——同步值可能过期或为空,内置值才是下限。
-	CodexEffectiveCLIVersion          string   `json:"codex_effective_cli_version"`
-	SchedulerMode                     string   `json:"scheduler_mode"`
-	AffinityMode                      string   `json:"affinity_mode"`
-	SessionAffinitySpread             bool     `json:"session_affinity_spread"`
-	SessionSlotBufferEnabled          bool     `json:"session_slot_buffer_enabled"`
-	SessionSlotBufferSeconds          int      `json:"session_slot_buffer_seconds"`
-	MaxRetries                        int      `json:"max_retries"`
-	MaxRateLimitRetries               int      `json:"max_rate_limit_retries"`
-	RetryIntervalMS                   int      `json:"retry_interval_ms"`
-	TransportRetryPolicy              string   `json:"transport_retry_policy"`
-	ContinuousRetryEnabled            bool     `json:"continuous_retry_enabled"`
-	ContinuousRetryCatchAll           bool     `json:"continuous_retry_catch_all"`
-	ContinuousRetryCategories         []string `json:"continuous_retry_categories"`
-	ContinuousRetryStatusCodes        []int    `json:"continuous_retry_status_codes"`
-	ContinuousRetryErrorCodes         []string `json:"continuous_retry_error_codes"`
-	ContinuousRetryMaxDurationSeconds int      `json:"continuous_retry_max_duration_seconds"`
-	CodexFingerprintDefaultMode       string   `json:"codex_fingerprint_default_mode"`
-	AllowRemoteMigration              bool     `json:"allow_remote_migration"`
-	DatabaseDriver                    string   `json:"database_driver"`
-	DatabaseLabel                     string   `json:"database_label"`
-	CacheDriver                       string   `json:"cache_driver"`
-	CacheLabel                        string   `json:"cache_label"`
-	ExpiredCleaned                    int      `json:"expired_cleaned,omitempty"`
-	ModelMapping                      string   `json:"model_mapping"`
-	CodexModelMapping                 string   `json:"codex_model_mapping"`
+	CodexEffectiveCLIVersion          string              `json:"codex_effective_cli_version"`
+	SchedulerMode                     string              `json:"scheduler_mode"`
+	AffinityMode                      string              `json:"affinity_mode"`
+	SessionAffinitySpread             bool                `json:"session_affinity_spread"`
+	SessionSlotBufferEnabled          bool                `json:"session_slot_buffer_enabled"`
+	SessionSlotBufferSeconds          int                 `json:"session_slot_buffer_seconds"`
+	MaxRetries                        int                 `json:"max_retries"`
+	MaxRateLimitRetries               int                 `json:"max_rate_limit_retries"`
+	RetryIntervalMS                   int                 `json:"retry_interval_ms"`
+	TransportRetryPolicy              string              `json:"transport_retry_policy"`
+	ContinuousRetryEnabled            bool                `json:"continuous_retry_enabled"`
+	ContinuousRetryCatchAll           bool                `json:"continuous_retry_catch_all"`
+	ContinuousRetryCategories         []string            `json:"continuous_retry_categories"`
+	ContinuousRetryStatusCodes        []int               `json:"continuous_retry_status_codes"`
+	ContinuousRetryErrorCodes         []string            `json:"continuous_retry_error_codes"`
+	ContinuousRetryMaxDurationSeconds int                 `json:"continuous_retry_max_duration_seconds"`
+	CodexFingerprintDefaultMode       string              `json:"codex_fingerprint_default_mode"`
+	AllowRemoteMigration              bool                `json:"allow_remote_migration"`
+	DatabaseDriver                    string              `json:"database_driver"`
+	DatabaseLabel                     string              `json:"database_label"`
+	CacheDriver                       string              `json:"cache_driver"`
+	CacheLabel                        string              `json:"cache_label"`
+	ExpiredCleaned                    int                 `json:"expired_cleaned,omitempty"`
+	ModelMapping                      string              `json:"model_mapping"`
+	CodexModelMapping                 string              `json:"codex_model_mapping"`
 	CodexPlanModelAllowlists          map[string][]string `json:"codex_plan_model_allowlists"`
-	PayloadRules                      string   `json:"payload_rules"`
-	ReasoningEffortModels             string   `json:"reasoning_effort_models"`
-	ResinURL                          string   `json:"resin_url"`
-	ResinPlatformName                 string   `json:"resin_platform_name"`
+	CodexModelAutoSyncMode            string              `json:"codex_model_auto_sync_mode"`
+	PayloadRules                      string              `json:"payload_rules"`
+	ReasoningEffortModels             string              `json:"reasoning_effort_models"`
+	ResinURL                          string              `json:"resin_url"`
+	ResinPlatformName                 string              `json:"resin_platform_name"`
 	// CodexEgress 是后端权威的"Codex 渠道当前由谁承担出站"摘要:Resin 启用时代理池与
 	// proxy_url 对 Codex 不生效,界面据此标注,避免三套配置并存看不出谁在生效(issue #679)。
 	CodexEgress                        proxy.CodexEgressSummary         `json:"codex_egress"`
@@ -8585,166 +8578,167 @@ type settingsResponse struct {
 type rawJSON = json.RawMessage
 
 type updateSettingsReq struct {
-	SiteName                            *string   `json:"site_name"`
-	SiteLogo                            *string   `json:"site_logo"`
-	BackgroundImage                     *string   `json:"background_image"`
-	BackgroundOpacity                   *int      `json:"background_opacity"`
-	BackgroundBlur                      *int      `json:"background_blur"`
-	BackgroundGlassOpacity              *int      `json:"background_glass_opacity"`
-	BackgroundGlassBlur                 *int      `json:"background_glass_blur"`
-	MaxConcurrency                      *int      `json:"max_concurrency"`
-	GlobalRPM                           *int      `json:"global_rpm"`
-	TestModel                           *string   `json:"test_model"`
-	CodexImagesMainModel                *string   `json:"codex_images_main_model"`
-	TestContent                         *string   `json:"test_content"`
-	TestConcurrency                     *int      `json:"test_concurrency"`
-	BackgroundRefreshIntervalMinutes    *int      `json:"background_refresh_interval_minutes"`
-	UsageProbeMaxAgeMinutes             *int      `json:"usage_probe_max_age_minutes"`
-	UsageProbeConcurrency               *int      `json:"usage_probe_concurrency"`
-	UsageProbeResponsesFallbackEnabled  *bool     `json:"usage_probe_responses_fallback_enabled"`
-	RecoveryProbeIntervalMinutes        *int      `json:"recovery_probe_interval_minutes"`
-	LazyMode                            *bool     `json:"lazy_mode"`
-	CodexOAuthKeepaliveEnabled          *bool     `json:"codex_oauth_keepalive_enabled"`
-	ProxyURL                            *string   `json:"proxy_url"`
-	PgMaxConns                          *int      `json:"pg_max_conns"`
-	RedisPoolSize                       *int      `json:"redis_pool_size"`
-	AutoCleanUnauthorized               *bool     `json:"auto_clean_unauthorized"`
-	AutoCleanRateLimited                *bool     `json:"auto_clean_rate_limited"`
-	AdminSecret                         *string   `json:"admin_secret"`
-	AutoCleanFullUsage                  *bool     `json:"auto_clean_full_usage"`
-	AutoCleanError                      *bool     `json:"auto_clean_error"`
-	AutoCleanExpired                    *bool     `json:"auto_clean_expired"`
-	AutoResetCreditsEnabled             *bool     `json:"auto_reset_credits_enabled"`
-	AutoResetCreditsOnExhaustionEnabled *bool     `json:"auto_reset_credits_on_exhaustion_enabled"`
-	AutoResetCreditsBeforeExpiryMin     *int      `json:"auto_reset_credits_before_expiry_min"`
-	AutoActivate5hWindowEnabled         *bool     `json:"auto_activate_5h_window_enabled"`
-	ProxyPoolEnabled                    *bool     `json:"proxy_pool_enabled"`
-	FastSchedulerEnabled                *bool     `json:"fast_scheduler_enabled"`
-	SchedulerEngine                     *string   `json:"scheduler_engine"`
-	CodexForceWebsocket                 *bool     `json:"codex_force_websocket"`
-	CodexRequestCompression             *bool     `json:"codex_request_compression"`
-	CodexWSWeakNetworkMode              *bool     `json:"codex_ws_weak_network_mode"`
-	CodexWSKeepaliveEnabled             *bool     `json:"codex_ws_keepalive_enabled"`
-	CodexWSKeepaliveIntervalSec         *int      `json:"codex_ws_keepalive_interval_sec"`
-	CodexWSHideUpstreamErrors           *bool     `json:"codex_ws_hide_upstream_errors"`
-	CodexWSSilentRetryEnabled           *bool     `json:"codex_ws_silent_retry_enabled"`
-	CodexWSSilentMaxRetries             *int      `json:"codex_ws_silent_max_retries"`
-	CodexWSSizeRouterEnabled            *bool     `json:"codex_ws_size_router_enabled"`
-	CodexWSBusyAcquireMaxWaitSec        *int      `json:"codex_ws_busy_acquire_max_wait_sec"`
-	CodexWSBusyOverflowEnabled          *bool     `json:"codex_ws_busy_overflow_enabled"`
-	CodexWSBusyPatienceSec              *int      `json:"codex_ws_busy_patience_sec"`
-	CodexWSStatelessSlots               *int      `json:"codex_ws_stateless_slots"`
-	CodexWSDownstreamKeepaliveSlots     *int      `json:"codex_ws_downstream_keepalive_slots"`
-	GithubToken                         *string   `json:"github_token"`
-	GithubProxyURL                      *string   `json:"github_proxy_url"`
-	CodexOverloadPauseEnabled           *bool     `json:"codex_overload_pause_enabled"`
-	CodexOverloadThresholdPercent       *int      `json:"codex_overload_threshold_percent"`
-	CodexOverloadPauseMinutes           *int      `json:"codex_overload_pause_minutes"`
-	CodexOverloadWindowMinutes          *int      `json:"codex_overload_window_minutes"`
-	OverflowAutoCompactEnabled          *bool     `json:"overflow_auto_compact_enabled"`
-	CompactViaResponsesEnabled          *bool     `json:"compact_via_responses_enabled"`
-	CodexPreflightSSEPassthroughEnabled *bool     `json:"codex_preflight_sse_passthrough_enabled"`
-	FirstTokenExcludesWsAcquire         *bool     `json:"first_token_excludes_ws_acquire"`
-	CodexContinueThinkingEnabled        *bool     `json:"codex_continue_thinking_enabled"`
-	CodexContinueMaxRounds              *int      `json:"codex_continue_max_rounds"`
-	UTLSShutdownTimeoutMinutes          *int      `json:"utls_shutdown_timeout_minutes"`
-	CodexCLIVersionSyncEnabled          *bool     `json:"codex_cli_version_sync_enabled"`
-	CodexCLIVersionSyncIntervalHours    *int      `json:"codex_cli_version_sync_interval_hours"`
-	SchedulerMode                       *string   `json:"scheduler_mode"`
-	AffinityMode                        *string   `json:"affinity_mode"`
-	SessionAffinitySpread               *bool     `json:"session_affinity_spread"`
-	SessionSlotBufferEnabled            *bool     `json:"session_slot_buffer_enabled"`
-	SessionSlotBufferSeconds            *int      `json:"session_slot_buffer_seconds"`
-	MaxRetries                          *int      `json:"max_retries"`
-	MaxRateLimitRetries                 *int      `json:"max_rate_limit_retries"`
-	RetryIntervalMS                     *int      `json:"retry_interval_ms"`
-	TransportRetryPolicy                *string   `json:"transport_retry_policy"`
-	ContinuousRetryEnabled              *bool     `json:"continuous_retry_enabled"`
-	ContinuousRetryCatchAll             *bool     `json:"continuous_retry_catch_all"`
-	ContinuousRetryCategories           *[]string `json:"continuous_retry_categories"`
-	ContinuousRetryStatusCodes          *[]int    `json:"continuous_retry_status_codes"`
-	ContinuousRetryErrorCodes           *[]string `json:"continuous_retry_error_codes"`
-	ContinuousRetryMaxDurationSeconds   *int      `json:"continuous_retry_max_duration_seconds"`
-	CodexFingerprintDefaultMode         *string   `json:"codex_fingerprint_default_mode"`
-	AllowRemoteMigration                *bool     `json:"allow_remote_migration"`
-	ModelMapping                        *string   `json:"model_mapping"`
-	CodexModelMapping                   *string   `json:"codex_model_mapping"`
+	SiteName                            *string         `json:"site_name"`
+	SiteLogo                            *string         `json:"site_logo"`
+	BackgroundImage                     *string         `json:"background_image"`
+	BackgroundOpacity                   *int            `json:"background_opacity"`
+	BackgroundBlur                      *int            `json:"background_blur"`
+	BackgroundGlassOpacity              *int            `json:"background_glass_opacity"`
+	BackgroundGlassBlur                 *int            `json:"background_glass_blur"`
+	MaxConcurrency                      *int            `json:"max_concurrency"`
+	GlobalRPM                           *int            `json:"global_rpm"`
+	TestModel                           *string         `json:"test_model"`
+	CodexImagesMainModel                *string         `json:"codex_images_main_model"`
+	TestContent                         *string         `json:"test_content"`
+	TestConcurrency                     *int            `json:"test_concurrency"`
+	BackgroundRefreshIntervalMinutes    *int            `json:"background_refresh_interval_minutes"`
+	UsageProbeMaxAgeMinutes             *int            `json:"usage_probe_max_age_minutes"`
+	UsageProbeConcurrency               *int            `json:"usage_probe_concurrency"`
+	UsageProbeResponsesFallbackEnabled  *bool           `json:"usage_probe_responses_fallback_enabled"`
+	RecoveryProbeIntervalMinutes        *int            `json:"recovery_probe_interval_minutes"`
+	LazyMode                            *bool           `json:"lazy_mode"`
+	CodexOAuthKeepaliveEnabled          *bool           `json:"codex_oauth_keepalive_enabled"`
+	ProxyURL                            *string         `json:"proxy_url"`
+	PgMaxConns                          *int            `json:"pg_max_conns"`
+	RedisPoolSize                       *int            `json:"redis_pool_size"`
+	AutoCleanUnauthorized               *bool           `json:"auto_clean_unauthorized"`
+	AutoCleanRateLimited                *bool           `json:"auto_clean_rate_limited"`
+	AdminSecret                         *string         `json:"admin_secret"`
+	AutoCleanFullUsage                  *bool           `json:"auto_clean_full_usage"`
+	AutoCleanError                      *bool           `json:"auto_clean_error"`
+	AutoCleanExpired                    *bool           `json:"auto_clean_expired"`
+	AutoResetCreditsEnabled             *bool           `json:"auto_reset_credits_enabled"`
+	AutoResetCreditsOnExhaustionEnabled *bool           `json:"auto_reset_credits_on_exhaustion_enabled"`
+	AutoResetCreditsBeforeExpiryMin     *int            `json:"auto_reset_credits_before_expiry_min"`
+	AutoActivate5hWindowEnabled         *bool           `json:"auto_activate_5h_window_enabled"`
+	ProxyPoolEnabled                    *bool           `json:"proxy_pool_enabled"`
+	FastSchedulerEnabled                *bool           `json:"fast_scheduler_enabled"`
+	SchedulerEngine                     *string         `json:"scheduler_engine"`
+	CodexForceWebsocket                 *bool           `json:"codex_force_websocket"`
+	CodexRequestCompression             *bool           `json:"codex_request_compression"`
+	CodexWSWeakNetworkMode              *bool           `json:"codex_ws_weak_network_mode"`
+	CodexWSKeepaliveEnabled             *bool           `json:"codex_ws_keepalive_enabled"`
+	CodexWSKeepaliveIntervalSec         *int            `json:"codex_ws_keepalive_interval_sec"`
+	CodexWSHideUpstreamErrors           *bool           `json:"codex_ws_hide_upstream_errors"`
+	CodexWSSilentRetryEnabled           *bool           `json:"codex_ws_silent_retry_enabled"`
+	CodexWSSilentMaxRetries             *int            `json:"codex_ws_silent_max_retries"`
+	CodexWSSizeRouterEnabled            *bool           `json:"codex_ws_size_router_enabled"`
+	CodexWSBusyAcquireMaxWaitSec        *int            `json:"codex_ws_busy_acquire_max_wait_sec"`
+	CodexWSBusyOverflowEnabled          *bool           `json:"codex_ws_busy_overflow_enabled"`
+	CodexWSBusyPatienceSec              *int            `json:"codex_ws_busy_patience_sec"`
+	CodexWSStatelessSlots               *int            `json:"codex_ws_stateless_slots"`
+	CodexWSDownstreamKeepaliveSlots     *int            `json:"codex_ws_downstream_keepalive_slots"`
+	GithubToken                         *string         `json:"github_token"`
+	GithubProxyURL                      *string         `json:"github_proxy_url"`
+	CodexOverloadPauseEnabled           *bool           `json:"codex_overload_pause_enabled"`
+	CodexOverloadThresholdPercent       *int            `json:"codex_overload_threshold_percent"`
+	CodexOverloadPauseMinutes           *int            `json:"codex_overload_pause_minutes"`
+	CodexOverloadWindowMinutes          *int            `json:"codex_overload_window_minutes"`
+	OverflowAutoCompactEnabled          *bool           `json:"overflow_auto_compact_enabled"`
+	CompactViaResponsesEnabled          *bool           `json:"compact_via_responses_enabled"`
+	CodexPreflightSSEPassthroughEnabled *bool           `json:"codex_preflight_sse_passthrough_enabled"`
+	FirstTokenExcludesWsAcquire         *bool           `json:"first_token_excludes_ws_acquire"`
+	CodexContinueThinkingEnabled        *bool           `json:"codex_continue_thinking_enabled"`
+	CodexContinueMaxRounds              *int            `json:"codex_continue_max_rounds"`
+	UTLSShutdownTimeoutMinutes          *int            `json:"utls_shutdown_timeout_minutes"`
+	CodexCLIVersionSyncEnabled          *bool           `json:"codex_cli_version_sync_enabled"`
+	CodexCLIVersionSyncIntervalHours    *int            `json:"codex_cli_version_sync_interval_hours"`
+	SchedulerMode                       *string         `json:"scheduler_mode"`
+	AffinityMode                        *string         `json:"affinity_mode"`
+	SessionAffinitySpread               *bool           `json:"session_affinity_spread"`
+	SessionSlotBufferEnabled            *bool           `json:"session_slot_buffer_enabled"`
+	SessionSlotBufferSeconds            *int            `json:"session_slot_buffer_seconds"`
+	MaxRetries                          *int            `json:"max_retries"`
+	MaxRateLimitRetries                 *int            `json:"max_rate_limit_retries"`
+	RetryIntervalMS                     *int            `json:"retry_interval_ms"`
+	TransportRetryPolicy                *string         `json:"transport_retry_policy"`
+	ContinuousRetryEnabled              *bool           `json:"continuous_retry_enabled"`
+	ContinuousRetryCatchAll             *bool           `json:"continuous_retry_catch_all"`
+	ContinuousRetryCategories           *[]string       `json:"continuous_retry_categories"`
+	ContinuousRetryStatusCodes          *[]int          `json:"continuous_retry_status_codes"`
+	ContinuousRetryErrorCodes           *[]string       `json:"continuous_retry_error_codes"`
+	ContinuousRetryMaxDurationSeconds   *int            `json:"continuous_retry_max_duration_seconds"`
+	CodexFingerprintDefaultMode         *string         `json:"codex_fingerprint_default_mode"`
+	AllowRemoteMigration                *bool           `json:"allow_remote_migration"`
+	ModelMapping                        *string         `json:"model_mapping"`
+	CodexModelMapping                   *string         `json:"codex_model_mapping"`
 	CodexPlanModelAllowlists            json.RawMessage `json:"codex_plan_model_allowlists"`
-	PayloadRules                        *string   `json:"payload_rules"`
-	ReasoningEffortModels               *string   `json:"reasoning_effort_models"`
-	ResinURL                            *string   `json:"resin_url"`
-	ResinPlatformName                   *string   `json:"resin_platform_name"`
-	PromptFilterEnabled                 *bool     `json:"prompt_filter_enabled"`
-	PromptFilterMode                    *string   `json:"prompt_filter_mode"`
-	PromptFilterThreshold               *int      `json:"prompt_filter_threshold"`
-	PromptFilterStrictThreshold         *int      `json:"prompt_filter_strict_threshold"`
-	PromptFilterStrictTerminalEnabled   *bool     `json:"prompt_filter_strict_terminal_enabled"`
-	PromptFilterAdvancedConfig          *string   `json:"prompt_filter_advanced_config"`
-	PromptFilterLogMatches              *bool     `json:"prompt_filter_log_matches"`
-	PromptFilterMaxTextLength           *int      `json:"prompt_filter_max_text_length"`
-	PromptFilterSensitiveWords          *string   `json:"prompt_filter_sensitive_words"`
-	PromptFilterCustomPatterns          *string   `json:"prompt_filter_custom_patterns"`
-	PromptFilterCustomPatternsExpected  *string   `json:"prompt_filter_custom_patterns_expected"`
-	PromptFilterDisabledPatterns        *string   `json:"prompt_filter_disabled_patterns"`
-	PromptFilterReviewEnabled           *bool     `json:"prompt_filter_review_enabled"`
-	PromptFilterReviewAPIKey            *string   `json:"prompt_filter_review_api_key"`
-	PromptFilterReviewBaseURL           *string   `json:"prompt_filter_review_base_url"`
-	PromptFilterReviewModel             *string   `json:"prompt_filter_review_model"`
-	PromptFilterReviewTimeoutSeconds    *int      `json:"prompt_filter_review_timeout_seconds"`
-	PromptFilterReviewFailClosed        *bool     `json:"prompt_filter_review_fail_closed"`
-	ClientCompatMode                    *string   `json:"client_compat_mode"`
-	CodexMinCLIVersion                  *string   `json:"codex_min_cli_version"`
-	CodexUserAgentConfig                *string   `json:"codex_user_agent_config"`
-	CodexTelemetryEnabled               *bool     `json:"codex_telemetry_enabled"`
-	CodexTelemetryTimingDebug           *bool     `json:"codex_telemetry_timing_debug"`
-	UsageLogMode                        *string   `json:"usage_log_mode"`
-	UsageLogBatchSize                   *int      `json:"usage_log_batch_size"`
-	UsageLogFlushIntervalSeconds        *int      `json:"usage_log_flush_interval_seconds"`
-	StreamFlushPolicy                   *string   `json:"stream_flush_policy"`
-	StreamFlushIntervalMS               *int      `json:"stream_flush_interval_ms"`
-	FirstTokenMode                      *string   `json:"first_token_mode"`
-	FirstTokenTimeoutSeconds            *int      `json:"first_token_timeout_seconds"`
-	BillingTierPolicy                   *string   `json:"billing_tier_policy"`
-	ModelsListReadMaxBytes              *int64    `json:"models_list_read_max_bytes"`
-	ShowFullUsageNumbers                *bool     `json:"show_full_usage_numbers"`
-	ShowUpstreamModelMismatch           *bool     `json:"show_upstream_model_mismatch"`
-	PublicKeyUsagePageEnabled           *bool     `json:"public_key_usage_page_enabled"`
-	PublicImageStudioPageEnabled        *bool     `json:"public_image_studio_page_enabled"`
-	PublicAccountPortalPageEnabled      *bool     `json:"public_account_portal_page_enabled"`
-	ImageStorageBackend                 *string   `json:"image_storage_backend"`
-	ImageS3Endpoint                     *string   `json:"image_s3_endpoint"`
-	ImageS3Region                       *string   `json:"image_s3_region"`
-	ImageS3Bucket                       *string   `json:"image_s3_bucket"`
-	ImageS3AccessKey                    *string   `json:"image_s3_access_key"`
-	ImageS3SecretKey                    *string   `json:"image_s3_secret_key"`
-	ImageS3Prefix                       *string   `json:"image_s3_prefix"`
-	ImageS3ForcePathStyle               *bool     `json:"image_s3_force_path_style"`
-	AutoPause5hThreshold                *float64  `json:"auto_pause_5h_threshold"`
-	AutoPause7dThreshold                *float64  `json:"auto_pause_7d_threshold"`
-	AutoPause5hGuardBandPercent         *float64  `json:"auto_pause_5h_guard_band_percent"`
-	AutoPause5hGuardConcurrency         *int      `json:"auto_pause_5h_guard_concurrency"`
-	SmartPacingEnabled                  *bool     `json:"smart_pacing_enabled"`
-	SmartPacingMinConcurrency           *int      `json:"smart_pacing_min_concurrency"`
-	SmartPacingWindows                  *string   `json:"smart_pacing_windows"`
-	IgnoreUsageLimitStatus              *bool     `json:"ignore_usage_limit_status"`
-	ResponseCacheLocalMaxBytes          *int64    `json:"response_cache_local_max_bytes"`
-	ResponseCacheLocalMaxEntryBytes     *int64    `json:"response_cache_local_max_entry_bytes"`
-	ResponseCacheReconstructMaxBytes    *int64    `json:"response_cache_reconstruct_max_bytes"`
-	ResponseCacheWritePolicy            *string   `json:"response_cache_write_policy"`
-	ResponseCacheConfigGeneration       rawJSON   `json:"response_cache_config_generation"`
-	RelayModelCooldownMode              *string   `json:"relay_model_cooldown_mode"`
-	RelayModelCooldownSeconds           *int      `json:"relay_model_cooldown_seconds"`
-	RelayModelCooldownBackoffEnabled    *bool     `json:"relay_model_cooldown_backoff_enabled"`
-	OAuthModelCooldownMode              *string   `json:"oauth_model_cooldown_mode"`
-	OAuthModelCooldownSeconds           *int      `json:"oauth_model_cooldown_seconds"`
-	OAuthModelCooldownBackoffEnabled    *bool     `json:"oauth_model_cooldown_backoff_enabled"`
-	OAuthUnsupportedCooldownSeconds     *int      `json:"oauth_unsupported_model_cooldown_seconds"`
-	OutputGuardEnabled                  *bool     `json:"output_guard_enabled"`
-	OutputGuardMaxToolArgumentBytes     *int64    `json:"output_guard_max_tool_argument_bytes"`
-	OutputGuardMaxToolArgumentDeltas    *int      `json:"output_guard_max_tool_argument_deltas"`
-	OutputGuardMaxChannelBytes          *int64    `json:"output_guard_max_channel_bytes"`
-	OutputGuardMaxRequestBytes          *int64    `json:"output_guard_max_request_bytes"`
-	OutputGuardConfigGeneration         rawJSON   `json:"output_guard_config_generation"`
+	CodexModelAutoSyncMode              *string         `json:"codex_model_auto_sync_mode"`
+	PayloadRules                        *string         `json:"payload_rules"`
+	ReasoningEffortModels               *string         `json:"reasoning_effort_models"`
+	ResinURL                            *string         `json:"resin_url"`
+	ResinPlatformName                   *string         `json:"resin_platform_name"`
+	PromptFilterEnabled                 *bool           `json:"prompt_filter_enabled"`
+	PromptFilterMode                    *string         `json:"prompt_filter_mode"`
+	PromptFilterThreshold               *int            `json:"prompt_filter_threshold"`
+	PromptFilterStrictThreshold         *int            `json:"prompt_filter_strict_threshold"`
+	PromptFilterStrictTerminalEnabled   *bool           `json:"prompt_filter_strict_terminal_enabled"`
+	PromptFilterAdvancedConfig          *string         `json:"prompt_filter_advanced_config"`
+	PromptFilterLogMatches              *bool           `json:"prompt_filter_log_matches"`
+	PromptFilterMaxTextLength           *int            `json:"prompt_filter_max_text_length"`
+	PromptFilterSensitiveWords          *string         `json:"prompt_filter_sensitive_words"`
+	PromptFilterCustomPatterns          *string         `json:"prompt_filter_custom_patterns"`
+	PromptFilterCustomPatternsExpected  *string         `json:"prompt_filter_custom_patterns_expected"`
+	PromptFilterDisabledPatterns        *string         `json:"prompt_filter_disabled_patterns"`
+	PromptFilterReviewEnabled           *bool           `json:"prompt_filter_review_enabled"`
+	PromptFilterReviewAPIKey            *string         `json:"prompt_filter_review_api_key"`
+	PromptFilterReviewBaseURL           *string         `json:"prompt_filter_review_base_url"`
+	PromptFilterReviewModel             *string         `json:"prompt_filter_review_model"`
+	PromptFilterReviewTimeoutSeconds    *int            `json:"prompt_filter_review_timeout_seconds"`
+	PromptFilterReviewFailClosed        *bool           `json:"prompt_filter_review_fail_closed"`
+	ClientCompatMode                    *string         `json:"client_compat_mode"`
+	CodexMinCLIVersion                  *string         `json:"codex_min_cli_version"`
+	CodexUserAgentConfig                *string         `json:"codex_user_agent_config"`
+	CodexTelemetryEnabled               *bool           `json:"codex_telemetry_enabled"`
+	CodexTelemetryTimingDebug           *bool           `json:"codex_telemetry_timing_debug"`
+	UsageLogMode                        *string         `json:"usage_log_mode"`
+	UsageLogBatchSize                   *int            `json:"usage_log_batch_size"`
+	UsageLogFlushIntervalSeconds        *int            `json:"usage_log_flush_interval_seconds"`
+	StreamFlushPolicy                   *string         `json:"stream_flush_policy"`
+	StreamFlushIntervalMS               *int            `json:"stream_flush_interval_ms"`
+	FirstTokenMode                      *string         `json:"first_token_mode"`
+	FirstTokenTimeoutSeconds            *int            `json:"first_token_timeout_seconds"`
+	BillingTierPolicy                   *string         `json:"billing_tier_policy"`
+	ModelsListReadMaxBytes              *int64          `json:"models_list_read_max_bytes"`
+	ShowFullUsageNumbers                *bool           `json:"show_full_usage_numbers"`
+	ShowUpstreamModelMismatch           *bool           `json:"show_upstream_model_mismatch"`
+	PublicKeyUsagePageEnabled           *bool           `json:"public_key_usage_page_enabled"`
+	PublicImageStudioPageEnabled        *bool           `json:"public_image_studio_page_enabled"`
+	PublicAccountPortalPageEnabled      *bool           `json:"public_account_portal_page_enabled"`
+	ImageStorageBackend                 *string         `json:"image_storage_backend"`
+	ImageS3Endpoint                     *string         `json:"image_s3_endpoint"`
+	ImageS3Region                       *string         `json:"image_s3_region"`
+	ImageS3Bucket                       *string         `json:"image_s3_bucket"`
+	ImageS3AccessKey                    *string         `json:"image_s3_access_key"`
+	ImageS3SecretKey                    *string         `json:"image_s3_secret_key"`
+	ImageS3Prefix                       *string         `json:"image_s3_prefix"`
+	ImageS3ForcePathStyle               *bool           `json:"image_s3_force_path_style"`
+	AutoPause5hThreshold                *float64        `json:"auto_pause_5h_threshold"`
+	AutoPause7dThreshold                *float64        `json:"auto_pause_7d_threshold"`
+	AutoPause5hGuardBandPercent         *float64        `json:"auto_pause_5h_guard_band_percent"`
+	AutoPause5hGuardConcurrency         *int            `json:"auto_pause_5h_guard_concurrency"`
+	SmartPacingEnabled                  *bool           `json:"smart_pacing_enabled"`
+	SmartPacingMinConcurrency           *int            `json:"smart_pacing_min_concurrency"`
+	SmartPacingWindows                  *string         `json:"smart_pacing_windows"`
+	IgnoreUsageLimitStatus              *bool           `json:"ignore_usage_limit_status"`
+	ResponseCacheLocalMaxBytes          *int64          `json:"response_cache_local_max_bytes"`
+	ResponseCacheLocalMaxEntryBytes     *int64          `json:"response_cache_local_max_entry_bytes"`
+	ResponseCacheReconstructMaxBytes    *int64          `json:"response_cache_reconstruct_max_bytes"`
+	ResponseCacheWritePolicy            *string         `json:"response_cache_write_policy"`
+	ResponseCacheConfigGeneration       rawJSON         `json:"response_cache_config_generation"`
+	RelayModelCooldownMode              *string         `json:"relay_model_cooldown_mode"`
+	RelayModelCooldownSeconds           *int            `json:"relay_model_cooldown_seconds"`
+	RelayModelCooldownBackoffEnabled    *bool           `json:"relay_model_cooldown_backoff_enabled"`
+	OAuthModelCooldownMode              *string         `json:"oauth_model_cooldown_mode"`
+	OAuthModelCooldownSeconds           *int            `json:"oauth_model_cooldown_seconds"`
+	OAuthModelCooldownBackoffEnabled    *bool           `json:"oauth_model_cooldown_backoff_enabled"`
+	OAuthUnsupportedCooldownSeconds     *int            `json:"oauth_unsupported_model_cooldown_seconds"`
+	OutputGuardEnabled                  *bool           `json:"output_guard_enabled"`
+	OutputGuardMaxToolArgumentBytes     *int64          `json:"output_guard_max_tool_argument_bytes"`
+	OutputGuardMaxToolArgumentDeltas    *int            `json:"output_guard_max_tool_argument_deltas"`
+	OutputGuardMaxChannelBytes          *int64          `json:"output_guard_max_channel_bytes"`
+	OutputGuardMaxRequestBytes          *int64          `json:"output_guard_max_request_bytes"`
+	OutputGuardConfigGeneration         rawJSON         `json:"output_guard_config_generation"`
 
 	BackgroundQuietHours *[]database.BackgroundQuietPeriod `json:"background_quiet_hours"`
 }
@@ -9428,6 +9422,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
 		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
@@ -9669,6 +9664,14 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		req.CodexImagesMainModel = &normalized
 	}
 	var codexPlanModelAllowlists map[string][]string
+	var codexModelAutoSyncMode string
+	if req.CodexModelAutoSyncMode != nil {
+		codexModelAutoSyncMode = strings.ToLower(strings.TrimSpace(*req.CodexModelAutoSyncMode))
+		if !auth.ValidCodexModelAutoSyncMode(codexModelAutoSyncMode) {
+			writeError(c, http.StatusBadRequest, "codex_model_auto_sync_mode must be off, free or all")
+			return
+		}
+	}
 	if req.CodexPlanModelAllowlists != nil {
 		rules, err := parseCodexPlanModelAllowlists(req.CodexPlanModelAllowlists)
 		if err != nil {
@@ -10930,6 +10933,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
 		CodexPlanModelAllowlists:            codexPlanModelAllowlists,
+		CodexModelAutoSyncMode:              codexModelAutoSyncMode,
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
@@ -11055,6 +11059,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		// settings 事务提交成功后立即热应用基础运行时上限与全局限流，
 		// 确保后续 UpdateContinuousRetryPolicy 等独立步骤即使失败，
 		// 已提交到数据库的并发/重试/RPM 配置在本实例内存中也保持一致。
+		if req.CodexModelAutoSyncMode != nil {
+			h.store.SetCodexModelAutoSyncMode(codexModelAutoSyncMode)
+		}
 		if codexPlanModelAllowlists != nil {
 			h.store.SetCodexPlanModelAllowlists(codexPlanModelAllowlists)
 		}
@@ -11347,6 +11354,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
 		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,

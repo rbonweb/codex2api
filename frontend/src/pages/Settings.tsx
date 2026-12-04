@@ -1901,6 +1901,7 @@ export default function Settings() {
     const normalized = {
       ...cacheNormalized,
       codex_plan_model_allowlists: cacheNormalized.codex_plan_model_allowlists ?? {},
+      codex_model_auto_sync_mode: cacheNormalized.codex_model_auto_sync_mode ?? 'off',
       codex_images_main_model: cacheNormalized.codex_images_main_model ?? '',
       codex_telemetry_enabled: cacheNormalized.codex_telemetry_enabled ?? false,
       codex_telemetry_timing_debug: cacheNormalized.codex_telemetry_timing_debug ?? false,
@@ -1958,6 +1959,7 @@ export default function Settings() {
     auto_activate_5h_window_enabled: false,
     codex_force_websocket: false,
     codex_plan_model_allowlists: {},
+    codex_model_auto_sync_mode: 'off',
     codex_telemetry_enabled: false,
     codex_telemetry_timing_debug: false,
     codex_request_compression: true,
@@ -2479,6 +2481,7 @@ export default function Settings() {
       delete payload.prompt_filter_custom_patterns
       // Plan rules have their own Save button. A full-form save must not replay a stale rule map.
       delete payload.codex_plan_model_allowlists
+      delete payload.codex_model_auto_sync_mode
       // 失控防护字段只走自动保存：整表单提交会把手动打开页面时读到的陈旧快照
       // 连同新 generation 一起上送，可能覆盖其他管理员刚改过、甚至刚关闭的 guard。
       const updated = await api.updateSettings(payload)
@@ -4317,6 +4320,16 @@ export default function Settings() {
                     disabled={!persistedSettings || savingSettings}
                     onSave={rules => autoSaveSettingsPatch({ codex_plan_model_allowlists: rules })}
                   />
+                </SettingsCard>
+                <SettingsCard title={t('settings.codexModelSync.title')} description={t('settings.codexModelSync.description')} icon={<RefreshCw className="size-4" />}>
+                  <SettingField label={t('settings.codexModelSync.scope')}>
+                    <Select
+                      aria-label={t('settings.codexModelSync.scope')}
+                      value={settingsForm.codex_model_auto_sync_mode}
+                      options={(['off', 'free', 'all'] as const).map(value => ({ value, label: t(`settings.codexModelSync.${value}`) }))}
+                      onValueChange={value => autoSaveStringField('codex_model_auto_sync_mode', value)}
+                    />
+                  </SettingField>
                 </SettingsCard>
                 <ModelRegistryOverview
                   items={visibleModelItems}

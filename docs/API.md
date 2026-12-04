@@ -1272,6 +1272,26 @@ How it works and what to expect:
 }
 ```
 
+#### POST /api/admin/accounts/codex/batch-models
+
+Sets the text model allowlist of Codex accounts in bulk. Provide either `ids` or `selector`. `ids` targets the listed accounts; `selector` targets every account the server matches with the current filter, across pages.
+
+The request below sets the same manual list on two accounts.
+
+```json
+{ "action": "set", "ids": [12, 34], "models": ["gpt-5.4"] }
+```
+
+The request below fetches the upstream list of every Free account one by one and saves it.
+
+```json
+{ "action": "sync", "selector": { "channel": "codex", "plan": "free" } }
+```
+
+`set` requires `models`; an empty array clears the account list and restores plan inheritance. `sync` can replace an existing manual list on the target accounts, and keeps the old list when the upstream call fails or returns an empty list. Add `?stream=true` to receive progress, per-account results and success/failure counts over SSE.
+
+A single account can fetch its list through `POST /api/admin/accounts/:id/models/sync-upstream`. For Codex accounts it returns `models` and `saved`; `saved: true` means the list was stored according to the automatic sync setting. After a non-empty list is saved explicitly with `PATCH /api/admin/accounts/:id/models`, its source is `manual` and later automatic sync keeps it. `models_source` in the account detail distinguishes `manual` from `upstream`; clearing the account list restores plan inheritance.
+
 #### POST /api/admin/accounts/batch-refresh-usage
 
 批量刷新当前运行池中所有支持 WHAM 的 Codex 账号用量，对应账号管理页
@@ -2230,6 +2250,7 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
   "continuous_retry_max_duration_seconds": 600,
   "codex_fingerprint_default_mode": "off",
   "codex_plan_model_allowlists": {},
+  "codex_model_auto_sync_mode": "off",
   "scheduler_mode": "round_robin",
   "allow_remote_migration": false,
   "database_driver": "postgres",
@@ -2276,6 +2297,8 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
 **响应:** 更新后的完整设置对象
 
 `codex_plan_model_allowlists` 是可选的完整套餐规则表。例如发送 `{"codex_plan_model_allowlists":{"free":["gpt-5.4"]}}` 后，支持模型留空的 Free 账号仅承接名单内的文本模型。提交时以整张表替换，移除某个套餐或将它的列表清空即可撤销该套餐规则。`{}` 作为字段值会清空所有套餐规则，省略字段会保留现有设置。详见 [Codex 套餐默认模型白名单](CONFIGURATION.md#codex-套餐默认模型白名单)。
+
+`codex_model_auto_sync_mode` controls which accounts automatically save the upstream model list on import or refresh. Supported values are `off` (default), `free` (only accounts identified as Free) and `all` (every eligible Codex account). Omit the field when updating other settings. Automatic sync keeps manual lists, while an explicit bulk sync replaces each account's list with the one it just fetched.
 
 `codex_fingerprint_default_mode`（`off`/`device`/`session`/`full`，默认 `off`）是新导入或新建 Codex 账号默认盖上的设备指纹收敛档位，只影响之后新加入的账号；已有账号档位不变，入库后仍可在账号级单独调整。非法取值返回 HTTP 400。
 
