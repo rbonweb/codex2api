@@ -1192,7 +1192,9 @@ func accountListItemMatches(item *accountListSnapshotItem, query accountPageQuer
 		return false
 	}
 	if query.Plan != "" && query.Plan != "all" {
-		if !strings.EqualFold(strings.TrimSpace(item.PlanType), query.Plan) {
+		plan := strings.TrimSpace(item.PlanType)
+		team5xMatch := channel == database.UpstreamChannelCodex && query.Plan == "team" && strings.EqualFold(plan, "self_serve_business_prolite")
+		if !strings.EqualFold(plan, query.Plan) && !team5xMatch {
 			return false
 		}
 	}
