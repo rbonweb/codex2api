@@ -8220,8 +8220,19 @@ func sqliteJSONSetKeySupported(key string) bool {
 	return true
 }
 
+func oauthAccountCredentialChanged(before, after map[string]interface{}) bool {
+	for _, key := range []string{"refresh_token", "access_token", "session_token", "id_token", "upstream_type", "account_id"} {
+		if strings.TrimSpace(credentialStringFromMap(before, key)) != strings.TrimSpace(credentialStringFromMap(after, key)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (db *DB) UpdateOAuthAccountCredentials(ctx context.Context, id int64, credentials map[string]interface{}, proxyURL string) error {
-	return db.updateOAuthAccountCredentials(ctx, id, credentials, proxyURL, nil)
+	return db.withSQLiteWriteLock(ctx, func() error {
+		return db.updateOAuthAccountCredentials(ctx, id, credentials, proxyURL, nil)
+	})
 }
 
 // UpdateScopedOAuthCredentials refuses to overwrite a changed authorization snapshot.
@@ -8264,7 +8275,8 @@ func (db *DB) updateOAuthAccountCredentials(ctx context.Context, id int64, crede
 			}
 		}
 	}
-	merged := mergeCredentialMaps(current, credentials)
+	merged := mergeCredentialMaps(cloneCredentialUpdates(current), credentials)
+	identityChanged := expected != nil || oauthAccountCredentialChanged(current, merged)
 	credJSON, err := json.Marshal(encryptSensitiveCredentials(merged))
 	if err != nil {
 		return fmt.Errorf("序列化 credentials 失败: %w", err)
@@ -8275,7 +8287,7 @@ func (db *DB) updateOAuthAccountCredentials(ctx context.Context, id int64, crede
 		credParam += "::jsonb"
 	}
 	generationUpdate := ""
-	if expected != nil {
+	if identityChanged {
 		generationUpdate = ", credential_generation = credential_generation + 1"
 	}
 	updateQuery := `UPDATE accounts SET credentials = ` + credParam + generationUpdate + `, proxy_url = $2, platform = 'openai', type = 'oauth', updated_at = CURRENT_TIMESTAMP WHERE id = $3`
