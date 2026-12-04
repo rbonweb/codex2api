@@ -1,18 +1,19 @@
 ---
-name: 'Manual release while GitHub Actions is blocked'
-description: 'GitHub blocks Actions on rbonweb/codex2api (dispatch 422 since ~2026-11-05); release by hand mirroring fork-release, docker-image and release workflows'
+name: 'Releases run on GitHub Actions again (manual recipe kept as fallback)'
+description: 'Owner re-enabled Actions on rbonweb/codex2api 2026-12-04; push to main or dispatch fork-release.yml releases; manual recipe only if Actions is blocked again'
 metadata:
   type: reference
-  modified: 2026-12-01
+  modified: 2026-12-04
 ---
 
-GitHub Actions on rbonweb/codex2api fails with 'Actions has been disabled for this repository' (HTTP 422 on dispatch), even though the repo's Actions permission reads enabled. Other rbonweb repos still run workflows. Last run here: 2026-11-05. v3.1.14 (2026-12-01) was released by hand.
+GitHub Actions was blocked on rbonweb/codex2api from about 2026-11-05 until the owner re-enabled it on 2026-12-04. v3.1.14 and v3.1.15 were released by hand. v3.1.16 was released by the workflows again: dispatch fork-release.yml, which tags the version and starts Build Docker Image and Release.
 
-Manual release recipe:
-- Version: next patch after the higher of the newest fork vX.Y.Z tag on origin and the newest CHANGELOG.md version.
-- Push an annotated tag 'codex2api vX.Y.Z' at the main merge commit.
-- buildx per platform (linux/amd64 under QEMU on an arm64 Mac is fine) with BUILD_VERSION=vX.Y.Z, push by digest, then imagetools create the tags X.Y.Z, X.Y, vX.Y.Z and latest on ghcr.io/rbonweb/codex2api. gh needs the write:packages scope.
-- Build binaries in golang (go.mod's version) plus node:22 for the frontend, with -buildvcs=false inside containers. Each archive holds the binary, README.md and .env.example, plus SHA256SUMS.txt. Publish with gh release create --verify-tag --generate-notes.
-- Verify: /health returns build_version.
+Normal path: a push to main, or `gh workflow run fork-release.yml -R rbonweb/codex2api --ref main`. Pushes are ignored when they only touch docs/** or **/*.md.
 
-The app is not deployed on Render (owner, 2026-12-01), so skip the Render deploy hook. Related: [[project-owner-decisions-logs-replay]].
+Fallback, only if Actions is blocked again:
+- Version: next patch after the higher of the newest fork tag and the newest CHANGELOG.md version.
+- Push an annotated tag 'codex2api vX.Y.Z'.
+- buildx per platform with BUILD_VERSION=vX.Y.Z, then imagetools create the tags X.Y.Z, X.Y, vX.Y.Z and latest on ghcr.io/rbonweb/codex2api. gh needs the write:packages scope.
+- Build binaries in golang plus node:22 containers with -buildvcs=false, then gh release create --verify-tag --generate-notes.
+- Verify that /health returns build_version.
+- Build on a remote build server, not the owner's Mac.
