@@ -3445,7 +3445,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	capacityShedRetries := map[int64]int{}
 	dispatchPolicy := dispatchPolicyForModel(effectiveModel)
 	// native remote compaction 的候选池不沿用请求渠道，只带调度策略。
-	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy}
+	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy, Model: strings.TrimSpace(effectiveModel)}
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	for attempt := 0; ; attempt++ {
@@ -4736,7 +4736,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	invalidEncryptedContentRetried := false
 
 	dispatchPolicy := dispatchPolicyForModel(effectiveModel)
-	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy}
+	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy, Model: strings.TrimSpace(effectiveModel)}
 	for attempt := 0; ; attempt++ {
 		var account *auth.Account
 		var stickyProxyURL string
@@ -5369,7 +5369,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 
 	capacityShedRetries := map[int64]int{}
 	dispatchPolicy := dispatchPolicyForModel(effectiveModel)
-	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy}
+	selectionOpts := auth.SelectionOptions{Policy: dispatchPolicy, Model: strings.TrimSpace(effectiveModel)}
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	for attempt := 0; ; attempt++ {
@@ -7421,7 +7421,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 	// historical global list only for direct/internal calls that bypass the
 	// middleware (including older embedders); a real key always gets an
 	// isolated, read-only account snapshot.
-	if row := apiKeyRowFromContext(c); row != nil {
+	if row := h.modelDiscoveryKey(c); row != nil {
 		api.SendList(c, "list", h.scopedModels(ctx, row))
 		return
 	}

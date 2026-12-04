@@ -548,6 +548,26 @@ func selectionFilterWithContext(ctx context.Context, filter auth.AccountFilter) 
 	}
 }
 
+// Only skip the capacity wait when every account in this key's scope has a
+// static Codex text-model mismatch. An authorized but busy account may still
+// wake the queue.
+func (h *Handler) codexPlanExcludesPool(apiKeyID int64, opts auth.SelectionOptions) bool {
+	if !h.store.HasCodexPlanModelRules() || opts.Model == "" || isImageModelInfo(ModelInfo{ID: opts.Model}) {
+		return false
+	}
+	excluded := false
+	for _, account := range h.store.Accounts() {
+		if account == nil || !account.AllowsAPIKey(apiKeyID) || !h.store.APIKeyAllowsAccount(apiKeyID, account) {
+			continue
+		}
+		if account.SupportsCodexModel(opts.Model) {
+			return false
+		}
+		excluded = true
+	}
+	return excluded
+}
+
 // nextRetryAccountWithGuard 是重试选号的底层实现：先在 accountSelectionTimeout 预算内
 // 做一次同步选号（过滤器同时受该预算约束），失败后触发调度状态对账并排队等待。阻塞者
 // 只剩本次请求自身的软 / 暂态排除项时跳过等待直接重置，硬排除、账号冷却与过滤器始终
@@ -586,6 +606,9 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 		}
 		if ctx.Err() != nil {
 			return nil, "", auth.SessionAffinityGuard{}, ctx.Err()
+		}
+		if h.codexPlanExcludesPool(apiKeyID, opts) {
+			return nil, "", auth.SessionAffinityGuard{}, nil
 		}
 		h.store.TriggerDispatchStateReconcileAsync()
 		// When this request's own soft/transient exclusions are all that stand

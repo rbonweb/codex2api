@@ -242,6 +242,12 @@ API Key 启用多个 RPM/RPD/费用/Token 窗口时，Redis 会通过一次 `MGE
 
 系统设置存储在数据库的 `SystemSettings` 表中，可通过管理后台 `/admin/settings` 实时修改。
 
+### Default model allowlists per Codex plan
+
+Under System settings, Codex, Models you can set the text models that may be scheduled per plan. Model IDs match by full name, ignoring case. The plan name is the account `plan_type`; for example `pro`, `prolite` and `promax` can be configured separately.
+
+An account's own "Supported models" list takes priority; when it is empty the account inherits the list of its current plan. A plan that is not recognized yet, or has no rule, keeps the existing scheduling behavior. After the plan rules are saved they apply to existing and newly added accounts, and follow an account when its plan is upgraded or downgraded. The client model list shows the models of the accounts available to that key; authentication, model limits and the separate image capability keep working as before.
+
 ### Default country code for Codex Responses requests
 
 By default Codex forwards the top-level `request_country` as the client sent it. If a deployment needs to set a country for requests that omit the field, add a rule to the `default` array under Admin console "Request body rewrite" (JSON). The example below is complete for the case where no rules exist yet; if rules already exist, only append the entry to the array.

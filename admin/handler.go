@@ -3876,8 +3876,8 @@ type updateAccountModelsRequest struct {
 }
 
 // UpdateAccountModels 设置 OAuth 账号的支持模型白名单。
-// 空数组 = 清空白名单，放行全部模型；
-// 非空时调度器只会把白名单内模型的请求派给该账号。
+// A non-empty list dispatches only the listed models to the account.
+// An empty array clears the account's own allowlist, after which the account inherits any configured plan rule.
 func (h *Handler) UpdateAccountModels(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -8498,6 +8498,7 @@ type settingsResponse struct {
 	ExpiredCleaned                    int      `json:"expired_cleaned,omitempty"`
 	ModelMapping                      string   `json:"model_mapping"`
 	CodexModelMapping                 string   `json:"codex_model_mapping"`
+	CodexPlanModelAllowlists          map[string][]string `json:"codex_plan_model_allowlists"`
 	PayloadRules                      string   `json:"payload_rules"`
 	ReasoningEffortModels             string   `json:"reasoning_effort_models"`
 	ResinURL                          string   `json:"resin_url"`
@@ -8668,6 +8669,7 @@ type updateSettingsReq struct {
 	AllowRemoteMigration                *bool     `json:"allow_remote_migration"`
 	ModelMapping                        *string   `json:"model_mapping"`
 	CodexModelMapping                   *string   `json:"codex_model_mapping"`
+	CodexPlanModelAllowlists            json.RawMessage `json:"codex_plan_model_allowlists"`
 	PayloadRules                        *string   `json:"payload_rules"`
 	ReasoningEffortModels               *string   `json:"reasoning_effort_models"`
 	ResinURL                            *string   `json:"resin_url"`
@@ -9425,6 +9427,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CacheLabel:                          h.cacheLabel,
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
@@ -9594,6 +9597,44 @@ func (h *Handler) updatePromptFilterCustomPatterns(c *gin.Context, patterns []pr
 	h.GetSettings(c)
 }
 
+// parseCodexPlanModelAllowlists decodes a complete replacement. Plan keys mirror
+// the raw account plan filter, including distinct pro, prolite and promax tiers.
+func parseCodexPlanModelAllowlists(raw json.RawMessage) (map[string][]string, error) {
+	var rules map[string][]string
+	if err := json.Unmarshal(raw, &rules); err != nil || rules == nil {
+		return nil, fmt.Errorf("codex_plan_model_allowlists must be a JSON object mapping plans to model lists")
+	}
+	normalized := make(map[string][]string, len(rules))
+	seen := make(map[string]bool, len(rules))
+	for name, models := range rules {
+		plan := strings.ToLower(strings.TrimSpace(name))
+		if plan == "" || security.ValidateModelName(plan) != nil {
+			return nil, fmt.Errorf("invalid plan identifier: %q", name)
+		}
+		if seen[plan] {
+			return nil, fmt.Errorf("duplicate plan identifier: %s", plan)
+		}
+		seen[plan] = true
+		if models == nil {
+			return nil, fmt.Errorf("the model list of plan %s must be an array", plan)
+		}
+		for _, model := range models {
+			model = strings.TrimSpace(model)
+			if model == "" || security.ValidateModelName(model) != nil {
+				return nil, fmt.Errorf("invalid model name for plan %s: %q", plan, model)
+			}
+		}
+		models = auth.NormalizeAccountModels(models)
+		if len(models) > 200 {
+			return nil, fmt.Errorf("a plan can list at most 200 models")
+		}
+		if len(models) > 0 {
+			normalized[plan] = models
+		}
+	}
+	return normalized, nil
+}
+
 // UpdateSettings 更新系统设置（实时生效）
 func (h *Handler) UpdateSettings(c *gin.Context) {
 	var req updateSettingsReq
@@ -9626,6 +9667,15 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		req.CodexImagesMainModel = &normalized
+	}
+	var codexPlanModelAllowlists map[string][]string
+	if req.CodexPlanModelAllowlists != nil {
+		rules, err := parseCodexPlanModelAllowlists(req.CodexPlanModelAllowlists)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		codexPlanModelAllowlists = rules
 	}
 	modelCooldownUpdateRequested := req.RelayModelCooldownMode != nil ||
 		req.RelayModelCooldownSeconds != nil ||
@@ -10879,6 +10929,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		AllowRemoteMigration:                h.store.GetAllowRemoteMigration() && hasAdminSecret,
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		CodexPlanModelAllowlists:            codexPlanModelAllowlists,
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
@@ -11004,6 +11055,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		// settings 事务提交成功后立即热应用基础运行时上限与全局限流，
 		// 确保后续 UpdateContinuousRetryPolicy 等独立步骤即使失败，
 		// 已提交到数据库的并发/重试/RPM 配置在本实例内存中也保持一致。
+		if codexPlanModelAllowlists != nil {
+			h.store.SetCodexPlanModelAllowlists(codexPlanModelAllowlists)
+		}
 		if maxConcurrencyChanged {
 			h.store.SetMaxConcurrency(maxConcurrencyToApply)
 			log.Printf("设置已更新: max_concurrency = %d", maxConcurrencyToApply)
@@ -11292,6 +11346,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ExpiredCleaned:                      expiredCleaned,
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,

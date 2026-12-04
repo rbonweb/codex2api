@@ -329,7 +329,7 @@ func (s *Store) applySchedulerOutboxEvent(ctx context.Context, event database.Sc
 		// admin request. Cross-instance engine/settings pickup is handled by the
 		// persisted scheduler-engine setting when that field is present; unknown
 		// settings events are safe no-ops for older schemas.
-		engineErr := s.reloadSchedulerEngineSetting(ctx)
+		engineErr := s.reloadSchedulerSettings(ctx)
 		// A settings change can alter dispatch rules, so wake local scheduler waiters to re-evaluate immediately.
 		if s != nil && s.db != nil {
 			s.notifySchedulerAvailability()
@@ -682,17 +682,16 @@ func (s *Store) reloadAccountGroupRoutingByID(ctx context.Context, groupID int64
 	return nil
 }
 
-// reloadSchedulerEngineSetting is completed by the persisted setting layer.
-// Keeping it as a method now makes settings events forward-compatible with a
-// rolling deployment where older replicas do not know the new column yet.
-func (s *Store) reloadSchedulerEngineSetting(ctx context.Context) error {
-	if strings.TrimSpace(os.Getenv("CODEX_SCHEDULER_ENGINE")) != "" {
-		return nil
-	}
-	settings, err := s.db.GetSystemSettings(ctx)
-	if err != nil || settings == nil {
+// reloadSchedulerSettings applies the scheduler engine and the Codex plan model
+// allowlists persisted on the system settings row.
+func (s *Store) reloadSchedulerSettings(ctx context.Context) error {
+	engine, rules, err := s.db.GetSchedulerRoutingSettings(ctx)
+	if err != nil || rules == nil {
 		return err
 	}
-	s.SetSchedulerEngine(settings.SchedulerEngine)
+	s.SetCodexPlanModelAllowlists(rules)
+	if strings.TrimSpace(os.Getenv("CODEX_SCHEDULER_ENGINE")) == "" {
+		s.SetSchedulerEngine(engine)
+	}
 	return nil
 }

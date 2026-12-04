@@ -6,6 +6,7 @@ import { formatBeijingTime } from '../utils/time'
 import DisplayTimezoneSelect from '../components/DisplayTimezoneSelect'
 import PageHeader from '../components/PageHeader'
 import CodexClientVersionsPanel from '../components/CodexClientVersionsPanel'
+import CodexPlanModelAllowlists from '../components/CodexPlanModelAllowlists'
 import BackgroundQuietHoursEditor from '../components/BackgroundQuietHoursEditor'
 import StateShell from '../components/StateShell'
 import { useDataLoader } from '../hooks/useDataLoader'
@@ -1899,6 +1900,7 @@ export default function Settings() {
     const cacheNormalized = normalizeResponseCacheSettings(settings)
     const normalized = {
       ...cacheNormalized,
+      codex_plan_model_allowlists: cacheNormalized.codex_plan_model_allowlists ?? {},
       codex_images_main_model: cacheNormalized.codex_images_main_model ?? '',
       codex_telemetry_enabled: cacheNormalized.codex_telemetry_enabled ?? false,
       codex_telemetry_timing_debug: cacheNormalized.codex_telemetry_timing_debug ?? false,
@@ -1955,6 +1957,7 @@ export default function Settings() {
     auto_reset_credits_before_expiry_min: 60,
     auto_activate_5h_window_enabled: false,
     codex_force_websocket: false,
+    codex_plan_model_allowlists: {},
     codex_telemetry_enabled: false,
     codex_telemetry_timing_debug: false,
     codex_request_compression: true,
@@ -2232,7 +2235,7 @@ export default function Settings() {
 
   const autoSaveSettingsPatch = useCallback(async (patch: Partial<SystemSettings>) => {
     const patchKeys = Object.keys(patch) as Array<keyof SystemSettings>
-    if (patchKeys.length === 0) return
+    if (patchKeys.length === 0) return true
 
     const previous = settingsFormRef.current
     const optimistic = commitSettingsForm({
@@ -2318,6 +2321,7 @@ export default function Settings() {
         : t('settings.autoSaved')
       showToast(autoSaveSuccessMessage, 'success', AUTO_SAVE_TOAST_MS)
       finishAutoSaveRequest('saved')
+      return true
     } catch (error) {
       const rollbackKeys = patchKeys.filter((key) => {
         const fieldKey = String(key)
@@ -2340,6 +2344,7 @@ export default function Settings() {
       const message = getErrorMessage(error)
       showToast(`${t('settings.autoSaveFailed')}: ${message}`, 'error')
       finishAutoSaveRequest('error')
+      return false
     }
   }, [commitSettingsForm, finishAutoSaveRequest, showToast, t])
 
@@ -2472,6 +2477,8 @@ export default function Settings() {
 	      const payload: Partial<SystemSettings> = omitOutputGuardFields(buildWritableSettingsPayload(normalized))
       // 自定义 Prompt 规则由规则页单独保存，避免普通设置提交覆盖并发发布结果。
       delete payload.prompt_filter_custom_patterns
+      // Plan rules have their own Save button. A full-form save must not replay a stale rule map.
+      delete payload.codex_plan_model_allowlists
       // 失控防护字段只走自动保存：整表单提交会把手动打开页面时读到的陈旧快照
       // 连同新 generation 一起上送，可能覆盖其他管理员刚改过、甚至刚关闭的 guard。
       const updated = await api.updateSettings(payload)
@@ -4304,6 +4311,13 @@ export default function Settings() {
               </SettingsSection>
 
               <SettingsSection id="settings-models" title={t('settings.nav.models')} description={t('settings.nav.modelsDesc')} icon={<Layers className="size-4" />}>
+                <SettingsCard title={t('settings.planModelRules.title')} description={t('settings.planModelRules.description')} icon={<Users className="size-4" />}>
+                  <CodexPlanModelAllowlists
+                    value={settingsForm.codex_plan_model_allowlists}
+                    disabled={!persistedSettings || savingSettings}
+                    onSave={rules => autoSaveSettingsPatch({ codex_plan_model_allowlists: rules })}
+                  />
+                </SettingsCard>
                 <ModelRegistryOverview
                   items={visibleModelItems}
                   lastSyncedLabel={modelsLastSyncedLabel}

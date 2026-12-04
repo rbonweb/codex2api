@@ -3898,6 +3898,20 @@
     }
   },
   "settings": {
+    "planModelRules": {
+      "title": "套餐默认模型白名单",
+      "description": "Codex 账号未设置「支持模型」时，使用其套餐的白名单。按完整模型 ID 匹配。没有规则的套餐沿用现有调度。",
+      "empty": "尚未设置套餐规则。",
+      "plan": "套餐标识（plan_type）",
+      "models": "允许的模型 ID",
+      "modelsHint": "每行一个，也可用逗号分隔",
+      "add": "添加套餐",
+      "invalidPlan": "请输入有效的套餐标识，例如 free 或 plus。",
+      "duplicate": "套餐 {{plan}} 重复，请合并为一条规则。",
+      "missingModels": "请为 {{plan}} 填写至少一个模型，或删除此规则以移除限制。",
+      "invalidModel": "{{plan}} 的模型 ID「{{model}}」无效。请填写完整模型 ID。",
+      "tooMany": "{{plan}} 最多可设置 200 个模型。"
+    },
     "quietHours": "巡检暂停时段（本地时间）",
     "quietHoursDesc": "每天在以下时段暂停自动 Token 刷新、用量探针、封禁恢复探测、定时连通性测试及官方用量同步。支持多个时段、跨午夜和重叠；包含开始，不包含结束。手动刷新、请求触发的鉴权修复和正常调用照常执行；已开始的任务允许完成。结束可填 24:00。",
     "quietHoursEmpty": "未设置暂停时段，全天按巡检间隔运行。",
