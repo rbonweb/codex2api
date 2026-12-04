@@ -17,6 +17,7 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,6 +30,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/cache"
@@ -11785,6 +11788,138 @@ type migrateReq struct {
 	AdminKey string `json:"admin_key"`
 }
 
+func parseMigrateRemoteURL(raw string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed == nil || parsed.Host == "" {
+		return nil, fmt.Errorf("url must be a complete https address")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return parsed, nil
+	case "http":
+		if isMigrateLoopbackHost(parsed.Hostname()) {
+			return parsed, nil
+		}
+		return nil, fmt.Errorf("plaintext http is only allowed for loopback addresses")
+	default:
+		return nil, fmt.Errorf("url must be a complete https address")
+	}
+}
+
+func isMigrateLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func migrateURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func isPureASCIIHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func migrateHostASCII(host string) (string, bool) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String(), true
+	}
+	if isPureASCIIHost(host) {
+		return host, true
+	}
+	ascii, err := idna.Lookup.ToASCII(host)
+	if err != nil || ascii == "" {
+		return "", false
+	}
+	return ascii, true
+}
+
+func sameMigrateHost(a, b string) bool {
+	left, okLeft := migrateHostASCII(a)
+	right, okRight := migrateHostASCII(b)
+	if !okLeft || !okRight {
+		return false
+	}
+	return strings.EqualFold(left, right)
+}
+
+func sameMigrateOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		sameMigrateHost(a.Hostname(), b.Hostname()) &&
+		migrateURLPort(a) == migrateURLPort(b)
+}
+
+func validateMigrateRedirectURL(next, original *url.URL) error {
+	if next == nil || original == nil {
+		return fmt.Errorf("refused invalid redirect")
+	}
+	if strings.EqualFold(original.Scheme, "https") && strings.EqualFold(next.Scheme, "http") {
+		return fmt.Errorf("refused to redirect from https to http")
+	}
+	if !sameMigrateOrigin(original, next) {
+		return fmt.Errorf("refused cross-origin redirect")
+	}
+	if strings.EqualFold(next.Scheme, "http") && !isMigrateLoopbackHost(next.Hostname()) {
+		return fmt.Errorf("plaintext http is only allowed for loopback addresses")
+	}
+	scheme := strings.ToLower(next.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("refused invalid redirect")
+	}
+	return nil
+}
+
+func migrateAccountsCheckRedirect(req *http.Request, via []*http.Request) error {
+	if req == nil || req.URL == nil {
+		return fmt.Errorf("refused invalid redirect")
+	}
+	if len(via) == 0 || via[0] == nil || via[0].URL == nil {
+		return fmt.Errorf("refused invalid redirect")
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return validateMigrateRedirectURL(req.URL, via[0].URL)
+}
+
+func newMigrateAccountsClient() *http.Client {
+	return &http.Client{
+		Timeout:       60 * time.Second,
+		CheckRedirect: migrateAccountsCheckRedirect,
+	}
+}
+
 // MigrateAccounts 从远程 codex2api 实例迁移健康账号（SSE 流式进度）
 func (h *Handler) MigrateAccounts(c *gin.Context) {
 	if !h.hasConfiguredAdminSecret(c.Request.Context()) {
@@ -11801,9 +11936,9 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "url 和 admin_key 是必填字段")
 		return
 	}
-	parsedURL, err := url.Parse(strings.TrimSpace(req.URL))
-	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-		writeError(c, http.StatusBadRequest, "url 必须是完整的 http/https 地址")
+	parsedURL, err := parseMigrateRemoteURL(req.URL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -11820,7 +11955,7 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 	}
 	httpReq.Header.Set("X-Admin-Key", req.AdminKey)
 
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(httpReq)
+	resp, err := newMigrateAccountsClient().Do(httpReq)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, "连接远程实例失败: "+err.Error())
 		return
