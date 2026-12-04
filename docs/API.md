@@ -277,9 +277,9 @@ When a request is forwarded to the Codex upstream, both the HTTP body and every 
 
 **端点:** `POST /v1/images/generations`
 
-**说明:** OpenAI Images 兼容入口。外部请求使用 `gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare`、`gpt-image-2.6-sunburst` 或 `gpt-image-2.6`（支持日期快照及 `-2k` / `-4k` 档位后缀），内部按 `CLIProxyAPI/` 与 `sub2api/` 的链路转换为 Codex `/responses`：主模型默认 `gpt-5.6-luna`（优先使用「系统设置 → Codex → 生图设置」中的文本模型，未配置时沿用环境变量 `CODEX_IMAGES_MAIN_MODEL`；被上游拒绝时按 `gpt-5.5` → `gpt-5.6-terra` → `gpt-5.6-sol` → `gpt-6-astra` 顺序换驱动重试），图像模型写入 `tools[0].model`。
+**Description:** OpenAI Images compatible endpoint. External requests use `gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` or `gpt-image-2.6` (dated snapshots and the `-2k` / `-4k` tier suffixes are supported). By default the request is converted to the Codex `/responses` flow along the `CLIProxyAPI/` and `sub2api/` path (the Responses bridge): the main model defaults to `gpt-5.6-luna` (the text model under System settings, Codex, Image generation is used first, then the environment variable `CODEX_IMAGES_MAIN_MODEL`; when the upstream rejects it the gateway retries with the drivers `gpt-5.5`, `gpt-5.6-terra`, `gpt-5.6-sol`, `gpt-6-astra` in that order), and the image model is written to `tools[0].model`. With `codex_images_native_enabled` on, synchronous requests use the native mode described below instead.
 
-The Codex requests that the Images endpoints and background image jobs build do not set `reasoning.effort`: the upstream picks its default, because an explicit effort is now rejected as an unsupported image complexity ("Complexity 'medium' is not supported for this image model."). `reasoning.summary`, encrypted reasoning metadata and the image tool's `quality` keep their meaning.
+In the default Responses bridge mode, the Codex requests that the Images endpoints and background image jobs build do not set `reasoning.effort`: the upstream picks its default, because an explicit effort is now rejected as an unsupported image complexity ("Complexity 'medium' is not supported for this image model."). `reasoning.summary`, encrypted reasoning metadata and the image tool's `quality` keep their meaning.
 
 Codex/GPT 图片生成与编辑在 `stream=false` 或省略 `stream` 时，只返回最终 JSON，不发送 HTTP `102 Processing` 或提前提交 HTTP 200；`stream=true` 仍使用原有 SSE 心跳。`DOWNSTREAM_HTTP_KEEPALIVE_INTERVAL` 不再为这两个入口的 Codex/GPT 非流式分支提供保活。客户端和反向代理仍需给完整生成时长足够的等待/空闲超时；需要异步调用时可使用下文的图片任务接口。
 
@@ -310,11 +310,20 @@ Images 入口的 2.5/2.6 token 计费区分文本输入、图片输入与各自�
 
 省略 `size` 或 `size: "auto"` 时行为不变。`-2k` / `-4k` 别名的超分照常执行，`upscale_fit` 同样生效。
 
+#### Native Codex image mode
+
+When an administrator turns on `codex_images_native_enabled` (System settings, Codex, Image generation), external GPT image generation and edits use the pool of official Codex OAuth accounts. The gateway sends an HTTP POST to `/backend-api/codex/images/generations` and `/backend-api/codex/images/edits` respectively. API key limits, budgets, concurrency limits and explicit model mapping still apply. Image Studio and queued jobs keep using the Responses bridge described above. The protocol follows the [Codex rust-v0.173.0 Images client](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/codex-api/src/endpoint/images.rs).
+
+- Generation accepts JSON. Edits accept JSON `images[].image_url`, or the multipart file fields `image` / `image[]`; uploaded files are converted to JSON image references in order. The original prompt and explicit parameters such as `quality`, `size` and `output_format` are forwarded upstream.
+- The synchronous response uses `data[].b64_json`. `stream=false` and `response_format=b64_json` may be omitted; the gateway handles these two parameters. Streaming, `partial_images`, `response_format=url`, masks, `file_id`, the gateway size aliases `-2k` / `-4k` and `upscale_fit` return HTTP 400 in this mode. To pick a size, use the base image model and set `size`.
+- The final upstream response keeps its status code, body, and the upstream `x-request-id` and `x-codex-imagegen-request-id`. With no eligible account the gateway returns 503; when the upstream does not support the request the caller receives its error. If the connection breaks and the outcome is unknown, the gateway ends the call instead of generating twice.
+- Usage details show the requested model, the image model actually sent and the image model reported by the upstream. The generic response field `model` is shown separately; when the upstream omits the dedicated image model field it is shown as "Unknown (unreported)", and when token usage is omitted only the observable image count is recorded. Bridge requests also record the text model that calls the image tool.
+
 #### 编辑图片
 
 **端点:** `POST /v1/images/edits`
 
-**说明:** 支持 JSON `images[].image_url` 和 multipart `image` / `image[]` 上传。`mask.image_url` 或 multipart `mask` 可用于遮罩编辑（遮罩仅 gpt-image 系列支持）。
+**说明:** 支持 JSON `images[].image_url` 和 multipart `image` / `image[]` 上传。`mask.image_url` 或 multipart `mask` 可用于遮罩编辑(only for the gpt-image models in bridge mode; masks are rejected in native mode).
 
 **JSON 请求示例:**
 

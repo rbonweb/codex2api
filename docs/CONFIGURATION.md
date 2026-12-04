@@ -279,7 +279,9 @@ After saving, requests that omit the field carry `"request_country": "JP"`. An e
 
 管理 API `PUT /api/admin/settings` 使用 `codex_images_main_model` 字段，空字符串表示「使用部署默认值」。优先级为：后台配置 → `CODEX_IMAGES_MAIN_MODEL` → 内置 `gpt-5.6-luna`。`GET /api/admin/settings` 同时返回只读的 `codex_images_default_main_model`，用于展示部署默认值。模型名称长度不超过 128 字节，不含空白或控制字符，不能填 `gpt-image-*` 图像模型。
 
-设置覆盖管理与公开生图工作台、`/v1/images/generations`、`/v1/images/edits`，以及顶层 `model` 填写图像模型的 `/v1/responses` 请求。原生 Responses 请求若显式填写文本 `model`，则继续使用该模型。图像模型由工作台或 API 请求选择；Images 链路在上游明确拒绝文本驱动时仍会按现有候选顺序重试。
+The text driver setting covers the admin and public image studios, `/v1/images/generations`, `/v1/images/edits`, and `/v1/responses` requests whose top-level `model` is an image model. A native Responses request that sets a text `model` explicitly keeps that model. The image model is chosen in the studio or the API request; the Images flow still retries in the existing candidate order when the upstream explicitly rejects the text driver.
+
+The "Use native Codex Images endpoints" switch on the same page only affects external synchronous GPT image generation and edits. Send `{"codex_images_native_enabled":true}` through the admin API to turn it on; new requests use it after saving, and `false` restores the default bridge. Native requests only select usable official OAuth accounts and go directly to the Codex image endpoints; the studio, queued jobs and the Responses endpoint keep their own flows. See [Native Codex image mode](API.md#native-codex-image-mode) for the supported formats.
 
 ### 模型列表读取上限
 
