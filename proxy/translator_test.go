@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -131,7 +132,6 @@ func TestTranslateRequestDropsMalformedToolCallHistoryAsPair(t *testing.T) {
 		t.Fatalf("valid parallel tool output was not preserved: %s", got)
 	}
 }
-
 
 func TestTranslateRequestRemainsCodexSafeWhenChatControlsPresent(t *testing.T) {
 	raw := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"temperature":0.25,"max_tokens":10,"stop":"END","tool_choice":"none"}`)
@@ -1537,7 +1537,6 @@ func TestPrepareResponsesBody_JSONObjectInjectsJSONHintWhenInputOmitsJSON(t *tes
 	}
 }
 
-
 func TestPrepareResponsesBody_DefaultsIncludeForResponses(t *testing.T) {
 	raw := []byte(`{
 		"model":"gpt-5.4",
@@ -2061,7 +2060,6 @@ func TestPrepareCompactResponsesBody_RemovesUnsupportedInjectedFields(t *testing
 	}
 }
 
-
 func TestPrepareCompactResponsesBody_RemovesClientSuppliedInclude(t *testing.T) {
 	raw := []byte(`{
 		"model":"gpt-5.4",
@@ -2153,7 +2151,6 @@ func TestPrepareResponsesBody_MovesCompactionTriggerToFinalInputItem(t *testing.
 		t.Fatalf("final input type = %q, want compaction_trigger; body=%s", gotType, got)
 	}
 }
-
 
 func TestPrepareResponsesBody_CachedHistoryStillKeepsCompactionTriggerFinal(t *testing.T) {
 	raw := []byte(`{
@@ -2467,7 +2464,6 @@ func TestPrepareResponsesBodyInfersFunctionToolChoiceTypeWhenMissing(t *testing.
 		t.Fatalf("tool_choice nested function object should be removed, got %s", got)
 	}
 }
-
 
 func TestPrepareResponsesBody_DefaultsNullMessageContent(t *testing.T) {
 	raw := []byte(`{
@@ -3790,6 +3786,55 @@ func TestPrepareResponsesBody_KeepsBareWebSearchToolUnchanged(t *testing.T) {
 
 	if toolType := gjson.GetBytes(got, "tools.0.type").String(); toolType != "web_search" {
 		t.Fatalf("expected tools.0.type=web_search, got %q; body=%s", toolType, got)
+	}
+}
+
+// Official Codex clients send external_web_access / indexed_web_access /
+// search_content_types by search mode; forwarding must keep them verbatim,
+// including explicit false (issue #968).
+var officialCodexWebSearchTools = []struct{ name, tool string }{
+	{"cached", `{"type":"web_search","external_web_access":false}`},
+	{"live", `{"type":"web_search","external_web_access":true}`},
+	{"indexed", `{"type":"web_search","external_web_access":true,"indexed_web_access":true}`},
+	{"text and image", `{"type":"web_search","external_web_access":true,"search_content_types":["text","image"],"search_context_size":"medium"}`},
+}
+
+func webSearchToolMatches(t *testing.T, gotRaw, wantRaw string) bool {
+	t.Helper()
+	var got, want any
+	if err := json.Unmarshal([]byte(gotRaw), &got); err != nil {
+		t.Fatalf("decode got tool: %v", err)
+	}
+	if err := json.Unmarshal([]byte(wantRaw), &want); err != nil {
+		t.Fatalf("decode want tool: %v", err)
+	}
+	return reflect.DeepEqual(got, want)
+}
+
+func TestPrepareResponsesBody_PreservesOfficialCodexWebSearchModes(t *testing.T) {
+	for _, tc := range officialCodexWebSearchTools {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"model":"gpt-5.5","input":"hi","tools":[` + tc.tool + `]}`)
+			got, _ := PrepareResponsesBody(raw)
+			if tool := gjson.GetBytes(got, "tools.0").Raw; !webSearchToolMatches(t, tool, tc.tool) {
+				t.Fatalf("web_search tool changed:\n got  %s\n want %s", tool, tc.tool)
+			}
+		})
+	}
+}
+
+func TestTranslateRequest_PreservesOfficialCodexWebSearchModes(t *testing.T) {
+	for _, tc := range officialCodexWebSearchTools {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"model":"gpt-5.5","messages":[{"role":"user","content":"hi"}],"tools":[` + tc.tool + `]}`)
+			got, err := TranslateRequest(raw)
+			if err != nil {
+				t.Fatalf("TranslateRequest returned error: %v", err)
+			}
+			if tool := gjson.GetBytes(got, "tools.0").Raw; !webSearchToolMatches(t, tool, tc.tool) {
+				t.Fatalf("web_search tool changed:\n got  %s\n want %s", tool, tc.tool)
+			}
+		})
 	}
 }
 

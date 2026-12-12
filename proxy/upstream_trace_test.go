@@ -2,10 +2,12 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
@@ -76,5 +78,71 @@ func TestUpstreamTraceAccountBoundRouteSnapshot(t *testing.T) {
 	populateUpstreamTrace(c, input)
 	if input.UpstreamProxyName != "direct/no_proxy" {
 		t.Fatalf("direct snapshot mislabeled: %s", input.UpstreamProxyName)
+	}
+}
+
+func TestUpstreamPhaseTimingRecordsHTTPPhases(t *testing.T) {
+	const headerDelay = 80 * time.Millisecond
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(headerDelay)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	attachUpstreamTrace(c, nil)
+	req, _ := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, server.URL, strings.NewReader(strings.Repeat("x", 256*1024)))
+	resp, err := doTracedUpstreamRequest(server.Client(), req, &auth.Account{DBID: 7}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	time.Sleep(30 * time.Millisecond)
+	noteUpstreamFirstToken(c)
+	firstMark := upstreamTraceFromContext(c.Request.Context()).current.phases.firstTokenMs
+	time.Sleep(10 * time.Millisecond)
+	noteUpstreamFirstToken(c) // recorded only once per round
+
+	input := &database.UsageLogInput{AccountID: 7}
+	populateUpstreamTrace(c, input)
+	if input.UpstreamConnectMs <= 0 || input.UpstreamSentMs < input.UpstreamConnectMs || input.UpstreamHeaderMs < input.UpstreamSentMs {
+		t.Fatalf("phases out of order: connect=%d sent=%d header=%d", input.UpstreamConnectMs, input.UpstreamSentMs, input.UpstreamHeaderMs)
+	}
+	if input.UpstreamHeaderMs-input.UpstreamSentMs < int(headerDelay.Milliseconds())-5 {
+		t.Fatalf("header wait not attributed: sent=%d header=%d", input.UpstreamSentMs, input.UpstreamHeaderMs)
+	}
+	if input.UpstreamFirstTokenMs != firstMark || input.UpstreamFirstTokenMs-input.UpstreamHeaderMs < 25 {
+		t.Fatalf("first token mark = %d (first note %d), header = %d", input.UpstreamFirstTokenMs, firstMark, input.UpstreamHeaderMs)
+	}
+	snapshot := &database.UsageLogInput{AccountID: 7}
+	snapshotUpstreamTrace(c.Request.Context()).apply(snapshot)
+	if snapshot.UpstreamHeaderMs != input.UpstreamHeaderMs || snapshot.UpstreamSentMs != input.UpstreamSentMs || snapshot.UpstreamFirstTokenMs != input.UpstreamFirstTokenMs {
+		t.Fatalf("snapshot phases = %+v, want %+v", snapshot, input)
+	}
+
+	// A new attempt (continuation round) must not inherit the previous round's marks,
+	// and without an HTTP origin the first token is not noted.
+	beginUpstreamTrace(c.Request.Context(), &auth.Account{DBID: 7}, "", false)
+	noteUpstreamFirstToken(c)
+	fresh := &database.UsageLogInput{AccountID: 7}
+	populateUpstreamTrace(c, fresh)
+	if fresh.UpstreamConnectMs != 0 || fresh.UpstreamSentMs != 0 || fresh.UpstreamHeaderMs != 0 || fresh.UpstreamFirstTokenMs != 0 {
+		t.Fatalf("new attempt inherited phases: %+v", fresh)
+	}
+
+	// A continuation round runs a new HTTP request with its own first-token mark.
+	req2, _ := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, server.URL, strings.NewReader("next round"))
+	resp2, err := doTracedUpstreamRequest(server.Client(), req2, &auth.Account{DBID: 7}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	time.Sleep(20 * time.Millisecond)
+	noteUpstreamFirstToken(c)
+	next := &database.UsageLogInput{AccountID: 7}
+	populateUpstreamTrace(c, next)
+	if next.UpstreamHeaderMs <= 0 || next.UpstreamFirstTokenMs-next.UpstreamHeaderMs < 15 {
+		t.Fatalf("continuation round phases: header=%d first=%d", next.UpstreamHeaderMs, next.UpstreamFirstTokenMs)
 	}
 }

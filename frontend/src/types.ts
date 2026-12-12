@@ -1371,6 +1371,7 @@ export interface SystemSettings {
   codex_overload_window_minutes: number
   codex_continue_thinking_enabled: boolean
   overflow_auto_compact_enabled: boolean
+  disable_chat_completions: boolean
   compact_via_responses_enabled: boolean
   codex_preflight_sse_passthrough_enabled: boolean
   codex_continue_max_rounds: number
@@ -2738,6 +2739,10 @@ export interface UsageLog {
   reasoning_tokens: number
   first_token_ms: number
   ws_acquire_ms?: number
+  upstream_connect_ms?: number
+  upstream_sent_ms?: number
+  upstream_header_ms?: number
+  upstream_first_token_ms?: number
   reasoning_effort: string
   inbound_endpoint: string
   upstream_endpoint: string
@@ -3007,6 +3012,8 @@ export interface APIKeyLimits {
   disable_image_generation?: boolean
   /** 图片工具策略：""/"allow" 放行、"strip" 剥离后继续文本请求、"block" 命中即 403。 */
   image_generation_policy?: "allow" | "strip" | "block"
+  /** /v1/chat/completions 端点策略："" 跟随全局设置、"allow" 显式允许、"block" 禁止（403）。 */
+  chat_completions_policy?: "allow" | "block"
   upstream_channel?: UpstreamChannel
   /** 允许该 Key 使用 ChatGPT Live（/v1/live）。新建自动/Codex 渠道 Key 默认开启。 */
   allow_live?: boolean

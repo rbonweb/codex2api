@@ -314,9 +314,12 @@ func ApplyCodexFingerprintHeaders(outbound http.Header, account *auth.Account, d
 	if !EvaluateEngineFingerprint(downstreamHeaders, nil, nil) {
 		return
 	}
-	// 只覆盖下游确实发过的标识头。实测真实 Codex CLI 只发 x-codex-window-id，
-	// 从不发 x-codex-installation-id（installation_id 只存在于 turn metadata JSON 里）：
-	// 无条件补发等于给请求添一个真实客户端不会有的头，与收敛目标相反。
+	// Only override identity headers the downstream actually sent. Codex 0.174 and earlier
+	// send only x-codex-window-id; installation_id lives in turn metadata and client_metadata.
+	// From 0.176, authenticated Responses requests to official endpoints also send
+	// x-codex-installation-id (openai/codex#65183). Adding it unconditionally would give old
+	// clients a header they never send. SyncCodexInstallationIDHeader aligns /responses and
+	// the WS handshake with the outbound body last.
 	overrideExistingHeader(outbound, downstreamHeaders, codexInstallationIDHeader, ids.installationID)
 	overrideExistingHeader(outbound, downstreamHeaders, codexWindowIDHeader, ids.windowID)
 	// x-codex-parent-thread-id 与 metadata 里的 parent_thread_id 必须报同一个值：

@@ -378,6 +378,9 @@ const (
 	codexBetaFeaturesHeader = "X-Codex-Beta-Features"
 	// CodexExcludeHeader lets the client control which fields the upstream omits from Responses output (such as tools,usage.attribution).
 	CodexExcludeHeader = "X-Codex-Exclude"
+	// CodexExcludeStreamFieldsHeader lets the client control which fields the upstream omits
+	// from Responses stream events (such as delta.sequence_number,reasoning.added.encrypted_content).
+	CodexExcludeStreamFieldsHeader = "X-Codex-Exclude-Stream-Fields"
 	// defaultCodexBetaFeatures 是默认安装的真实 Codex 发出的会话级特性协商值。
 	defaultCodexBetaFeatures = "remote_compaction_v2"
 )
@@ -388,17 +391,15 @@ var codexAllowedForwardHeaders = []string{
 	"X-Client-Request-Id",
 	"X-Codex-Beta-Features",
 	CodexExcludeHeader,
+	CodexExcludeStreamFieldsHeader,
 	codexResponsesLiteHeader,
 }
 
-// CodexExcludeHeaderValue reads the X-Codex-Exclude header value sent by the client:
-// an omitted or whitespace-only header returns an empty string; a single header is returned as is
-// (trimmed); several headers with the same name are joined with commas per RFC 9110.
-func CodexExcludeHeaderValue(headers http.Header) string {
+func codexCommaJoinedHeaderValue(headers http.Header, name string) string {
 	if headers == nil {
 		return ""
 	}
-	values := headers.Values(CodexExcludeHeader)
+	values := headers.Values(name)
 	if len(values) == 0 {
 		return ""
 	}
@@ -412,6 +413,23 @@ func CodexExcludeHeaderValue(headers http.Header) string {
 		}
 	}
 	return strings.Join(parts, ",")
+}
+
+// CodexExcludeHeaderValue reads the X-Codex-Exclude header value sent by the client:
+// an omitted or whitespace-only header returns an empty string; a single header is returned as is
+// (trimmed); several headers with the same name are joined with commas per RFC 9110.
+func CodexExcludeHeaderValue(headers http.Header) string {
+	return codexCommaJoinedHeaderValue(headers, CodexExcludeHeader)
+}
+
+// CodexExcludeStreamFieldsHeaderValue reads the X-Codex-Exclude-Stream-Fields header value
+// sent by the client, with the same trimming and comma-joining as CodexExcludeHeaderValue.
+func CodexExcludeStreamFieldsHeaderValue(headers http.Header) string {
+	return codexCommaJoinedHeaderValue(headers, CodexExcludeStreamFieldsHeader)
+}
+
+func codexClientInstallationID(requestBody []byte) string {
+	return strings.TrimSpace(gjson.GetBytes(requestBody, "client_metadata.x-codex-installation-id").String())
 }
 
 func codexResponsesLiteRequested(requestBody []byte, headers http.Header) bool {
@@ -761,6 +779,8 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	var pipelineFile *os.File
 	var routingHeaders http.Header
 	requestModel := strings.Clone(gjson.GetBytes(requestBody, "model").String())
+	// Align the installation header with the final outbound body; the image queue clears requestBody while waiting.
+	requestInstallationID := strings.Clone(codexClientInstallationID(requestBody))
 	if pipeline := pipelineFromContext(ctx); pipeline != nil {
 		var err error
 		pipelineFile, err = pipeline.spool(outboundBody)
@@ -796,6 +816,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		if err := applyCodexRequestHeaders(req, account, accessToken, cacheKey, apiKey, deviceCfg, headers); err != nil {
 			return nil, err
 		}
+		SyncCodexInstallationIDHeader(req.Header, headers, requestInstallationID)
 		// Content-Encoding 在通用头装配之后设置：真实客户端也是在编码完成时才补这个头
 		// （codex-rs/http-client/src/request.rs prepare_encoded_json），且账号自定义头
 		// 不该有能力声明一个与实际字节不符的编码。
@@ -1019,9 +1040,12 @@ func applyCodexAllowedForwardHeaders(req *http.Request, downstreamHeaders http.H
 	}
 	for _, name := range codexAllowedForwardHeaders {
 		var value string
-		if name == CodexExcludeHeader {
+		switch name {
+		case CodexExcludeHeader:
 			value = CodexExcludeHeaderValue(downstreamHeaders)
-		} else {
+		case CodexExcludeStreamFieldsHeader:
+			value = CodexExcludeStreamFieldsHeaderValue(downstreamHeaders)
+		default:
 			value = strings.TrimSpace(downstreamHeaders.Get(name))
 		}
 		if value != "" {

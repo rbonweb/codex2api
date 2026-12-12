@@ -157,6 +157,8 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		wsBody = jsonbody.DeletePath(wsBody, "client_metadata.x-codex-turn-state")
 	}
 	proxy.FinalizeCodexWebsocketHandshakeHeaders(headers, account)
+	// The handshake header and the response.create frame carry the same installation ID; the pool isolates by it.
+	proxy.SyncCodexInstallationIDHeader(headers, ginHeaders, proxy.CodexRequestInstallationID(wsBody))
 	// Record the attempted handshake UA immediately so failed handshakes are
 	// still auditable. A reused connection replaces this below with the UA that
 	// was actually sent when that connection was established.
@@ -420,6 +422,9 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 	}
 	if exclude := proxy.CodexExcludeHeaderValue(ginHeaders); exclude != "" {
 		headers.Set(proxy.CodexExcludeHeader, exclude)
+	}
+	if excludeStreamFields := proxy.CodexExcludeStreamFieldsHeaderValue(ginHeaders); excludeStreamFields != "" {
+		headers.Set(proxy.CodexExcludeStreamFieldsHeader, excludeStreamFields)
 	}
 	if headers.Get("X-Codex-Turn-State") == "" {
 		if state := strings.TrimSpace(gjson.GetBytes(wsBody, "client_metadata.x-codex-turn-state").String()); state != "" {

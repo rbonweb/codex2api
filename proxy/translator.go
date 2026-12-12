@@ -518,14 +518,21 @@ func moveTopLevelResponsesImageOptions(body map[string]any) bool {
 	return modified
 }
 
-// codexWebSearchAllowedFields 是 Codex 上游接受的 web_search 配置字段白名单。
-// 实测来源：直连 chatgpt.com/backend-api/codex/responses 用 gpt-5.4-mini 探测，
-// 这三个字段会被原样回显并生效；任何不在该集合的字段会触发
-// 400 unknown_parameter。
+// codexWebSearchAllowedFields is the web_search configuration field whitelist the Codex
+// upstream accepts. Source: direct probes against chatgpt.com/backend-api/codex/responses
+// (first three fields), plus every field the official Codex client sends
+// (ToolSpec::WebSearch): external_web_access (false=cached, true=live; read-only sandboxes
+// send false and dropping it lets the upstream default apply), indexed_web_access (sent
+// with external_web_access:true in indexed mode), and search_content_types (sent when the
+// model supports text and image search). Any field outside this set triggers
+// 400 unknown_parameter. Values, including explicit false, pass through unchanged.
 var codexWebSearchAllowedFields = map[string]struct{}{
-	"search_context_size": {},
-	"user_location":       {},
-	"filters":             {},
+	"search_context_size":  {},
+	"user_location":        {},
+	"filters":              {},
+	"external_web_access":  {},
+	"indexed_web_access":   {},
+	"search_content_types": {},
 }
 
 // normalizeResponsesWebSearchTools 把所有 OpenAI Responses 协议下的 web_search
