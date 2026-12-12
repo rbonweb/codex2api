@@ -16,12 +16,60 @@ Port only what applies to this fork: it is Codex (ChatGPT) only, English only, a
 
 | Field | Value |
 |---|---|
-| Upstream commit | `ca8f0f11` ("docs(changelog): v3.2.6", upstream `main` head when reviewed) |
-| Upstream commit date | 2026-12-03 01:50 UTC |
-| Reviewed on | 2026-12-04 |
+| Upstream commit | `cb0a3a86` (upstream `main` head when reviewed, v3.2.8) |
+| Upstream commit date | 2026-12-12 UTC |
+| Reviewed on | 2026-12-12 |
 | Fork point (first fork commit's upstream base) | `20e4b399` (upstream v3.1.3, 2026-11-04) |
 
 ## History
+
+### 2026-12-12: upstream `ca8f0f11..cb0a3a86` (v3.2.7 to v3.2.8)
+
+41 non-merge commits reviewed (10 ported: 3 taken, 7 adapted; 25 skipped; 6 deferred to the owner). The last reviewed commit is `cb0a3a86`. Owner rules kept: prompt replay stays declined, the fork's Codex-only, English-only scope applies, and the fork's own changes win where upstream touched the same code. Usage-log IP location features are skipped.
+
+| Upstream commit | Date (UTC) | Subject | Decision |
+|---|---|---|---|
+| `4cbb4521` | 2026-12-04 17:08 | feat(proxy): forward x-codex-exclude-stream-fields and isolate WS reuse (#948) | Adapted: `X-Codex-Exclude-Stream-Fields` forwarding ported (executor and wsrelay). The WS reuse isolation lives in `proxy/openai_responses_ws.go`, which the fork does not have, so it is not ported. |
+| `ac965b8f` | 2026-12-04 19:41 | feat(proxy): allow disabling /v1/chat/completions globally and per API key (#807) | Adapted: global switch and per-key `chat_completions_policy` ported to backend, Settings and API Keys UI. The Settings row has no channel filter (Codex-only). Locale keys added to en and zh; zh-TW not updated. |
+| `1ce3703e` | 2026-12-04 21:56 | feat(frontend): unify account detail and quick config into a single drawer | Skipped (visual redesign). |
+| `5e983cc0` | 2026-12-04 22:49 | feat(frontend): redesign account edit modals across all six channels | Skipped (visual redesign, multi-channel). |
+| `69c86b98` | 2026-12-04 23:09 | feat(frontend): redesign documentation page layout and UI polish | Skipped (visual redesign). |
+| `90e11bd5` | 2026-12-05 00:22 | feat(frontend): redesign intelligence check page layout and UX | Skipped (visual redesign). |
+| `8ccc4725` | 2026-12-05 02:19 | feat(frontend): complete i18n for monitor/intelligence pages and add lazy zh-TW/ja locales | Skipped (follows the redesign; fork's locale files kept). |
+| `7ebc4f1a` | 2026-12-05 02:19 | feat(frontend): add macOS and Windows logos to docs OS switcher | Skipped (follows the docs redesign). |
+| `9a8e056a` | 2026-12-05 02:30 | test(frontend): drop stale Escape after detail/quick-config drawer merge | Skipped (follows the drawer merge). |
+| `ccbf1ad2` | 2026-12-05 09:32 | docs(changelog): v3.2.7 | Skipped (upstream release notes). |
+| `749e4b2d` | 2026-12-05 11:13 | ci: skip checks for changelog and README updates | Taken (README path ignores in `pr-check.yml` and `security-scan.yml`). |
+| `1068e3e9` | 2026-12-05 13:00 | feat(kiro): 登录建号时补齐账号邮箱 | Skipped (Kiro). |
+| `e3b9eafb` | 2026-12-05 13:16 | fix(kiro): 修正邮箱补齐链路的四处遗漏 | Skipped (Kiro). |
+| `756af801` | 2026-12-05 13:26 | fix(kiro): 导入解析读取 idToken 以启用邮箱兜底 | Skipped (Kiro). |
+| `ba010aef` | 2026-12-05 16:39 | feat(proxy): add standard API identity mode for Responses accounts | Deferred to the owner. Depends on `proxy/openai_responses_ws.go`, which the fork removed. |
+| `f8ac583c` | 2026-12-05 16:50 | fix(proxy): key WebSocket identity scopes per process | Deferred to the owner (same file dependency as `ba010aef`). |
+| `c72c851c` | 2026-12-05 17:19 | fix(proxy): address API identity review findings | Deferred to the owner (same file dependency as `ba010aef`). |
+| `f4d5af79` | 2026-12-05 17:36 | fix(proxy): preserve active responses on expired sockets | Deferred to the owner (same file dependency as `ba010aef`). |
+| `45414011` | 2026-12-05 17:52 | fix(proxy): hand off parent sockets to waiting continuations | Deferred to the owner (same file dependency as `ba010aef`). |
+| `42a91f0e` | 2026-12-05 21:41 | feat(i18n): localize server messages and admin API responses | Skipped (fork is English-only). |
+| `f360f9ee` | 2026-12-06 07:19 | fix(i18n): address PR #964 review findings | Skipped (follows `42a91f0e`). |
+| `5e2ac4d7` | 2026-12-06 07:36 | feat(proxy): expose key-scoped reasoning levels in model discovery | Deferred to the owner. Uses grok helpers the fork does not have and changes `model_capabilities`. |
+| `a06caf9b` | 2026-12-06 19:44 | fix(proxy): fail over Claude credit-balance rejections | Skipped (Claude). |
+| `a030d54d` | 2026-12-06 20:04 | fix(proxy): address credit-balance failover review findings | Skipped (Claude). |
+| `9416f5dc` | 2026-12-07 00:56 | docs(changelog): v3.2.8 | Skipped (upstream release notes). |
+| `1ea9afc2` | 2026-12-07 01:26 | feat(proxy): align x-codex-installation-id with the outbound body | Adapted: installation-ID sync ported to `proxy/codex_installation_pins.go`, `proxy/executor.go` and `proxy/wsrelay/executor.go`. |
+| `95daeff8` | 2026-12-07 10:31 | fix(kiro): 账号判重增加邮箱维度，修复登录与导入产生重复账号 | Skipped (Kiro). |
+| `5138bf25` | 2026-12-07 11:35 | docs(kiro): 对齐判重邮箱维度的注释与文档 | Skipped (Kiro). |
+| `8b276b96` | 2026-12-07 20:22 | fix(proxy): keep official Codex web_search access fields | Taken (`external_web_access`, `indexed_web_access`, `search_content_types` added to the translator allow-list; comment translated). |
+| `f32bfa56` | 2026-12-07 20:49 | feat(usage): record upstream HTTP phase timing before first token | Adapted: connect, sent, header and first-token phases ported as one change with `74903dcc` and `acd2b8a4` (`proxy/upstream_phase_timing.go`, usage-log columns, UI tooltip, en and zh locale keys). zh-TW not updated. |
+| `74903dcc` | 2026-12-07 21:13 | fix(usage): measure post-header phase from the same origin and round | Adapted (part of the phase timing port above). |
+| `acd2b8a4` | 2026-12-07 21:32 | fix(usage): mark upstream first token per round and fix fixture cleanup | Adapted (part of the phase timing port above). |
+| `d304f14d` | 2026-12-09 08:40 | fix(antigravity): rewrite refused DSH sentence and stop rotating on request-level bare 429 | Skipped (Antigravity). |
+| `6934e215` | 2026-12-09 09:09 | fix(antigravity): address review on #974 | Skipped (Antigravity). |
+| `c593d7d7` | 2026-12-09 11:18 | fix(relay): stable prompt_cache_key for Chat Completions on OpenAI Responses relays | Skipped (relay accounts). |
+| `2d3440bd` | 2026-12-09 22:00 | fix(relay): stable prompt_cache_key for Messages on OpenAI Responses relays | Skipped (relay accounts). |
+| `a0591053` | 2026-12-10 18:41 | no-openspecfeat: show offline IP locations in usage logs | Skipped (usage-log feature). |
+| `73f942fe` | 2026-12-10 19:15 | no-openspecfix: filter reserved IP locations and ship licenses | Skipped (usage-log feature). |
+| `a05caadd` | 2026-12-11 07:24 | refactor(usage): download IP location data in-app instead of embedding it | Skipped (usage-log feature). |
+| `f673d80d` | 2026-12-11 07:32 | fix(security): bump Go to 1.26.12 and golang.org/x/net to v0.64.0 | Taken (Go 1.26.12 and module bumps; the Dockerfile keeps the fork's alpine base tag). |
+| `ecc9133f` | 2026-12-12 11:47 | fix(config): reject non-canonical account IDs in installation pins | Adapted: canonical account ID check added to installation pin parsing, with the fork's tests. |
 
 ### 2026-12-04: upstream `8ecd1860..ca8f0f11` (v3.2.0 to v3.2.6)
 

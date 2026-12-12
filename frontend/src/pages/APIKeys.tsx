@@ -143,6 +143,7 @@ interface LimitsFormState {
   tokenLimitDaily: string;
   tokenLimitDailyUnit: TokenLimitUnit;
   imageGenerationPolicy: ImageGenerationPolicy;
+  chatCompletionsPolicy: ChatCompletionsPolicy;
   allowLive: boolean;
   externalScheduler: boolean;
   upstreamChannel: UpstreamChannel;
@@ -151,6 +152,7 @@ interface LimitsFormState {
 }
 
 type ImageGenerationPolicy = "allow" | "strip" | "block";
+type ChatCompletionsPolicy = "inherit" | "allow" | "block";
 type UpstreamChannel = "auto" | "codex";
 
 // ScopeLimitFormState 是「该 Key × 某分组/账号」预算的一行表单（issue #439）。
@@ -244,6 +246,7 @@ const emptyLimitsForm: LimitsFormState = {
   tokenLimit30d: "",
   tokenLimit30dUnit: "token",
   imageGenerationPolicy: "allow",
+  chatCompletionsPolicy: "inherit",
   allowLive: false,
   externalScheduler: false,
   upstreamChannel: "auto",
@@ -2800,6 +2803,7 @@ function limitsFromAPIKey(limits: APIKeyLimits | undefined): LimitsFormState {
     tokenLimitDaily: tokenDaily.value,
     tokenLimitDailyUnit: tokenDaily.unit,
     imageGenerationPolicy: resolveImageGenerationPolicy(limits),
+    chatCompletionsPolicy: resolveChatCompletionsPolicy(limits),
     allowLive: Boolean(limits.allow_live),
     externalScheduler: Boolean(limits.external_scheduler),
     upstreamChannel: limits.upstream_channel === "codex" ? "codex" : "auto",
@@ -2959,6 +2963,18 @@ function resolveImageGenerationPolicy(
   return limits.disable_image_generation === true ? "block" : "allow";
 }
 
+function resolveChatCompletionsPolicy(
+  limits: APIKeyLimits,
+): ChatCompletionsPolicy {
+  switch (limits.chat_completions_policy) {
+    case "allow":
+      return "allow";
+    case "block":
+      return "block";
+  }
+  return "inherit";
+}
+
 function formatTokenLimitForForm(value?: number): {
   value: string;
   unit: TokenLimitUnit;
@@ -3024,6 +3040,10 @@ function limitsFormToPayload(form: LimitsFormState, t: Translator): APIKeyLimits
     // 兼容旧字段：block 时同步置位，其余留空由后端按 policy 归一。
     disable_image_generation:
       form.imageGenerationPolicy === "block" || undefined,
+    chat_completions_policy:
+      form.chatCompletionsPolicy === "inherit"
+        ? undefined
+        : form.chatCompletionsPolicy,
     allow_live: supportsChatGPTLive(form.upstreamChannel) && form.allowLive,
     external_scheduler: form.externalScheduler || undefined,
     upstream_channel:
@@ -3509,7 +3529,8 @@ function LimitsEditor({
     value.tokenLimitDaily !== "" ||
     value.scopeLimits.length > 0 ||
     value.modelRequestLimits.length > 0 ||
-    value.imageGenerationPolicy !== "allow";
+    value.imageGenerationPolicy !== "allow" ||
+    value.chatCompletionsPolicy !== "inherit";
   const [open, setOpen] = useState(hasAny || !!expanded);
   const tokenUnitOptions = useMemo(
     () =>
@@ -3612,6 +3633,38 @@ function LimitsEditor({
             <p className="text-[10px] text-muted-foreground">
               {t(
                 `apiKeys.limits.imageGenerationPolicyHint.${value.imageGenerationPolicy}`,
+              )}
+            </p>
+          </div>
+          <div className="space-y-1.5 rounded-md border border-border/60 px-3 py-2">
+            <label className="text-xs font-medium text-foreground">
+              {t("apiKeys.limits.chatCompletionsPolicy")}
+            </label>
+            <Select
+              value={value.chatCompletionsPolicy}
+              onValueChange={(policy) =>
+                patch({
+                  chatCompletionsPolicy: policy as ChatCompletionsPolicy,
+                })
+              }
+              options={[
+                {
+                  label: t("apiKeys.limits.chatCompletionsPolicyInherit"),
+                  value: "inherit",
+                },
+                {
+                  label: t("apiKeys.limits.chatCompletionsPolicyAllow"),
+                  value: "allow",
+                },
+                {
+                  label: t("apiKeys.limits.chatCompletionsPolicyBlock"),
+                  value: "block",
+                },
+              ]}
+            />
+            <p className="text-[10px] text-muted-foreground">
+              {t(
+                `apiKeys.limits.chatCompletionsPolicyHint.${value.chatCompletionsPolicy}`,
               )}
             </p>
           </div>

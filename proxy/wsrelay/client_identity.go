@@ -15,13 +15,18 @@ func websocketClientIdentity(headers http.Header) string {
 		headers.Get("Version"),
 		headers.Get("Originator"),
 		proxy.CodexExcludeHeaderValue(headers),
+		proxy.CodexExcludeStreamFieldsHeaderValue(headers),
+	}
+	// Only a client-sent installation header joins the handshake; empty keeps the hash unchanged.
+	if installationID := headers.Get(proxy.CodexInstallationIDHeader); installationID != "" {
+		parts = append(parts, installationID)
 	}
 	hash := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(hash[:])
 }
 
-// Handshake headers are pinned to the connection; after the client version or X-Codex-Exclude
-// changes, the matching connection pool must be used.
+// Handshake headers are pinned to the connection; after the client version, X-Codex-Exclude,
+// X-Codex-Exclude-Stream-Fields or x-codex-installation-id changes, the matching pool must be used.
 func websocketClientPoolKey(key string, headers http.Header) string {
 	if key == "" {
 		return key

@@ -2495,7 +2495,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1 := r.Group("/v1")
 	v1.Use(auth)
 	v1.POST("/prompt-filter/newapi/verify", h.VerifyNewAPIPolicyHandshake)
-	v1.POST("/chat/completions", h.ChatCompletions)
+	v1.POST("/chat/completions", h.requireChatCompletionsAllowed, h.ChatCompletions)
 	v1.POST("/responses", h.Responses)
 	v1.GET("/responses", h.ResponsesWebSocket)
 	v1.GET("/realtime", h.RealtimeWebSocket)
@@ -2523,7 +2523,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1.GET("/live/voices", h.AudioVoices)
 
 	// 无前缀路由（兼容 base_url 已包含 /v1 的客户端）
-	r.POST("/chat/completions", auth, h.ChatCompletions)
+	r.POST("/chat/completions", auth, h.requireChatCompletionsAllowed, h.ChatCompletions)
 	r.POST("/responses", auth, h.Responses)
 	r.GET("/responses", auth, h.ResponsesWebSocket)
 	r.GET("/realtime", auth, h.RealtimeWebSocket)
@@ -3982,6 +3982,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				// TTFT: 记录第一个实际内容事件的时间
 				ttftGuard.MarkProgress(eventType)
 				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
 				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
@@ -4257,7 +4260,11 @@ func (h *Handler) Responses(c *gin.Context) {
 					imageOutputs = append(imageOutputs, imageOutput)
 				}
 				ttftGuard.MarkProgress(eventType)
-				if !ttftRecorded && isLooseFirstTokenResult(parsed) {
+				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
+				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
 				}
@@ -5208,8 +5215,44 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	}
 }
 
+func (h *Handler) chatCompletionsAllowed(c *gin.Context) (bool, string) {
+	if row := apiKeyRowFromContext(c); row != nil {
+		switch row.Limits.ResolveChatCompletionsPolicy() {
+		case database.ChatCompletionsPolicyAllow:
+			return true, ""
+		case database.ChatCompletionsPolicyBlock:
+			return false, "/v1/chat/completions is disabled for this API key; please use /v1/responses instead"
+		}
+	}
+	if CurrentRuntimeSettings().DisableChatCompletions {
+		return false, "/v1/chat/completions is disabled; please use /v1/responses instead"
+	}
+	return true, ""
+}
+
+func (h *Handler) requireChatCompletionsAllowed(c *gin.Context) {
+	if allowed, msg := h.chatCompletionsAllowed(c); !allowed {
+		api.SendErrorWithStatus(c, api.NewAPIError(
+			api.ErrCodeInsufficientScope,
+			msg,
+			api.ErrorTypePermission,
+		), http.StatusForbidden)
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
 // ChatCompletions 处理 OpenAI Chat Completions 请求，并在流式响应中发送协议保活。
 func (h *Handler) ChatCompletions(c *gin.Context) {
+	if allowed, msg := h.chatCompletionsAllowed(c); !allowed {
+		api.SendErrorWithStatus(c, api.NewAPIError(
+			api.ErrCodeInsufficientScope,
+			msg,
+			api.ErrorTypePermission,
+		), http.StatusForbidden)
+		return
+	}
 	// 1. 读取请求体
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {
@@ -5765,6 +5808,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 				ttftGuard.MarkProgress(eventType)
 				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
 				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
@@ -5927,7 +5973,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				outputCollector.Add(data)
 				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
 				ttftGuard.MarkProgress(eventType)
-				if !ttftRecorded && isLooseFirstTokenResult(parsed) {
+				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
+				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
 				}

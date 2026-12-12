@@ -18,6 +18,36 @@ type UsageMetricLog = {
   cache_write_1h_tokens?: number
   duration_ms: number
   first_token_ms: number
+  upstream_connect_ms?: number
+  upstream_sent_ms?: number
+  upstream_header_ms?: number
+  upstream_first_token_ms?: number
+}
+
+type TimingPhase = { key: string; ms: number }
+
+// Convert the upstream HTTP phase marks (cumulative ms from request start, 0 = unobserved)
+// into per-segment durations before the first token. All four marks share one origin and
+// round; never derive them from first_token_ms, whose origin is earlier and may come from
+// another round. No header mark (WS, old data, no HTTP) means no phases.
+function upstreamTimingPhases(log: UsageMetricLog): TimingPhase[] {
+  const connect = log.upstream_connect_ms || 0
+  const sent = log.upstream_sent_ms || 0
+  const header = log.upstream_header_ms || 0
+  const firstToken = log.upstream_first_token_ms || 0
+  if (header <= 0) return []
+  const phases: TimingPhase[] = []
+  if (connect > 0) phases.push({ key: 'usage.timingPhaseConnect', ms: connect })
+  // Without an observed connect (uTLS transport), connect time folds into this segment.
+  if (sent > 0) {
+    phases.push({
+      key: connect > 0 ? 'usage.timingPhaseUpload' : 'usage.timingPhaseConnectUpload',
+      ms: Math.max(sent - connect, 0),
+    })
+  }
+  phases.push({ key: 'usage.timingPhaseWaitHeader', ms: Math.max(header - Math.max(sent, connect), 0) })
+  if (firstToken >= header) phases.push({ key: 'usage.timingPhaseUpstream', ms: firstToken - header })
+  return phases
 }
 
 const usageTableMonoClass = 'font-mono text-[13px] tabular-nums'
@@ -106,12 +136,14 @@ export function TimingCell({ log }: { log: UsageMetricLog }) {
 
   const firstLabel = firstMs > 0 ? formatLatencyMs(firstMs) : '-'
   const durationLabel = durationMs > 0 ? formatLatencyMs(durationMs) : '-'
-  const title = [
+  const summary = [
     firstMs > 0 ? `${t('usage.timingFirst')}: ${firstLabel}` : null,
     durationMs > 0 ? `${t('usage.timingDuration')}: ${durationLabel}` : null,
   ]
     .filter(Boolean)
     .join(' · ')
+  const phaseLines = upstreamTimingPhases(log).map((phase) => `  ${t(phase.key)}: ${phase.ms > 0 ? formatLatencyMs(phase.ms) : '<1ms'}`)
+  const title = [summary, ...phaseLines].filter(Boolean).join('\n')
 
   return (
     <div className="inline-flex items-center gap-1" title={title || undefined}>
