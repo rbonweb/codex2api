@@ -1148,10 +1148,6 @@ func TestApplyCodexRequestHeadersPreservesOpenCodeClient(t *testing.T) {
 	}
 }
 
-
-
-
-
 func TestCodexTransportModeDefaultsToStandard(t *testing.T) {
 	t.Setenv("CODEX_TRANSPORT_MODE", "")
 	if _, ok := newCodexTransport("").(*http.Transport); !ok {
