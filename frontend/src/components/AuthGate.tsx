@@ -6,6 +6,8 @@ import {
   CheckCircle2,
   CircleAlert,
   Database,
+  Eye,
+  EyeOff,
   KeyRound,
   MonitorCheck,
   RefreshCw,
@@ -13,7 +15,10 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { ADMIN_AUTH_REQUIRED_EVENT, api, getAdminKey, setAdminKey } from '../api'
-import { DEFAULT_SITE_LOGO, useBranding } from '../branding'
+import { useBranding } from '../branding'
+import AuthGatewayBackdrop from './AuthGatewayBackdrop'
+import AuthRoutingHero from './AuthRoutingHero'
+import { normalizeAppLanguage } from '../lib/i18nLanguages'
 import type { SetupHintsResponse, SystemSettings } from '../types'
 
 type AuthStatus =
@@ -167,6 +172,126 @@ const COPY = {
     loginButton: 'Sign in',
     loadingText: 'Loading…',
   },
+  'zh-TW': {
+    bootstrapTitle: '首次設定',
+    bootstrapSubtitle: '完成入口、管理金鑰、資料與請求監控設定後再進入後台。',
+    reviewSubtitle: '管理金鑰已設定，確認入口、資料與請求監控設定後進入後台。',
+    serviceTitle: '服務位址',
+    serviceLabel: '用戶端 Base URL',
+    serviceDesc: '用於 OpenAI / Anthropic 相容用戶端連線。',
+    adminEntry: '後台入口',
+    apiEntry: 'API 入口',
+    secretTitle: '管理金鑰',
+    configuredSecret: '已透過目前管理金鑰登入',
+    bootstrapHint: `至少 ${MIN_SECRET_LEN} 位，儲存後用於登入後台和呼叫 /api/admin/*。`,
+    tokenLabel: '初始化權杖',
+    tokenHint: '服務啟動時會列印在日誌中，用於確認操作者是部署者本人；重啟服務會產生新權杖。Docker 部署可執行：',
+    secretLabel: '管理金鑰',
+    confirmLabel: '再次輸入確認',
+    dataTitle: '資料目錄',
+    databaseLabel: '資料庫',
+    cacheLabel: '快取',
+    imageDirLabel: '圖片目錄',
+    monitorTitle: '請求監控',
+    monitorEnabled: '記錄全部請求',
+    monitorDisabled: '關閉請求日誌',
+    monitorDesc: '開啟後寫入 usage_logs，用於趨勢、成本、API Key 和錯誤分析。',
+    submit: '儲存並檢測',
+    reviewAction: '確認並檢測',
+    submitting: '正在儲存…',
+    completeTitle: '檢測結果',
+    completeSubtitle: '以下結果來自剛剛儲存後的執行狀態。',
+    enterAdmin: '進入後台',
+    checkAgain: '重新檢測',
+    checkService: '服務位址',
+    checkSecret: '管理金鑰',
+    checkSettings: '系統設定',
+    checkHealth: '服務健康',
+    checkData: '資料目錄',
+    checkMonitoring: '請求監控',
+    saved: '已儲存',
+    healthOk: '服務可用，帳號池 {{available}}/{{total}} 可用',
+    healthWarn: '健康介面回傳異常',
+    settingsSaved: '系統設定已套用',
+    dataReady: '資料位置已識別',
+    monitoringFull: '已開啟完整請求日誌',
+    monitoringOff: '已關閉請求日誌',
+    monitoringErrors: '僅記錄錯誤請求',
+    unknown: '未偵測到',
+    errTokenEmpty: '請填寫服務日誌中的初始化權杖',
+    errEmpty: '管理金鑰不可為空',
+    errTooShort: `管理金鑰至少 ${MIN_SECRET_LEN} 位`,
+    errTooLong: `管理金鑰不可超過 ${MAX_SECRET_LEN} 個字元`,
+    errMismatch: '兩次輸入不一致',
+    errServer: '初始化失敗，請稍後再試',
+    loginSubtitle: '請輸入管理金鑰登入',
+    loginPlaceholder: '請輸入 ADMIN_SECRET',
+    loginError: '金鑰錯誤，請重新輸入',
+    loginThrottled: '登入失敗次數過多，已暫時鎖定，請 {{minutes}} 分鐘後再試',
+    loginThrottledNoTime: '登入失敗次數過多，已暫時鎖定，請稍後再試',
+    loginButton: '登入',
+    loadingText: '載入中…',
+  },
+  ja: {
+    bootstrapTitle: '初期セットアップ',
+    bootstrapSubtitle: '管理画面を開く前に、接続先 URL、管理シークレット、データパス、リクエスト監視を設定します。',
+    reviewSubtitle: '管理シークレットは設定済みです。接続先 URL、データパス、リクエスト監視を確認して管理画面へ進みます。',
+    serviceTitle: 'サービス URL',
+    serviceLabel: 'クライアント Base URL',
+    serviceDesc: 'OpenAI / Anthropic 互換クライアントの接続に使用します。',
+    adminEntry: '管理画面入口',
+    apiEntry: 'API 入口',
+    secretTitle: '管理シークレット',
+    configuredSecret: '現在の管理シークレットでログイン済み',
+    bootstrapHint: `${MIN_SECRET_LEN} 文字以上。管理画面のログインおよび /api/admin/* 呼び出しに使用します。`,
+    tokenLabel: 'ブートストラップトークン',
+    tokenHint: 'サービス起動時にログへ出力され、デプロイ管理者であることを確認します。再起動ごとに再発行されます。Docker 環境では次を実行：',
+    secretLabel: '管理シークレット',
+    confirmLabel: '確認のため再入力',
+    dataTitle: 'データパス',
+    databaseLabel: 'データベース',
+    cacheLabel: 'キャッシュ',
+    imageDirLabel: '画像ディレクトリ',
+    monitorTitle: 'リクエスト監視',
+    monitorEnabled: '全リクエストを記録',
+    monitorDisabled: 'リクエストログを無効化',
+    monitorDesc: '有効にすると usage_logs に記録され、推移・コスト・API Key・エラー分析に利用されます。',
+    submit: '保存して診断',
+    reviewAction: '確認して診断',
+    submitting: '保存中…',
+    completeTitle: '診断結果',
+    completeSubtitle: '保存直後のランタイム状態から取得した結果です。',
+    enterAdmin: '管理画面へ',
+    checkAgain: '再診断',
+    checkService: 'サービス URL',
+    checkSecret: '管理シークレット',
+    checkSettings: 'システム設定',
+    checkHealth: 'サービス稼働',
+    checkData: 'データパス',
+    checkMonitoring: 'リクエスト監視',
+    saved: '保存済み',
+    healthOk: 'サービス稼働中（利用可能アカウント {{available}}/{{total}}）',
+    healthWarn: 'ヘルスチェックが異常な状態を返しました',
+    settingsSaved: 'システム設定を適用しました',
+    dataReady: 'データ保存先を確認しました',
+    monitoringFull: '全リクエストログが有効です',
+    monitoringOff: 'リクエストログは無効です',
+    monitoringErrors: 'エラーリクエストのみ記録',
+    unknown: '未検出',
+    errTokenEmpty: 'サービスログに出力されたブートストラップトークンを入力してください',
+    errEmpty: '管理シークレットは空にできません',
+    errTooShort: `管理シークレットは ${MIN_SECRET_LEN} 文字以上必要です`,
+    errTooLong: `管理シークレットは ${MAX_SECRET_LEN} 文字以内にしてください`,
+    errMismatch: '入力したシークレットが一致しません',
+    errServer: '初期化に失敗しました。しばらくしてから再試行してください',
+    loginSubtitle: '管理シークレットを入力してログイン',
+    loginPlaceholder: 'ADMIN_SECRET を入力',
+    loginError: 'シークレットが正しくありません。再入力してください',
+    loginThrottled: 'ログイン失敗が多すぎます。一時ロック中のため {{minutes}} 分後に再試行してください',
+    loginThrottledNoTime: 'ログイン失敗が多すぎます。一時ロック中のためしばらくしてから再試行してください',
+    loginButton: 'ログイン',
+    loadingText: '読み込み中…',
+  },
 } as const
 
 function browserOrigin() {
@@ -225,14 +350,7 @@ function setupMonitoringDetail(
 }
 
 function AuthBackdrop() {
-  return (
-    <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
-      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,color-mix(in_oklab,var(--color-primary)_14%,transparent),transparent_55%)]" />
-      <div className="absolute -left-24 top-16 size-72 rounded-full bg-primary/10 blur-3xl" />
-      <div className="absolute -right-16 bottom-10 size-80 rounded-full bg-[hsl(var(--info))]/10 blur-3xl" />
-      <div className="absolute inset-0 opacity-[0.035] [background-image:linear-gradient(var(--color-foreground)_1px,transparent_1px),linear-gradient(90deg,var(--color-foreground)_1px,transparent_1px)] [background-size:28px_28px]" />
-    </div>
-  )
+  return <AuthGatewayBackdrop />
 }
 
 function PanelShell({
@@ -251,8 +369,8 @@ function PanelShell({
       <AuthBackdrop />
       <div className="relative z-10 w-full max-w-[920px]">
         <div className="mb-7 text-center">
-          <div className="mx-auto mb-4 inline-flex rounded-2xl bg-card/80 p-1.5 shadow-sm ring-1 ring-border/80 backdrop-blur-sm">
-            <img src={logoSrc} alt={siteName} className="size-14 rounded-xl object-cover" />
+          <div className="auth-glass-hub mx-auto mb-4 inline-flex size-[72px] items-center justify-center rounded-[22px] p-2">
+            <img src={logoSrc} alt={siteName} className="relative z-10 size-full rounded-[15px] object-cover shadow-sm" />
           </div>
           <h1 className="text-[28px] font-bold tracking-tight text-foreground">{siteName}</h1>
           <p className="mx-auto mt-1.5 max-w-lg text-sm leading-relaxed text-muted-foreground">{subtitle}</p>
@@ -318,13 +436,14 @@ function CheckRow({ check }: { check: SetupCheck }) {
 
 export default function AuthGate({ children }: PropsWithChildren) {
   const { t, i18n } = useTranslation()
-  const lang = (i18n.language || 'zh').startsWith('zh') ? 'zh' : 'en'
+  const lang = normalizeAppLanguage(i18n.language || 'zh')
   const copy = COPY[lang]
-  const { siteName, siteLogo } = useBranding()
-  const logoSrc = siteLogo || DEFAULT_SITE_LOGO
+  const { siteName, siteLogo, defaultLogo } = useBranding()
+  const logoSrc = siteLogo || defaultLogo
 
   const [status, setStatus] = useState<AuthStatus>('checking')
   const [inputKey, setInputKey] = useState('')
+  const [showKey, setShowKey] = useState(false)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
@@ -535,7 +654,7 @@ export default function AuthGate({ children }: PropsWithChildren) {
       if (res.status === 401) {
         setError(copy.loginError)
       } else if (res.status === 429) {
-        // The backend locks per IP: while locked the key is not compared and even a correct key is rejected, so this must not read as "wrong key".
+        // 后端按 IP 锁定：锁定期间不比对密钥，正确密钥也会被拒，不能提示成"密钥错误"。
         const retrySeconds = Number.parseInt(res.headers.get('Retry-After') ?? '', 10)
         setError(
           Number.isFinite(retrySeconds) && retrySeconds > 0
@@ -911,36 +1030,57 @@ export default function AuthGate({ children }: PropsWithChildren) {
     return (
       <div className="relative flex min-h-dvh items-center justify-center bg-background px-4 py-10">
         <AuthBackdrop />
-        <div className="relative z-10 mx-auto w-full max-w-[420px]">
-          <div className="mb-7 text-center">
-            <div className="mx-auto mb-4 inline-flex rounded-2xl bg-card/80 p-1.5 shadow-sm ring-1 ring-border/80 backdrop-blur-sm">
-              <img src={logoSrc} alt={siteName} className="size-14 rounded-xl object-cover" />
-            </div>
+        <div className="relative z-10 mx-auto w-full max-w-[540px]">
+          <div className="mb-6 text-center">
+            <AuthRoutingHero siteName={siteName} logoSrc={logoSrc} />
             <h1 className="text-[28px] font-bold tracking-tight text-foreground">{siteName}</h1>
             <p className="mt-1.5 text-sm text-muted-foreground">{copy.loginSubtitle}</p>
           </div>
 
-          <div className="rounded-2xl border border-border/80 bg-card/90 p-5 shadow-lg backdrop-blur-sm sm:p-6">
-            <div className="mb-5 flex items-center gap-2.5">
-              <div className="flex size-9 items-center justify-center rounded-xl bg-primary/10 text-primary ring-1 ring-primary/15">
-                <KeyRound className="size-4" />
+          <div className="auth-login-card relative mx-auto w-full max-w-[420px] overflow-hidden rounded-2xl p-6 sm:p-7">
+            {/* Subtle signature 3-tone prism highlight rim along the top edge */}
+            <div
+              aria-hidden
+              className="pointer-events-none absolute inset-x-10 top-0 h-[1.5px] bg-gradient-to-r from-transparent via-sky-400/75 via-50% to-transparent dark:via-cyan-400/80"
+            />
+            <div className="mb-5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex size-9 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500/12 via-primary/10 to-violet-500/14 text-primary ring-1 ring-primary/15">
+                  <KeyRound className="size-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-semibold text-foreground">{t('settings.adminSecret')}</div>
+                  <div className="font-mono text-[11px] text-muted-foreground">ADMIN_SECRET</div>
+                </div>
               </div>
-              <div>
-                <div className="text-sm font-semibold text-foreground">{t('settings.adminSecret')}</div>
-                <div className="text-[12px] text-muted-foreground">{copy.loginSubtitle}</div>
-              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-background/70 px-2.5 py-1 font-mono text-[10.5px] font-medium text-muted-foreground backdrop-blur-sm">
+                <span className="size-1.5 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.75)]" />
+                GATEWAY
+              </span>
             </div>
             <div className="space-y-4">
-              <div>
+              <div className="relative">
+                <KeyRound
+                  aria-hidden
+                  className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground/75"
+                />
                 <input
-                  type="password"
+                  type={showKey ? 'text' : 'password'}
                   value={inputKey}
                   onChange={(e) => { setInputKey(e.target.value); setError('') }}
                   onKeyDown={(e) => { if (e.key === 'Enter') void handleLogin() }}
                   placeholder={copy.loginPlaceholder}
                   autoFocus
-                  className="h-11 w-full rounded-xl border border-input bg-background/80 px-3.5 text-[15px] outline-none transition-all focus:border-primary/40 focus:ring-2 focus:ring-primary/15"
+                  className="h-11 w-full rounded-xl border border-input bg-background/80 pl-10 pr-10 text-[15px] outline-none transition-all focus:border-primary/40 focus:ring-2 focus:ring-primary/15"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowKey((prev) => !prev)}
+                  aria-label={showKey ? 'Hide secret' : 'Show secret'}
+                  className="absolute right-2.5 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-lg text-muted-foreground/80 transition-colors hover:bg-muted/70 hover:text-foreground"
+                >
+                  {showKey ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                </button>
               </div>
 
               {error && (
@@ -952,9 +1092,13 @@ export default function AuthGate({ children }: PropsWithChildren) {
               <button
                 onClick={() => void handleLogin()}
                 disabled={submitting}
-                className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-primary text-[15px] font-semibold text-primary-foreground shadow-sm transition-all hover:bg-primary/90 hover:shadow-md disabled:opacity-50"
+                className="group flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-primary text-[15px] font-semibold text-primary-foreground shadow-sm transition-all hover:bg-primary/90 hover:shadow-md disabled:opacity-50"
               >
-                {submitting ? <RefreshCw className="size-4 animate-spin" /> : <ArrowRight className="size-4" />}
+                {submitting ? (
+                  <RefreshCw className="size-4 animate-spin" />
+                ) : (
+                  <ArrowRight className="size-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+                )}
                 {submitting ? copy.loadingText : copy.loginButton}
               </button>
             </div>

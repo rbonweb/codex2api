@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
 	"github.com/gin-gonic/gin"
 )
@@ -22,16 +23,17 @@ func decodeAccountsPage(t *testing.T, recorder *httptest.ResponseRecorder) accou
 	return page
 }
 
-// findAccountRow returns the row with the given account ID from a decoded page.
-func findAccountRow(t *testing.T, page accountsPageResponse, id int64) accountResponse {
+func insertAntigravityAccount(t *testing.T, handler *Handler, name string) int64 {
 	t.Helper()
-	for _, account := range page.Accounts {
-		if account.ID == id {
-			return account
-		}
+	id, err := handler.db.InsertAccountWithUpstream(context.Background(), name, "google", auth.UpstreamAntigravity, map[string]interface{}{
+		"upstream_type": auth.UpstreamAntigravity,
+		"refresh_token": "rt-" + name,
+		"email":         name + "@example.org",
+	}, "")
+	if err != nil {
+		t.Fatalf("insert %s: %v", name, err)
 	}
-	t.Fatalf("account %d is not on the page (accounts=%d)", id, len(page.Accounts))
-	return accountResponse{}
+	return id
 }
 
 // listAccountsPageAsync runs the paged list off the test goroutine so a scan
@@ -67,19 +69,19 @@ func blockPageRequestCounts(t *testing.T, handler *Handler, counts map[int64]*da
 
 func TestListAccountsPageDoesNotBlockOnRequestCountScan(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	handler, codexIDs := newPagedAccountsHandler(t)
-	accountID := codexIDs[0]
+	handler, _, _ := newPagedAccountsHandler(t)
+	accountID := insertAntigravityAccount(t, handler, "ag-slow")
 	releaseScan := blockPageRequestCounts(t, handler, map[int64]*database.AccountRequestCount{
 		accountID: {
 			AccountID:          accountID,
 			SuccessCount:       4,
 			ErrorCount:         1,
 			ErrorStatusCounts:  map[int]int64{500: 1},
-			SuccessModelCounts: map[string]int64{"gpt-test": 4},
+			SuccessModelCounts: map[string]int64{"gemini-test": 4},
 		},
 	})
 
-	const target = "/api/admin/accounts?view=page&channel=codex&page=1&page_size=20"
+	const target = "/api/admin/accounts?view=page&channel=antigravity&page=1&page_size=20"
 	started := time.Now()
 	select {
 	case recorder := <-listAccountsPageAsync(handler, target):
@@ -90,11 +92,11 @@ func TestListAccountsPageDoesNotBlockOnRequestCountScan(t *testing.T) {
 			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 		}
 		page := decodeAccountsPage(t, recorder)
-		if page.Total != len(codexIDs) || len(page.Accounts) != len(codexIDs) {
-			t.Fatalf("total=%d accounts=%d, want the %d codex rows", page.Total, len(page.Accounts), len(codexIDs))
+		if page.Total != 1 || len(page.Accounts) != 1 {
+			t.Fatalf("total=%d accounts=%d, want the antigravity row", page.Total, len(page.Accounts))
 		}
-		account := findAccountRow(t, page, accountID)
-		if account.Name != "codex-1" || account.Email != "codex1@example.com" {
+		account := page.Accounts[0]
+		if account.ID != accountID || account.Name != "ag-slow" || account.Email != "ag-slow@example.org" {
 			t.Fatalf("account id=%d name=%q email=%q", account.ID, account.Name, account.Email)
 		}
 		if account.SuccessRequests != 0 || page.StatsState == "ready" {
@@ -118,13 +120,10 @@ func TestListAccountsPageDoesNotBlockOnRequestCountScan(t *testing.T) {
 			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 		}
 		page := decodeAccountsPage(t, recorder)
-		if len(page.Accounts) == len(codexIDs) {
-			account := findAccountRow(t, page, accountID)
-			if account.SuccessRequests == 4 &&
-				account.ErrorStatusCounts["500"] == 1 &&
-				account.SuccessModelCounts["gpt-test"] == 4 {
-				return
-			}
+		if len(page.Accounts) == 1 && page.Accounts[0].SuccessRequests == 4 &&
+			page.Accounts[0].ErrorStatusCounts["500"] == 1 &&
+			page.Accounts[0].SuccessModelCounts["gemini-test"] == 4 {
+			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -132,22 +131,22 @@ func TestListAccountsPageDoesNotBlockOnRequestCountScan(t *testing.T) {
 
 func TestListAccountsPageServesCachedRequestCountsWithoutWaiting(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	handler, codexIDs := newPagedAccountsHandler(t)
-	accountID := codexIDs[0]
-	handler.storeRequestCountCache(database.UpstreamChannelCodex, map[int64]*database.AccountRequestCount{
+	handler, _, _ := newPagedAccountsHandler(t)
+	accountID := insertAntigravityAccount(t, handler, "ag-cached")
+	handler.storeRequestCountCache(database.UpstreamChannelAntigravity, map[int64]*database.AccountRequestCount{
 		accountID: {
 			AccountID:          accountID,
 			SuccessCount:       9,
 			ErrorCount:         2,
 			ErrorStatusCounts:  map[int]int64{429: 2},
-			SuccessModelCounts: map[string]int64{"gpt-test": 9},
+			SuccessModelCounts: map[string]int64{"gemini-test": 9},
 		},
-	}, map[int64]*database.AccountTimeRangeUsage{}, time.Time{}, true, codexIDs)
+	}, map[int64]*database.AccountTimeRangeUsage{}, time.Time{}, true, []int64{accountID})
 	blockPageRequestCounts(t, handler, nil)
 
 	started := time.Now()
 	select {
-	case recorder := <-listAccountsPageAsync(handler, "/api/admin/accounts?view=page&channel=codex&page=1&page_size=20"):
+	case recorder := <-listAccountsPageAsync(handler, "/api/admin/accounts?view=page&channel=antigravity&page=1&page_size=20"):
 		if elapsed := time.Since(started); elapsed > time.Second {
 			t.Fatalf("cached paged list took %s", elapsed)
 		}
@@ -155,12 +154,12 @@ func TestListAccountsPageServesCachedRequestCountsWithoutWaiting(t *testing.T) {
 			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 		}
 		page := decodeAccountsPage(t, recorder)
-		if len(page.Accounts) != len(codexIDs) {
+		if len(page.Accounts) != 1 || page.Accounts[0].Name != "ag-cached" {
 			t.Fatalf("accounts=%d", len(page.Accounts))
 		}
-		account := findAccountRow(t, page, accountID)
+		account := page.Accounts[0]
 		if account.SuccessRequests != 9 || account.ErrorRequests != 2 ||
-			account.ErrorStatusCounts["429"] != 2 || account.SuccessModelCounts["gpt-test"] != 9 {
+			account.ErrorStatusCounts["429"] != 2 || account.SuccessModelCounts["gemini-test"] != 9 {
 			t.Fatalf("cached counts were not served: success=%d error=%d status=%v models=%v",
 				account.SuccessRequests, account.ErrorRequests, account.ErrorStatusCounts, account.SuccessModelCounts)
 		}

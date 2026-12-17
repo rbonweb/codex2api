@@ -6,13 +6,13 @@ import (
 	"time"
 )
 
-// Near-real-time traffic snapshot: the last 5 minutes are bucketed by second; QPS/TPS is the mean over the last 10 seconds and the peak is the largest single second.
+// 近实时流量快照:近 5 分钟按秒分桶,QPS/TPS 取最近 10 秒的均值,峰值取单秒最大值。
 const (
 	trafficSnapshotLookback = 5 * time.Minute
 	trafficSnapshotWindow   = 10 * time.Second
 )
 
-// trafficSecondBuckets holds request and token counts aggregated by Unix second; stored rows and the in-memory buffer share it.
+// trafficSecondBuckets 是按 Unix 秒聚合的请求数与 token 数,库里的明细和内存缓冲共用。
 type trafficSecondBuckets struct {
 	requests map[int64]float64
 	tokens   map[int64]float64
@@ -45,14 +45,11 @@ func (b *trafficSecondBuckets) snapshot(now time.Time) *TrafficSnapshot {
 	return result
 }
 
-// GetTrafficSnapshot returns the near-real-time traffic snapshot.
+// GetTrafficSnapshot 获取近实时流量快照。
 //
-// created_at records the request completion time (upstream issue #857). Requests that completed
-// within the last flush interval are still in the in-memory buffer and not in the database. If
-// only the database were read, the 10-second QPS would jump between half and the full real value
-// with the flush cadence, so the logs in this instance's buffer are counted by completion time
-// too. With several instances, the buffers of the other instances are not visible, so that part
-// still lags by one flush interval.
+// created_at 记的是请求完成时刻(issue #857),最近一个刷盘间隔内完成的请求还在内存缓冲里、
+// 没进库;只读库的话近 10 秒 QPS 会跟着刷盘节奏在真实值的一半到全值之间跳,所以把本实例
+// 缓冲里的日志也按完成时刻算进来。多实例部署时其他实例的缓冲看不到,那部分仍有一个刷盘间隔的滞后。
 func (db *DB) GetTrafficSnapshot(ctx context.Context) (*TrafficSnapshot, error) {
 	now := time.Now()
 	since := now.Add(-trafficSnapshotLookback)
@@ -66,9 +63,8 @@ func (db *DB) GetTrafficSnapshot(ctx context.Context) (*TrafficSnapshot, error) 
 	if err != nil {
 		return nil, err
 	}
-	// Read the database first and the buffer second: a flush moves the batch out of the buffer
-	// before it commits the transaction, so in this order one log is never counted twice (in the
-	// query result and still in the buffer); at worst it is missed at the instant of commit.
+	// 必须先读库、再读缓冲:flush 先把批次移出缓冲再提交事务,这个顺序下同一条日志
+	// 不会既出现在查询结果里又留在缓冲里被数两次(最多在提交的瞬间漏数)。
 	db.addBufferedTrafficSeconds(since, buckets)
 	return buckets.snapshot(now), nil
 }
@@ -98,9 +94,8 @@ func (db *DB) loadTrafficSecondsPostgres(ctx context.Context, since time.Time, b
 	return rows.Err()
 }
 
-// addBufferedTrafficSeconds counts logs that are not stored yet into the snapshot by completion
-// time, on the same basis as the database query: only rows that will be stored count (rows
-// filtered out by usage_log_mode do not), and internal requests are excluded.
+// addBufferedTrafficSeconds 把还没落库的日志按完成时刻计入快照,口径与库里的查询一致:
+// 只算会落库的行(usage_log_mode 过滤掉的不算),排除内部请求。
 func (db *DB) addBufferedTrafficSeconds(since time.Time, buckets *trafficSecondBuckets) {
 	if db == nil {
 		return

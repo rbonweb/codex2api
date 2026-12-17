@@ -7,9 +7,9 @@
 //   - ModelAllow / ModelDeny: O(1) string set,本机内存即可,无副作用。
 //   - RPM:  滑动 60s 内请求数，DB 聚合 + Redis/Memory 60s 缓存。
 //   - RPD:  滑动 24h 内请求数，同上。
-//   - CostLimit5h / CostLimit7d:    user_billed accumulated over a rolling 5h window / fixed 7d cycle. Cache with a DB aggregate fallback.
+//   - CostLimit5h / CostLimit7d:    滑动 5h / 固定 7d 周期内 user_billed 累计。缓存 + DB 聚合兜底。
 //   - TokenLimit5h / TokenLimit7d:  同 cost,聚合 total_tokens。
-//     The 7d cache expires at the cycle boundary so usage from the previous cycle never carries into the new one.
+//     7d 缓存到周期边界失效,不会把上个周期的用量带入新周期。
 //   - CostLimitDaily / TokenLimitDaily: 自然日(本地时区)累计,零点清零。缓存 key 带日期戳,
 //     午夜自动失效,不会把前一天的用量泄漏进新的一天。
 //
@@ -152,7 +152,7 @@ func (h *Handler) enforceAPIKeyLimitsChecks(c *gin.Context, model string, reserv
 
 	// 1. 模型白/黑名单 (O(1) 本机校验,无 I/O)
 	if model != "" {
-		if msg := checkAPIKeyModel(model, limits); msg != "" {
+		if msg := checkAPIKeyModelWithBase(model, antigravityDynamicRequestBase(c, model), limits); msg != "" {
 			return http.StatusForbidden, msg
 		}
 	}
@@ -192,7 +192,7 @@ func (h *Handler) enforceAPIKeyLimitsChecks(c *gin.Context, model string, reserv
 	}
 
 	// 4. 自然日 cost / token (issue #460)。固定窗口:服务器本地时区零点清零,
-	// Restored in full when the time arrives; the error text carries the reset time.
+	// 到点全额恢复,报错文案带重置时刻。
 	if limits.CostLimitDaily > 0 || limits.TokenLimitDaily > 0 {
 		usage, err := h.apiKeyDailyUsage(ctx, row.ID, dayStart)
 		if err == nil && usage != nil {
@@ -379,7 +379,18 @@ func (h *Handler) enforceAPIKeyLimitsAndReply(c *gin.Context, model string) bool
 // 白名单非空 → 必须在白名单内;否则黑名单生效,模型不能在黑名单内。
 // 大小写不敏感比较。
 func checkAPIKeyModel(model string, limits database.APIKeyLimits) string {
+	return checkAPIKeyModelWithBase(model, "", limits)
+}
+
+func checkAPIKeyModelWithBase(model, base string, limits database.APIKeyLimits) string {
 	model = strings.ToLower(strings.TrimSpace(model))
+	for _, logical := range antigravityLogicalCompatibilityCatalog {
+		for _, variant := range logical.variants {
+			if model == logical.id+"-"+variant.level {
+				base = logical.id
+			}
+		}
+	}
 	if len(limits.ModelAllow) > 0 {
 		for _, m := range limits.ModelAllow {
 			allowed := strings.ToLower(strings.TrimSpace(m))

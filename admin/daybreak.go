@@ -14,7 +14,7 @@ func (h *Handler) refreshImportedDaybreak(ctx context.Context, id int64) {
 		return
 	}
 	if _, _, err := h.syncCodexModels(ctx, account, false); err != nil {
-		log.Printf("[account %d] Codex model and capability warm-up failed, keeping the existing result: %s", id, security.SanitizeLog(err.Error()))
+		log.Printf("[账号 %d] Codex 模型和能力预热失败，保留已有结果: %s", id, security.SanitizeLog(err.Error()))
 	}
 }
 

@@ -8,9 +8,8 @@ import (
 	"time"
 )
 
-// newManualFlushTestDB returns a database with the background flusher stopped, so the test case
-// fully controls when the buffer is flushed. PostgreSQL needs CODEX2API_TEST_POSTGRES_DSN to point
-// at a writable test database; usage_logs is cleared before and after each case.
+// newManualFlushTestDB 返回停掉后台 flusher 的库,刷盘时机完全由用例控制。PostgreSQL 需要
+// CODEX2API_TEST_POSTGRES_DSN 指向可写的测试库,用例前后清空 usage_logs。
 func newManualFlushTestDB(t *testing.T, driver string) *DB {
 	t.Helper()
 	ctx := context.Background()
@@ -46,7 +45,7 @@ func newManualFlushTestDB(t *testing.T, driver string) *DB {
 	return db
 }
 
-// sameStoredTime compares times at the storage precision of the driver: PostgreSQL keeps microseconds, SQLite keeps the second-resolution text of CURRENT_TIMESTAMP.
+// sameStoredTime 按驱动的存储精度比较时间:PostgreSQL 到微秒,SQLite 沿用 CURRENT_TIMESTAMP 的秒级文本。
 func sameStoredTime(db *DB, got, want time.Time) bool {
 	if db.isSQLite() {
 		return got.UTC().Equal(want.UTC().Truncate(time.Second))
@@ -62,12 +61,12 @@ func TestUsageLogCreatedAtIsCompletionTimePostgres(t *testing.T) {
 	runUsageLogCreatedAtIsCompletionTime(t, "postgres")
 }
 
-// Upstream issue #857: a log waits in the buffer for one flush interval before it is stored, so created_at must not be the flush time.
+// issue #857:日志在缓冲里等一个刷盘间隔才落库,created_at 不能取刷盘时刻。
 func runUsageLogCreatedAtIsCompletionTime(t *testing.T, driver string) {
 	db := newManualFlushTestDB(t, driver)
 	ctx := context.Background()
 
-	// A request that completed before the top of the hour but was flushed after it must be recorded in the previous hour (hourly rollup included).
+	// 整点前完成、过了整点才刷盘的请求必须记在上一个小时(含小时汇总)。
 	hour := time.Now().UTC().Truncate(time.Hour)
 	completed := hour.Add(-2*time.Second - 250*time.Millisecond)
 	if err := db.InsertUsageLog(ctx, &UsageLogInput{
@@ -83,7 +82,7 @@ func runUsageLogCreatedAtIsCompletionTime(t *testing.T, driver string) {
 	}
 	after := time.Now()
 
-	// Without CreatedAt the time is fixed the moment the log enters the buffer, not at flush.
+	// 没传 CreatedAt 时在进缓冲那一刻定时间,而不是等刷盘。
 	db.logMu.Lock()
 	buffered := db.logBuf[len(db.logBuf)-1].CreatedAt
 	db.logMu.Unlock()
@@ -133,7 +132,8 @@ func TestTrafficSnapshotUsesCompletionSecondsPostgres(t *testing.T) {
 	runTrafficSnapshotUsesCompletionSeconds(t, "postgres")
 }
 
-// Requests stored by one flush must not be squeezed into the same second (the peak would be inflated); requests still in the buffer must count into the last 10 seconds, and nothing is counted twice across a flush.
+// 一次刷盘落库的请求不能被压进同一秒(否则峰值虚高);还在缓冲里的请求也要算进近 10 秒,
+// 且刷盘前后不重复计数。
 func runTrafficSnapshotUsesCompletionSeconds(t *testing.T, driver string) {
 	db := newManualFlushTestDB(t, driver)
 	ctx := context.Background()
@@ -151,8 +151,8 @@ func runTrafficSnapshotUsesCompletionSeconds(t *testing.T, driver string) {
 	add(5*time.Second, 100, "")
 	add(4*time.Second, 100, "")
 	add(3*time.Second, 100, "")
-	add(4*time.Second, 999, "connection_test") // internal requests are not counted
-	add(6*time.Minute, 999, "")                // outside the 5-minute look-back window
+	add(4*time.Second, 999, "connection_test") // 内部请求不计
+	add(6*time.Minute, 999, "")                // 超出 5 分钟回看窗口
 	db.FlushUsageLogs()
 	add(2*time.Second, 100, "")
 	add(1*time.Second, 300, "")

@@ -71,6 +71,7 @@ func (h *Handler) inspectPromptFilterOpenAIWithBlockWriter(c *gin.Context, rawBo
 		return true
 	}
 	if h.rejectLockedPromptConversation(c, cfg, signedBody, rawBody, endpoint, model) {
+		markPromptRequestAction(c, "block")
 		return true
 	}
 	// Skip envelope construction and body traversal when neither the local
@@ -140,6 +141,40 @@ func (h *Handler) inspectPromptFilterTextOpenAI(c *gin.Context, text string, end
 	return true
 }
 
+func (h *Handler) inspectPromptFilterAnthropic(c *gin.Context, rawBody []byte, endpoint string, model string) bool {
+	if h == nil || h.store == nil {
+		return false
+	}
+	cfg := h.promptFilterConfigForRequest(c)
+	signedBody := ingressRequestBody(c, rawBody)
+	if apiErr := h.requiredNewAPIIdentityError(c, cfg.Advanced.NewAPI, signedBody); apiErr != nil {
+		sendAnthropicError(c, http.StatusUnauthorized, "authentication_error", apiErr.Message)
+		return true
+	}
+	if h.rejectLockedPromptConversation(c, cfg, signedBody, rawBody, endpoint, model) {
+		markPromptRequestAction(c, "block")
+		return true
+	}
+	if !promptfilter.RequiresRequestText(cfg) {
+		return false
+	}
+	evaluation := h.evaluatePromptGuardWithConfig(c, cfg, rawBody, signedBody, endpoint, model, promptfilter.TransportHTTP)
+	verdict := evaluation.Verdict
+	h.logPromptGuardEvaluation(c, endpoint, model, "local_filter", "", evaluation)
+	if verdict.Action == promptfilter.ActionWarn {
+		c.Header("X-Prompt-Filter-Warning", promptFilterWarningMessage(evaluation))
+	}
+	if verdict.Action == promptfilter.ActionBlock {
+		h.lockPromptConversationOnLocalBlock(c, cfg, signedBody, endpoint, model, evaluation.Decision, verdict)
+		if h.sendNewAPIPolicyDecision(c, cfg, evaluation.Decision, verdict, rawBody, endpoint, model, signedBody) {
+			return true
+		}
+		sendAnthropicError(c, http.StatusBadRequest, "invalid_request_error", localPromptBlockMessage(cfg))
+		return true
+	}
+	return false
+}
+
 func promptFilterWarningMessage(evaluation promptGuardEvaluation) string {
 	if reason := strings.TrimSpace(evaluation.Verdict.Reason); reason != "" {
 		return reason
@@ -155,6 +190,7 @@ func (h *Handler) logPromptFilterVerdict(c *gin.Context, endpoint string, model 
 }
 
 func (h *Handler) logPromptGuardEvaluation(c *gin.Context, endpoint string, model string, source string, errorCode string, evaluation promptGuardEvaluation) {
+	markPromptRequestAction(c, string(evaluation.Verdict.Action))
 	h.capturePromptRuleLearningEvidence(c, endpoint, model, evaluation)
 	h.logPromptFilterVerdictWithDecision(c, endpoint, model, source, errorCode, evaluation.Verdict, &evaluation.Decision, &evaluation.Envelope)
 	h.scheduleDeferredPromptGuardAudit(c, endpoint, model, source, errorCode, evaluation)
@@ -170,14 +206,9 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 	if source == "local_filter" && len(verdict.Matched) == 0 && verdict.Action == promptfilter.ActionAllow && verdict.ReviewError == "" && !verdict.Reviewed && !promptFilterDecisionRequiresAudit(decision) {
 		return
 	}
-	logMatches := true
-	cfg := promptfilter.DefaultConfig()
-	if h.store != nil {
-		cfg = h.promptFilterConfigForRequest(c)
-		logMatches = cfg.LogMatches
-		if source == "local_filter" && !logMatches {
-			return
-		}
+	cfg := h.promptFilterConfigForRequest(c)
+	if !cfg.Enabled || (source == "local_filter" && !cfg.LogMatches) {
+		return
 	}
 	auditContext := h.capturePromptFilterAuditContext(c)
 	if verdict.Action == promptfilter.ActionBlock && decision != nil && auditContext.NewAPIPolicyStatus == "verified" {
@@ -199,7 +230,7 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 			}
 		}
 	}
-	input := h.buildPromptFilterLogInput(auditContext, endpoint, model, source, errorCode, verdict, decision, envelope, logMatches)
+	input := h.buildPromptFilterLogInput(auditContext, endpoint, model, source, errorCode, verdict, decision, envelope, cfg.LogMatches)
 	if input == nil {
 		return
 	}
@@ -214,6 +245,8 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 }
 
 type promptFilterAuditContext struct {
+	recordScope          string
+	reviewModel          string
 	ClientIP             string
 	APIKeyID             int64
 	APIKeyName           string
@@ -266,7 +299,10 @@ func (h *Handler) capturePromptFilterAuditContext(c *gin.Context) promptFilterAu
 	if (newAPIStatus == "verified" || newAPIStatus == "signed_response") && strings.TrimSpace(policyContext.Identity.ClientIP) != "" {
 		clientIP = policyContext.Identity.ClientIP
 	}
+	cfg := h.promptFilterConfigForRequest(c)
 	return promptFilterAuditContext{
+		recordScope:          cfg.RecordScope(),
+		reviewModel:          cfg.Review.Model,
 		ClientIP:             input.ClientIP,
 		APIKeyID:             input.APIKeyID,
 		APIKeyName:           input.APIKeyName,
@@ -335,6 +371,7 @@ func (h *Handler) buildPromptFilterLogInput(auditContext promptFilterAuditContex
 	if source == "local_filter" && !logMatches {
 		return nil
 	}
+	verdict = verdict.ForAudit(auditContext.recordScope, auditContext.reviewModel)
 	input := &database.PromptFilterLogInput{
 		Source:               source,
 		Endpoint:             endpoint,
@@ -397,7 +434,7 @@ func (h *Handler) buildPromptFilterLogInput(auditContext promptFilterAuditContex
 	// The adapter-unclassified audit otherwise carries no evidence. Surface the
 	// unrecognized typed-payload names (schema-only, no user content) so operators
 	// can see which future block/item type needs an explicit adapter mapping.
-	if decision != nil && decision.ReasonCode == promptfilter.ReasonCodeAdapterUnclassified &&
+	if auditContext.recordScope == "full" && decision != nil && decision.ReasonCode == promptfilter.ReasonCodeAdapterUnclassified &&
 		input.MatchContext == "" && envelope != nil && len(envelope.AdapterUnclassifiedTypes) > 0 {
 		input.MatchContext = "unclassified_types: " + strings.Join(envelope.AdapterUnclassifiedTypes, ", ")
 	}
@@ -405,7 +442,7 @@ func (h *Handler) buildPromptFilterLogInput(auditContext promptFilterAuditContex
 	// approval_review_models is enforced as ordinary input. Name the model so
 	// operators can see why the reviewer was blocked and decide whether to
 	// trust it.
-	if decision != nil && decision.ApprovalReviewModelUntrusted != "" {
+	if auditContext.recordScope == "full" && decision != nil && decision.ApprovalReviewModelUntrusted != "" {
 		note := "approval_review_model_untrusted: " + decision.ApprovalReviewModelUntrusted
 		if input.MatchContext != "" {
 			note += "\n" + input.MatchContext
@@ -560,7 +597,7 @@ func shouldReviewPromptFilterVerdict(verdict promptfilter.Verdict, cfg promptfil
 }
 
 func (h *Handler) reviewPromptFilterVerdict(ctx context.Context, text string, verdict promptfilter.Verdict, cfg promptfilter.Config) promptfilter.Verdict {
-	if strings.TrimSpace(text) == "" {
+	if !cfg.Enabled || strings.TrimSpace(text) == "" {
 		return verdict
 	}
 	startedAt := time.Now()

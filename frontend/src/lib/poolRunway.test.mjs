@@ -6,6 +6,7 @@ import {
   estimatePressureForecast,
   getAccountWindowMs,
   hasBurnPrediction,
+  isClaudeUsagePlan,
   isWindowRateLimitLike,
   selectPoolRunway,
   selectPoolRunwayFromAnalysis,
@@ -46,6 +47,28 @@ test("Business aliases use the Codex 5h window only when observed", () => {
   for (const plan of ["free", "not_business", "self_serve_business_unknown"]) {
     assert.equal(hasBurnPrediction(baseAccount({ plan_type: plan, usage_percent_5h: 40 }), "5h"), false);
   }
+});
+
+test("Claude Max plans participate in native 5h burn prediction", () => {
+  assert.equal(isClaudeUsagePlan("max-5x"), true);
+  assert.equal(isClaudeUsagePlan("max-20x"), true);
+  assert.equal(isClaudeUsagePlan("claude-max-5x"), true);
+  assert.equal(isClaudeUsagePlan("enterprise"), true);
+  assert.equal(
+    hasBurnPrediction(
+      baseAccount({
+        claude_api: true,
+        plan_type: "max-5x",
+        usage_percent_5h: 42,
+      }),
+      "5h",
+    ),
+    true,
+  );
+});
+
+test("Claude free tier does not claim a premium 5h window", () => {
+  assert.equal(isClaudeUsagePlan("free"), false);
 });
 
 test("getAccountWindowMs uses monthly seconds for team long window", () => {

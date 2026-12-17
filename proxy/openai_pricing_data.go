@@ -109,10 +109,8 @@ func openAIIslandRows(props map[string]json.RawMessage, out map[string]database.
 	return parseOpenAIPricingTable(table, out)
 }
 
-// openAIIslandModelLabel reads the model column. The older page gives a plain
-// string; the newer page wraps retired models as
-// {"label":[0,"gpt-5.4-nano"],"deprecated":[0,true]}, which needs one more
-// decoding step.
+// openAIIslandModelLabel 读取模型列。旧版页面直接给字符串；新版把已下线模型
+// 包成 {"label":[0,"gpt-5.4-nano"],"deprecated":[0,true]}，需要再解一层。
 func openAIIslandModelLabel(value any) string {
 	switch cell := value.(type) {
 	case string:
@@ -142,20 +140,22 @@ func openAIIslandRow(value any) (officialPricingRow, error) {
 	if !ok || (len(cells) != openAIOlderPriceColumns && len(cells) != openAILatestPriceColumns) {
 		return nil, fmt.Errorf("OpenAI 文本价格数据列数不符")
 	}
-	// The model column has two encodings: a plain string, or
-	// {"label":[0,"gpt-..."],"deprecated":[0,true]}. When no name can be
-	// parsed it is left empty and parseOpenAIPricingTable skips the row, so a
-	// format change in a single row does not abort the whole official pricing
-	// sync.
+	// 模型列有两种编码：纯字符串，或 {"label":[0,"gpt-…"],"deprecated":[0,true]}。
+	// 解析不出名字时留空，由 parseOpenAIPricingTable 跳过该行，避免单行格式变化
+	// 中断整次官方价格同步。
 	model := openAIIslandModelLabel(cells[0])
 	if model == "" {
 		return officialPricingRow{"model": ""}, nil
 	}
 	row := officialPricingRow{"model": model}
-	for key, index := range map[string]int{"input": 1, "cached input": 2, "output": len(cells) - 1} {
+	columns := map[string]int{"input": 1, "cached input": 2, "output": len(cells) - 1}
+	if model == "gpt-6.3-astra" && len(cells) == openAILatestPriceColumns {
+		columns["30m write"] = 3
+	}
+	for key, index := range columns {
 		switch value := cells[index].(type) {
 		case nil:
-			if key != "cached input" {
+			if key == "input" || key == "output" {
 				return nil, fmt.Errorf("OpenAI 必要价格数据缺失")
 			}
 			row[key] = "-"

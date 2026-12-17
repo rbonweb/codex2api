@@ -4,9 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import { chromium } from 'playwright'
 
-// The editor shows periods in the browser time zone and saves them as UTC, so the harness
-// takes the stored (UTC) periods and the browser time zone as parameters.
-async function buildHarness() {
+test('quiet hours editor saves multiple and overnight periods, rejects invalid input, and clears all', async () => {
   const root = fileURLToPath(new URL('../', import.meta.url))
   const component = fileURLToPath(new URL('../src/components/BackgroundQuietHoursEditor.tsx', import.meta.url))
   const result = await build({
@@ -21,31 +19,17 @@ async function buildHarness() {
           import {createElement, useState} from 'react'; import {createRoot} from 'react-dom/client';
           import Editor from ${JSON.stringify(component)};
           window.saved=[];
-          function App(){const [value,setValue]=useState(window.__initial||[]);return createElement(Editor,{value,onSave:async periods=>{window.saved.push(periods);setValue(periods)}})}
+          function App(){const [value,setValue]=useState([]);return createElement(Editor,{value,onSave:async periods=>{window.saved.push(periods);setValue(periods)}})}
           createRoot(document.getElementById('root')).render(createElement(App));`
       }
     }],
     build: { write: false, minify: false, rolldownOptions: { input: 'virtual:quiet', output: { format: 'iife', name: 'QuietHarness' } } }
   })
-  return result.output.find(x => x.type === 'chunk').code
-}
-
-async function openEditor(browser, code, { timezoneId = 'UTC', initial = [] } = {}) {
-  const context = await browser.newContext({ viewport: { width: 480, height: 800 }, timezoneId })
-  const page = await context.newPage()
-  await page.setContent('<div id="root"></div>')
-  await page.evaluate(value => { window.__initial = value }, initial)
-  await page.addScriptTag({ content: code })
-  return page
-}
-
-const launch = () => chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}) })
-
-test('quiet hours editor saves multiple and overnight periods, rejects invalid input, and clears all', async () => {
-  const code = await buildHarness()
-  const browser = await launch()
+  const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } : {}) })
   try {
-    const page = await openEditor(browser, code)
+    const page = await browser.newPage({ viewport: { width: 480, height: 800 } })
+    await page.setContent('<div id="root"></div>')
+    await page.addScriptTag({ content: result.output.find(x => x.type === 'chunk').code })
     const add = page.getByRole('button', { name: 'settings.quietHoursAdd', exact: true })
     const save = page.getByRole('button', { name: 'settings.quietHoursSave', exact: true })
     await add.click(); await add.click()
@@ -63,21 +47,5 @@ test('quiet hours editor saves multiple and overnight periods, rejects invalid i
     await save.click()
     await page.waitForFunction(() => window.saved.length === 2)
     assert.deepEqual(await page.evaluate(() => window.saved[1]), [])
-  } finally { await browser.close() }
-})
-
-test('quiet hours editor shows stored UTC periods in the browser time zone and saves UTC', async () => {
-  const code = await buildHarness()
-  const browser = await launch()
-  try {
-    // Asia/Kolkata is UTC+5:30 all year, so the expectations do not depend on the date the test runs.
-    const page = await openEditor(browser, code, { timezoneId: 'Asia/Kolkata', initial: [{ start: '23:00', end: '07:00' }] })
-    assert.equal(await page.getByLabel('settings.quietHoursStart 1', { exact: true }).inputValue(), '04:30')
-    assert.equal(await page.getByLabel('settings.quietHoursEnd 1', { exact: true }).inputValue(), '12:30')
-    await page.getByLabel('settings.quietHoursStart 1', { exact: true }).fill('05:00')
-    await page.getByRole('button', { name: 'settings.quietHoursSave', exact: true }).click()
-    await page.waitForFunction(() => window.saved.length === 1)
-    assert.deepEqual(await page.evaluate(() => window.saved[0]), [{ start: '23:30', end: '07:00' }])
-    assert.equal(await page.getByLabel('settings.quietHoursStart 1', { exact: true }).inputValue(), '05:00')
   } finally { await browser.close() }
 })

@@ -305,6 +305,36 @@ func daybreakPricingAliasKey(model string) string {
 	return ""
 }
 
+func antigravityCanonicalPricingModel(model string) string {
+	normalized := normalizeBillingModelName(model)
+	if normalized == "" {
+		return ""
+	}
+	lower := strings.ToLower(strings.TrimSpace(normalized))
+	if strings.HasPrefix(lower, "gemini-") {
+		for _, suffix := range []string{"-xhigh", "-high", "-medium", "-low", "-tiered"} {
+			if strings.HasSuffix(lower, suffix) {
+				return strings.TrimSuffix(lower, suffix)
+			}
+		}
+	}
+	if strings.HasPrefix(lower, "claude-") {
+		if strings.HasSuffix(lower, "-thinking") {
+			return strings.TrimSuffix(lower, "-thinking")
+		}
+		for _, suffix := range []string{"-high", "-medium", "-low"} {
+			if strings.HasSuffix(lower, suffix) {
+				return strings.TrimSuffix(lower, suffix)
+			}
+		}
+	}
+	return ""
+}
+
+func isAntigravityPricingAlias(model string) bool {
+	return antigravityCanonicalPricingModel(model) != ""
+}
+
 // PricingAliasTarget reports the canonical fallback for an independently
 // managed alias. An empty string means the model is already canonical.
 func PricingAliasTarget(model string) string {

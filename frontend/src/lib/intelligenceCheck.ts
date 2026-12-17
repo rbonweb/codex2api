@@ -10,7 +10,13 @@ export interface IntelligenceQuestion {
   max_duration_ms: number;
   enabled: boolean;
 }
+export type IntelligenceChannel = "codex" | "claude" | "grok" | "antigravity" | "kiro" | "opencode";
 export interface IntelligenceSettings {
+  channels?: Partial<Record<IntelligenceChannel, boolean>>;
+  grok_model?: string;
+  antigravity_model?: string;
+  kiro_model?: string;
+  opencode_model?: string;
   adaptive_enabled: boolean;
   pause_initial_seconds: number;
   pause_max_seconds: number;
@@ -170,16 +176,180 @@ export function latestRequestGuard() {
   };
 }
 
-export function intelligenceScheduleLabel(bar: IntelligenceBar): string {
+export type IntelligenceTranslate = (
+  key: string,
+  options?: Record<string, string | number>,
+) => string;
+
+export function intelligenceStatusLabel(
+  status: string,
+  t?: IntelligenceTranslate,
+): string {
+  if (t && status in intelligenceLabels) {
+    return t(`intelligenceCheck.status.${status}`);
+  }
+  return intelligenceLabels[status] || status;
+}
+
+export function intelligenceScheduleLabel(
+  bar: IntelligenceBar,
+  t?: IntelligenceTranslate,
+  locale?: string,
+): string {
   const labels: Record<string, string> = {
-    normal: '正常检测', backoff: '退避中', recovering: '恢复确认',
-    retrying: '异常重试', credential_blocked: '等待凭证修复',
-    quota_wait: 'Waiting for quota recovery',
+    normal: t ? t('intelligenceCheck.phase.normal') : '正常检测',
+    backoff: t ? t('intelligenceCheck.phase.backoff') : '退避中',
+    recovering: t ? t('intelligenceCheck.phase.recovering') : '恢复确认',
+    retrying: t ? t('intelligenceCheck.phase.retrying') : '异常重试',
+    credential_blocked: t ? t('intelligenceCheck.phase.credential_blocked') : '等待凭证修复',
+    quota_wait: t ? t('intelligenceCheck.phase.quota_wait') : '等待额度恢复',
   };
   const label = labels[bar.probe_phase || ''];
   if (!label) return '';
   if (bar.probe_phase === 'credential_blocked') return label;
-  const progress = bar.probe_phase === 'recovering' ? ` · 连续通过 ${bar.passed_streak ?? 0} 次` : '';
-  const due = bar.enabled && bar.next_due_at ? ` · 下次 ${new Date(bar.next_due_at).toLocaleString()}` : '';
+  const progress = bar.probe_phase === 'recovering'
+    ? ` · ${t ? t('intelligenceCheck.phase.passedStreak', { count: bar.passed_streak ?? 0 }) : `连续通过 ${bar.passed_streak ?? 0} 次`}`
+    : '';
+  const dueTime = bar.enabled && bar.next_due_at
+    ? new Date(bar.next_due_at).toLocaleString(locale)
+    : '';
+  const due = dueTime
+    ? ` · ${t ? t('intelligenceCheck.phase.nextDue', { time: dueTime }) : `下次 ${dueTime}`}`
+    : '';
   return label + progress + due;
+}
+
+export const intelligenceMatchModeLabels: Record<IntelligenceQuestion["match_mode"], string> = {
+  exact: "完整匹配",
+  contains: "包含匹配",
+  regex: "正则匹配",
+};
+
+export const intelligenceJudgeModeLabels: Record<IntelligenceSettings["judge_mode"], string> = {
+  answer: "仅答案",
+  latency: "仅耗时",
+  both: "答案和耗时均满足",
+};
+
+export const intelligenceActionLabels: Record<IntelligenceAction, string> = {
+  none: "不自动处置",
+  pause: "暂停业务调度",
+  switch_group: "切换分组",
+};
+
+export function formatIntelligenceDuration(
+  seconds?: number | null,
+  t?: IntelligenceTranslate,
+): string {
+  if (seconds === undefined || seconds === null || !Number.isFinite(seconds) || seconds <= 0) {
+    return "—";
+  }
+  const s = Math.round(seconds);
+  if (s < 60) {
+    return t ? t("intelligenceCheck.duration.seconds", { value: s }) : `${s} 秒`;
+  }
+  if (s < 3600) {
+    const minutes = Math.floor(s / 60);
+    const rem = s % 60;
+    if (rem) {
+      return t
+        ? t("intelligenceCheck.duration.minutesSeconds", { minutes, seconds: rem })
+        : `${minutes} 分 ${rem} 秒`;
+    }
+    return t ? t("intelligenceCheck.duration.minutes", { minutes }) : `${minutes} 分钟`;
+  }
+  if (s < 86400) {
+    const hours = Math.floor(s / 3600);
+    const minutes = Math.floor((s % 3600) / 60);
+    if (minutes) {
+      return t
+        ? t("intelligenceCheck.duration.hoursMinutes", { hours, minutes })
+        : `${hours} 小时 ${minutes} 分`;
+    }
+    return t ? t("intelligenceCheck.duration.hours", { hours }) : `${hours} 小时`;
+  }
+  const days = Math.floor(s / 86400);
+  const hours = Math.floor((s % 86400) / 3600);
+  if (hours) {
+    return t
+      ? t("intelligenceCheck.duration.daysHours", { days, hours })
+      : `${days} 天 ${hours} 小时`;
+  }
+  return t ? t("intelligenceCheck.duration.days", { days }) : `${days} 天`;
+}
+
+export function formatIntelligenceDurationMs(
+  ms?: number | null,
+  t?: IntelligenceTranslate,
+): string {
+  if (ms === undefined || ms === null || !Number.isFinite(ms) || ms <= 0) {
+    return "—";
+  }
+  if (ms < 1000) {
+    return t
+      ? t("intelligenceCheck.duration.ms", { value: Math.round(ms) })
+      : `${Math.round(ms)} ms`;
+  }
+  if (ms < 60_000) {
+    const sec = ms / 1000;
+    const formatted = Number.isInteger(sec) ? String(sec) : sec.toFixed(1);
+    return t
+      ? t("intelligenceCheck.duration.seconds", { value: formatted })
+      : `${formatted} 秒`;
+  }
+  return formatIntelligenceDuration(Math.round(ms / 1000), t);
+}
+
+export function normalizeIntelligenceAnswer(raw: string): string {
+  let value = raw.normalize("NFKC").trim();
+  const fenced = value.match(/^```[^\n]*\n([\s\S]*?)\n```$/);
+  if (fenced) {
+    value = fenced[1].trim();
+  }
+  return value;
+}
+
+export function previewIntelligenceAnswerMatch(
+  question: Pick<IntelligenceQuestion, "match_mode" | "expected_answer">,
+  sampleOutput: string,
+  t?: IntelligenceTranslate,
+): { matched: boolean; error?: string; normalizedOutput: string; normalizedExpected: string } {
+  const normalizedOutput = normalizeIntelligenceAnswer(sampleOutput);
+  const normalizedExpected = normalizeIntelligenceAnswer(question.expected_answer);
+  if (question.match_mode === "regex") {
+    if (!question.expected_answer) {
+      return { matched: false, error: t ? t("intelligenceCheck.questionsSection.regexEmpty") : "正则为空", normalizedOutput, normalizedExpected };
+    }
+    try {
+      const re = new RegExp(question.expected_answer);
+      return { matched: re.test(normalizedOutput), normalizedOutput, normalizedExpected };
+    } catch (e) {
+      return {
+        matched: false,
+        error:
+          e instanceof Error
+            ? e.message
+            : t
+              ? t("intelligenceCheck.questionsSection.regexInvalid")
+              : "正则表达式语法无效",
+        normalizedOutput,
+        normalizedExpected,
+      };
+    }
+  }
+  if (!normalizedExpected) {
+    return { matched: false, error: t ? t("intelligenceCheck.questionsSection.expectedAnswerEmpty") : "预期答案为空", normalizedOutput, normalizedExpected };
+  }
+  if (question.match_mode === "contains") {
+    return {
+      matched: normalizedOutput.includes(normalizedExpected),
+      normalizedOutput,
+      normalizedExpected,
+    };
+  }
+  return {
+    matched: normalizedOutput === normalizedExpected,
+    normalizedOutput,
+    normalizedExpected,
+  };
 }

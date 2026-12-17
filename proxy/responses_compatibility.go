@@ -59,7 +59,7 @@ func sendResponsesCompatibilityError(c *gin.Context, err *api.APIError) {
 		return
 	}
 	if retryKeepaliveCommitted(c) && strings.Contains(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": gin.H{"status": "failed", "error": err}})
+		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": gin.H{"status": "failed", "error": clientAPIError(c, err)}})
 		_, _ = c.Writer.WriteString("data: " + string(payload) + "\n\n")
 		if flusher, ok := c.Writer.(http.Flusher); ok {
 			flusher.Flush()
@@ -129,8 +129,8 @@ func validateCodexRelayResponsesCompatibility(rawBody []byte) *api.APIError {
 			addIssue("service_tier", "Codex relay would discard the requested service tier")
 		}
 	}
-	// stream_options.reasoning_summary_delivery is a known Codex client option
-	// (sequential_cutoff, openai/codex#31306) and can be forwarded as is; the other sub-fields stay unsupported.
+	// stream_options.reasoning_summary_delivery 是 Codex 客户端已知选项
+	// (sequential_cutoff，openai/codex#31306)，可原样转发；其余子字段仍不支持。
 	if rawOptions, present := nonNull("stream_options"); present {
 		var options map[string]json.RawMessage
 		if json.Unmarshal(rawOptions, &options) != nil {
@@ -153,6 +153,17 @@ func validateCodexRelayResponsesCompatibility(rawBody []byte) *api.APIError {
 	}
 	var model string
 	_ = json.Unmarshal(body["model"], &model)
+	if isGPT63AstraModel(model) {
+		var includes []string
+		if json.Unmarshal(body["include"], &includes) == nil {
+			for _, item := range includes {
+				if item == outputLogprobsInclude {
+					addIssue("include", "gpt-6.3-astra does not support message.output_text.logprobs")
+					break
+				}
+			}
+		}
+	}
 	checkEffort := func(field string, value json.RawMessage) {
 		var requested string
 		if json.Unmarshal(value, &requested) != nil || normalizeReasoningEffortForModel(requested, model) != strings.ToLower(strings.TrimSpace(requested)) {

@@ -2,6 +2,9 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,21 +77,70 @@ type Account struct {
 	// Snapshot writes serialize per account without blocking other accounts or frame ingestion.
 	usageSnapshotPersistMu sync.Mutex
 	modelCatalogMu         sync.Mutex
-	usageObservedAt        time.Time
-	DBID                   int64 // 数据库 ID
-	RefreshToken           string
-	SessionToken           string
-	AccessToken            string
-	ExpiresAt              time.Time
-	AccountID              string
-	Email                  string
-	PlanType               string
-	ProxyURL               string
-	CustomHeaders          map[string]string
-	UpstreamType           string
-	codexModelsSource      string
-	codexModelsRevision    int64
-	Models                 []string
+	// grokRuntimeFactsMu serializes inference-response observations for this
+	// account. The sink performs generation-fenced database writes before it
+	// publishes any hard gate or routing invalidation back to memory.
+	grokRuntimeFactsMu   sync.Mutex
+	usageObservedAt      time.Time
+	DBID                 int64 // 数据库 ID
+	RefreshToken         string
+	SessionToken         string
+	AccessToken          string
+	ExpiresAt            time.Time
+	AccountID            string
+	Email                string
+	PlanType             string
+	ProxyURL             string
+	CustomHeaders        map[string]string
+	UpstreamType         string
+	AntigravityProjectID string
+	// AntigravityPlanKey is the plan_allow key derived from the persisted
+	// entitlement tier ids (free/pro/ultra/standard, "api" for API keys).
+	// PlanType keeps Google's display name ("Google AI Pro") for the UI.
+	AntigravityPlanKey string
+	// AntigravityHardBlocked is a durable runtime fence restored from Google's
+	// authoritative permission/quota snapshots or a permanent OAuth refresh
+	// failure. It is kept separate from administrative DispatchPaused so a
+	// successful, generation-fenced sync can safely clear the provider fence.
+	AntigravityHardBlocked     bool
+	AntigravityHardBlockReason string
+	// antigravityQuota* 是 antigravity_quota 凭据投影出的调度排序键（已用百分比），
+	// 见 scheduling_usage_key.go；随控制面同步快照更新。antigravityCatalog
+	// 是同一快照的只读模型索引，随目录发布整体替换。
+	antigravityQuotaUsedPercent float64
+	antigravityQuotaObservedAt  time.Time
+	antigravityQuotaValid       bool
+	antigravityCatalog          *antigravityCatalogIndex
+	// AntigravityQuota 是 credentials JSON 中 antigravity_quota 的内存 V2 投影，
+	// 受 a.mu 保护；由账号装载、client.Sync 落库后与 outbox consumer 投影共同更新。
+	AntigravityQuota AntigravityQuotaSnapshot
+	// antigravityQuotaEpoch 是上述内存配额事实所属的失效纪元基线（credentials JSON 的
+	// antigravity_quota_epoch 键）。跨实例投影按它做单调判定：纪元递增即序号空间重新
+	// 初始化，更旧纪元的一切观测一律丢弃（Spec §4.3）。受 a.mu 保护。
+	antigravityQuotaEpoch int64
+	// antigravityPenalty 是 Antigravity 首绑/Fresh 选号避险使用的近期限流惩罚：
+	// 进程内、指数衰减、不落库（见 antigravity_ratelimit.go）。它只影响「下一个
+	// 新会话优先选谁」，不参与冷却判定，也不改变任何既有绑定语义。
+	// antigravityPenaltyAt 是最近一次记录惩罚的时刻。两者均受 a.mu 保护。
+	antigravityPenalty      float64
+	antigravityPenaltyAt    time.Time
+	BaseURL                 string
+	APIKey                  string
+	codexModelsSource       string
+	codexModelsRevision     int64
+	Models                  []string
+	ModelMapping            string
+	CodexClientMetadataMode string
+	// ResponsesIdentityMode controls gateway-generated identity for OpenAI Responses API accounts.
+	ResponsesIdentityMode string
+	IgnoreDefaultTier     bool
+	// CodexPassthroughMode 是 OpenAI Responses 中转账号的 Codex 身份透传档位
+	// （off / auto / always），见 codex passthrough 常量定义。
+	CodexPassthroughMode string
+	// ResponsesUpstreamTransport 是 OpenAI Responses 中转账号的上游传输
+	// （http / websocket）。空值和 http 都走 HTTP；websocket 只在该账号上拨
+	// Responses WebSocket，与全局 codex_force_websocket 无关。
+	ResponsesUpstreamTransport string
 	// CodexFingerprintMode 见 codex_fingerprint_mode.go：Codex 官方出站请求的
 	// 设备指纹收敛档位（off / device / session / full），默认 off。
 	CodexFingerprintMode string
@@ -96,6 +148,24 @@ type Account struct {
 	// 改写请求体 environment_context 里的时区与日期（见 proxy/codex_environment_context.go）；
 	// 空 = 不绑定、透传下游值。
 	Timezone string
+	// ClaudeFingerprintMode 见 claude_fingerprint_mode.go:Claude Code 出站身份头
+	// 收敛模式(preserve/force;空=跟随全局默认)。
+	ClaudeFingerprintMode string
+	// ClaudeAuthKind 见 claude_auth_kind.go:Claude 凭据形态(oauth / setup_token / api_key)。
+	ClaudeAuthKind string
+	ClaudeBaseURL  string
+	// Claude Code platform/version policy overrides. Empty values inherit the
+	// corresponding global policy from Store.
+	ClaudeClientPlatformOverride string
+	ClaudeVersionPolicyOverride  string
+	ClaudeClientVersionOverride  string
+	// Kiro 是 upstream_type=kiro 账号的专有凭据投影（见 kiro_account.go）。
+	Kiro KiroCredential
+	// OpenCode 是 upstream_type=opencode 账号的专有凭据投影（见 opencode_account.go）。
+	OpenCode OpenCodeCredential
+	// claudeSessionWindow 是 Claude 账号的全局默认并发会话窗口数(装载时从系统设置
+	// 快照,>0 时作为无账号级/分组覆盖时的基础并发回退)。
+	claudeSessionWindow int64
 	// Codex Agent Identity（auth_mode=agentIdentity）：不存 AT/RT，每次上游请求用
 	// agent_private_key(Ed25519, PKCS#8 base64) 动态签名。AgentTaskID 由 task 注册获得，
 	// 运行时缓存并落库(credentials.task_id)。
@@ -103,9 +173,52 @@ type Account struct {
 	AgentRuntimeID  string
 	AgentPrivateKey string
 	AgentTaskID     string
-	// CredentialGeneration fences asynchronous observations and refresh results against a credential change. CredentialFamilyID is stable across AT/RT rotation and is safe to use as a cross-instance lease key (it contains no credential).
-	CredentialGeneration           int64
-	CredentialFamilyID             string
+	// Grok OAuth 刷新元数据（upstream_type=grok 且 OAuth 凭据时有效）
+	GrokClientID      string
+	GrokTokenEndpoint string
+	GrokOIDCIssuer    string
+	GrokPrincipalType string
+	GrokPrincipalID   string
+	// CredentialGeneration fences every asynchronous Grok observation and OAuth
+	// refresh result. CredentialFamilyID is stable across AT/RT rotation and is
+	// safe to use as a cross-instance lease key (it contains no credential).
+	CredentialGeneration int64
+	CredentialFamilyID   string
+	// Grok live account facts are deliberately separate from PlanType. PlanType
+	// remains a legacy/JWT/archive display hint; only a fresh live plan may pass
+	// an API key plan_allow gate for Grok OAuth.
+	GrokLivePlan           string
+	GrokLivePlanObservedAt time.Time
+	GrokLivePlanExpiresAt  time.Time
+	GrokLivePlanKnown      bool
+	// GrokDisplayPlan is settings.subscription_tier_display. Like the display
+	// column it is a hint only; it never passes an authorization gate.
+	GrokDisplayPlan          string
+	GrokDisplayPlanExpiresAt time.Time
+	GrokAccessAllowed        *bool
+	GrokAccessExpiresAt      time.Time
+	GrokBillingExhausted     bool
+	GrokBillingExpiresAt     time.Time
+	GrokFactsGeneration      int64
+	// grokRouting 是按账号、凭据 generation 隔离的模型目录与协议能力快照。
+	// 目录本身由控制面同步并持久化；执行路径只读取这份不可变副本，不现场访问上游。
+	grokRouting     *GrokRoutingState
+	grokRuntimeSink grokRuntimeFactSink
+	// Last successfully persisted inference hint. It suppresses a database write
+	// on every token request while preserving DB-first semantics on changes.
+	grokRuntimeModelsHint           string
+	grokRuntimeModelsHintOrigin     string
+	grokRuntimeModelsHintGeneration int64
+	// grokRateLimit 是上游逐请求返回的配额余量快照（x-ratelimit-* 头）。
+	// 内存实时更新;dirty 位驱动 store 后台循环按分钟批量落库(grok_rate_limit 凭据)。
+	grokRateLimit        *GrokRateLimitSnapshot
+	grokRateLimitDirty   bool
+	grokRateLimitVersion uint64
+	// grokContextWindow 是上游 x-grok-context-window 响应头的观测值，用于推导
+	// 客户端压缩阈值。仅内存保留：值只能在收到响应后才知道，落库也救不了首个请求。
+	grokContextWindow int64
+	// grokFreeQuota 是免费额度耗尽 429 解析出的权威用量快照，随 credentials 落库。
+	grokFreeQuota                  *GrokFreeQuotaSnapshot
 	Status                         AccountStatus
 	CooldownUtil                   time.Time
 	CooldownReason                 string // rate_limited / rate_limited_5h / responses_rate_limited / unauthorized / 空
@@ -230,6 +343,10 @@ type Account struct {
 	// 仅内存态。刷新成功或人工清理(ClearCooldown)清零;达到
 	// permanentRefreshFailureTerminalLimit 后转 error 终态并退出恢复探测轮换。
 	PermanentRefreshFailures int
+	// claudeRefreshFailures / claudeRefreshNextRetryAt 记录 Claude OAuth
+	// 后台续期的瞬时错误退避状态（受 a.mu 保护）。刷新成功、凭据变更或人工清理后清零。
+	claudeRefreshFailures    int
+	claudeRefreshNextRetryAt time.Time
 	// LastFailureKind 记录最近一次失败的归因（与 ReportRequestFailure 的 kind
 	// 同义），仅内存态。用于把"传输层抖动"与"账号自身有问题"区分开，见
 	// recomputeSchedulerLocked 里对孤立断流的豁免。
@@ -407,11 +524,60 @@ func (a *Account) hasDispatchCredentialLocked() bool {
 	if a == nil {
 		return false
 	}
+	if a.isOpenAIResponsesAPILocked() {
+		return true
+	}
+	if a.isAntigravityAPILocked() {
+		if a.AntigravityHardBlocked {
+			return false
+		}
+		if strings.TrimSpace(a.APIKey) != "" {
+			return true
+		}
+		return strings.TrimSpace(a.AccessToken) != "" && strings.TrimSpace(a.AntigravityProjectID) != ""
+	}
+	if a.isGrokAPILocked() {
+		// API Key 直接可调度；OAuth 需等 AT 刷出（RT-only 由后台/lazy 刷新补齐）
+		return strings.TrimSpace(a.APIKey) != "" || strings.TrimSpace(a.AccessToken) != ""
+	}
+	if a.isOpenCodeLocked() {
+		return strings.TrimSpace(a.APIKey) != ""
+	}
 	if a.isCodexAgentIdentityLocked() {
 		// Agent Identity 无 AT：私钥即凭据，可直接调度（task_id 于请求前惰性注册）。
 		return true
 	}
 	return strings.TrimSpace(a.AccessToken) != ""
+}
+
+func (a *Account) IsOpenAIResponsesAPI() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.isOpenAIResponsesAPILocked()
+}
+
+func (a *Account) SupportsOpenAIResponsesModel(model string) bool {
+	if a == nil {
+		return false
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if !a.isRelayStyleLocked() || len(a.Models) == 0 {
+		return false
+	}
+	for _, candidate := range a.Models {
+		if strings.EqualFold(strings.TrimSpace(candidate), model) {
+			return true
+		}
+	}
+	return false
 }
 
 // SupportsCodexModel matches the effective text-model allowlist for a Codex account.
@@ -3320,6 +3486,27 @@ func (a *Account) NeedsUsageProbe(maxAge time.Duration) bool {
 	if a.hasCodexAuthorizationCooldownLocked() || (a.Status == StatusCooldown && a.CooldownReason == "unauthorized" && (a.CooldownUtil.IsZero() || now.Before(a.CooldownUtil))) {
 		return false // A native Codex 401 is verified by the dedicated recovery probe.
 	}
+	if a.hasCodexAuthorizationCooldownLocked() || (a.Status == StatusCooldown && a.CooldownReason == "unauthorized" && (a.CooldownUtil.IsZero() || now.Before(a.CooldownUtil))) {
+		return false // A native Codex 401 is verified by the dedicated recovery probe.
+	}
+	// Claude uses the native Messages endpoint rather than WHAM and may legally
+	// omit both unified quota windows. In that case the shared 7d validity bits
+	// remain false by design; use the provider observation timestamp to avoid
+	// sending a paid probe on every background sweep. A cooldown that has just
+	// expired is still worth one confirmation probe.
+	if a.isClaudeOAuthLocked() {
+		if a.Status == StatusCooldown && !a.CooldownUtil.IsZero() && !now.Before(a.CooldownUtil) {
+			return true
+		}
+		if a.UsagePercent5hValid && !a.Reset5hAt.IsZero() && !a.Reset5hAt.After(now) && a.UsageUpdatedAt5h.Before(a.Reset5hAt) {
+			return true
+		}
+		if a.UsagePercent7dValid && !a.Reset7dAt.IsZero() && !a.Reset7dAt.After(now) && a.UsageUpdatedAt.Before(a.Reset7dAt) {
+			return true
+		}
+		return a.usageObservedAt.IsZero() || now.Sub(a.usageObservedAt) > maxAge
+	}
+
 	// 「主动重置次数」只能由 wham 探针刷新（普通 /responses 流量不携带该字段），
 	// 因此用独立的 resetCreditsProbedAt 判断它是否过期。否则活跃账号的用量快照被
 	// 业务流量持续刷新，会让用量看起来一直"新鲜"，从而长期不触发 wham 探针、
@@ -3456,6 +3643,9 @@ func (a *Account) NeedsRecoveryProbe(minInterval time.Duration) bool {
 	if a.isNativeCodexBearerLocked() && a.Status == StatusError {
 		return false
 	}
+	if a.isNativeCodexBearerLocked() && a.Status == StatusError {
+		return false
+	}
 	if a.hasCodexAuthorizationCooldownLocked() {
 		if !a.hasUsableCodexProbeTokenLocked(time.Now()) && strings.TrimSpace(a.RefreshToken) == "" {
 			return false
@@ -3556,6 +3746,7 @@ type Store struct {
 	promptRiskTrustPolicies            map[string]database.PromptRiskTrustPolicy
 	usageProbeMu                       sync.RWMutex
 	usageProbe                         func(context.Context, *Account) error
+	claudeTokenRefresh                 func(context.Context, string, string) (*ClaudeTokenData, error)
 	usageProbeCompletion               func()
 	codexModelRefreshHook              func(*Account)
 	usageProbeBatch                    atomic.Bool
@@ -3567,6 +3758,7 @@ type Store struct {
 	autoCleanExpired                   atomic.Bool
 	lazyMode                           atomic.Bool
 	codexOAuthKeepalive                atomic.Bool
+	claudeOAuthKeepalive               atomic.Bool
 	autoCleanupBatch                   atomic.Bool
 	maxRetries                         atomic.Int64 // 请求失败最大重试次数（换号重试）
 	maxRateLimitRetries                atomic.Int64 // 429 最大换号重试次数
@@ -3637,6 +3829,7 @@ type Store struct {
 	codexWSStatelessSlots           atomic.Int64 // 每账号空白上游 WS 槽位预算，默认 8
 	codexWSDownstreamKeepaliveSlots atomic.Int64
 	overflowAutoCompactEnabled      atomic.Bool // 上下文超窗自动摘要重试（实验性，默认关闭，issue #415）
+	disableChatCompletions          atomic.Bool // 全局禁用 /v1/chat/completions 端点（默认关闭，issue #807）
 	compactViaResponsesEnabled      atomic.Bool // /v1/responses/compact 改写为 /responses body-signal 压缩，默认关闭
 	firstTokenExcludesWsAcquire     atomic.Bool // 落库 first_token_ms 扣除 WS 取连耗时，默认关闭
 
@@ -3663,24 +3856,40 @@ type Store struct {
 	// 智能刷新调度器
 	refreshScheduler atomic.Pointer[RefreshSchedulerIntegration]
 
-	allowRemoteMigration     atomic.Bool  // 是否允许远程迁移拉取账号
-	modelMapping             atomic.Value // 模型映射 JSON 字符串
-	codexModelMapping        atomic.Value // Codex 模型映射 JSON 字符串
-	codexPlanModels          codexPlanModelPolicy
-	codexModelAutoSyncMode   atomic.Value // string, off/free/all
-	payloadRules             atomic.Value // Payload 请求体重写规则 JSON 字符串
-	reasoningEffortModels    atomic.Value // 带思考强度的模型别名 JSON 数组
-	schedulerMode            atomic.Value // string: "round_robin" / "remaining_quota" / "fill_first" / "reset_5h_first"
-	affinityMode             atomic.Value // string: "bounded" / "off" / "strict"
-	affinitySpreadEnabled    atomic.Bool  // 新亲和键按 HRW 哈希散列选号(issue #484)
-	modelCooldownSettings    atomic.Value // database.ModelCooldownSettings
-	promptFilterConfig       atomic.Value // promptFilterConfigState
-	sessionMu                sync.RWMutex
-	sessionBindings          map[string]sessionAffinity
-	sessionSlotBufferEnabled atomic.Bool
-	sessionSlotBufferNS      atomic.Int64
-	sessionSlotSequence      uint64
-	sessionSlotReservations  map[int64]map[string][]uint64
+	allowRemoteMigration          atomic.Bool  // 是否允许远程迁移拉取账号
+	modelMapping                  atomic.Value // 模型映射 JSON 字符串
+	codexModelMapping             atomic.Value // Codex 模型映射 JSON 字符串
+	codexPlanModels               codexPlanModelPolicy
+	codexModelAutoSyncMode        atomic.Value // string, off/free/all
+	payloadRules                  atomic.Value // Payload 请求体重写规则 JSON 字符串
+	reasoningEffortModels         atomic.Value // 带思考强度的模型别名 JSON 数组
+	schedulerMode                 atomic.Value // string: "round_robin" / "remaining_quota" / "fill_first" / "reset_5h_first"
+	affinityMode                  atomic.Value // string: "bounded" / "off" / "strict"
+	affinitySpreadEnabled         atomic.Bool  // 新亲和键按 HRW 哈希散列选号(issue #484)
+	claudeFingerprintDefault      atomic.Value // string: Claude 指纹模式全局默认（preserve/force;空=preserve）
+	claudeDefaultTimezone         atomic.Value // string: 导入 Claude 账号时的默认 IANA 时区
+	claudeSecurityConfig          atomic.Value // ClaudeSecurityConfig: ClaudeCode 出站安全策略
+	claudeClientPolicy            atomic.Value // ClaudeClientPolicy: 全局 Claude Code 平台/版本策略快照
+	claudeSessionWindowLimit      atomic.Int64 // Claude 账号默认并发会话窗口数（0=用全局 maxConcurrency）
+	claudeCLIVersionSyncDisabled  atomic.Bool  // Claude CLI 版本自动同步是否关闭（零值=开启）
+	claudeCLIVersionSyncIntervalH atomic.Int64 // Claude CLI 版本同步间隔小时（0=默认 12）
+	claudeFirstTokenTimeoutSec    atomic.Int64 // Claude 路径首字超时秒（0=跟随全局）
+	claudeFirstTokenTimeoutSet    atomic.Bool  // 首字超时是否被显式设置过（否则取默认 120）
+	claudeStreamKeepaliveDisabled atomic.Bool  // Claude 流式首字前 SSE 保活是否关闭（零值=开启）
+	grokAffinityMode              atomic.Value // string: "follow" / "bounded" / "off" / "strict"（"follow"=跟随全局）
+	grokProbeEnabled              atomic.Bool  // 定期探测 Grok 账号状态是否开启（默认关）
+	grokProbeIntervalMin          atomic.Int64 // 定期探测间隔（分钟，默认 30，下限 grokProbeMinIntervalMinutes）
+	grokMaxRateLimitRetry         atomic.Int64 // Grok 请求限流(429)专属换号重试上限（0=跟随全局）
+	grokFollowUpEffort            atomic.Value // GrokFollowUpEffortConfig
+	grokQualityGuard              atomic.Value // GrokQualityGuardConfig（降智检测,issue #587）
+	modelCooldownSettings         atomic.Value // database.ModelCooldownSettings
+	promptFilterConfig            atomic.Value // promptFilterConfigState
+	sessionMu                     sync.RWMutex
+	sessionBindings               map[string]sessionAffinity
+	sessionSlotBufferEnabled      atomic.Bool
+	sessionSlotBufferNS           atomic.Int64
+	sessionSlotSequence           uint64
+	sessionSlotReservations       map[int64]map[string][]uint64
 
 	globalAutoPause5hThreshold    float64  // protected by mu
 	globalAutoPause7dThreshold    float64  // protected by mu
@@ -4142,7 +4351,46 @@ func (s *Store) WithModelCooldownFilterContext(ctx context.Context, model string
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := normalizeModelCooldownKey(model)
+	return func(acc *Account) bool {
+		if acc == nil || ctx.Err() != nil {
+			return false
+		}
+		if filter != nil && !filter(acc) {
+			return false
+		}
+		return s.ModelCooldownAllowsContext(ctx, acc, model)
+	}
+}
+
+// ModelCooldownAllowsContext checks the actual upstream model when its name
+// becomes known only after resolving a candidate account's mapping.
+func (s *Store) ModelCooldownAllowsContext(ctx context.Context, acc *Account, model string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if acc == nil || ctx.Err() != nil {
+		return false
+	}
+	blocked := s != nil && s.accountHasCachedModelCooldownContext(ctx, acc, model)
+	return ctx.Err() == nil && !blocked
+}
+
+// WithAntigravityCooldownFilterContext 是 Antigravity 渠道的跨实例模型冷却过滤。
+//
+// Antigravity 的一个公开档位（gemini-3.8-flash-high）可能与另一个档位
+// （gemini-3.8-flash-low）共用同一个上游 wire 模型（gemini-3.8-flash-tiered），
+// 而 Gemini 配额又按整个 family 计量。多实例部署时，另一实例写入的 wireModel 或
+// family 冷却在本实例的内存里不可见，只按 publicModel 过滤就会把已被上游限流的
+// 账号再次选中。这里对候选账号依次检查 publicModel、wireModel 与 familyKey 三个
+// 键的共享缓存冷却，命中即过滤，并把读到的远端冷却同步进本地账号。
+//
+// familyKey 由调用方决定：非 Gemini 模型传空串即可。ctx 取消时按「拒绝候选」处理，
+// 与 WithModelCooldownFilterContext 保持同一 fail-closed 语义。
+func (s *Store) WithAntigravityCooldownFilterContext(ctx context.Context, publicModel, wireModel, familyKey string, filter AccountFilter) AccountFilter {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	keys := antigravityCooldownFilterKeys(publicModel, wireModel, familyKey)
 	return func(acc *Account) bool {
 		if acc == nil || ctx.Err() != nil {
 			return false
@@ -4153,11 +4401,91 @@ func (s *Store) WithModelCooldownFilterContext(ctx context.Context, model string
 		if ctx.Err() != nil {
 			return false
 		}
-		if s == nil || key == "" {
+		if s == nil || len(keys) == 0 {
 			return true
 		}
-		blocked := s.accountHasCachedModelCooldownContext(ctx, acc, key)
-		return ctx.Err() == nil && !blocked
+		for _, key := range keys {
+			if s.accountHasCachedModelCooldownContext(ctx, acc, key) {
+				return false
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// antigravityCooldownFilterKeys 把 publicModel / wireModel / familyKey 归一化成去重后
+// 的冷却键列表（保持该顺序），空键与重复键被丢弃。
+func antigravityCooldownFilterKeys(publicModel, wireModel, familyKey string) []string {
+	keys := make([]string, 0, 3)
+	seen := make(map[string]struct{}, 3)
+	for _, model := range []string{publicModel, wireModel, familyKey} {
+		key := normalizeModelCooldownKey(model)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+// WithAntigravityAwareCooldownFilterContext 是「渠道未限定（auto Key）」请求的冷却过滤。
+//
+// 下游 Key 没有指定上游渠道时，候选池里既可能有 Antigravity 账号（native Gemini
+// generateContent/countTokens 被 antigravityOAuthChannelAccountFilter 硬限定为
+// Antigravity OAuth，Responses / Chat / Messages 也允许 Antigravity 账号），也可能有
+// 其它渠道的账号，而请求侧无法预先知道最终会落到哪一类。这里按候选账号自身的类型选择
+// 检查范围：
+//   - IsAntigravityAPI() 的候选：与 WithAntigravityCooldownFilterContext 完全一致的
+//     publicModel / wireModel / familyKey 三键检查（去重），闭合「另一实例写入的 wire
+//     或 family 冷却在本实例选号时看不见」的缺口；
+//   - 其它候选：与 WithModelCooldownFilterContext 完全一致的单一 publicModel 检查，
+//     行为不变。
+//
+// 下游 filter 对每个候选只调用一次（两个分支共用同一次求值）；ctx 取消时按「拒绝候选」
+// 处理，与上面两个过滤器保持同一 fail-closed 语义。
+func (s *Store) WithAntigravityAwareCooldownFilterContext(ctx context.Context, publicModel, wireModel, familyKey string, filter AccountFilter) AccountFilter {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	antigravityKeys := antigravityCooldownFilterKeys(publicModel, wireModel, familyKey)
+	publicKey := normalizeModelCooldownKey(publicModel)
+	return func(acc *Account) bool {
+		if acc == nil || ctx.Err() != nil {
+			return false
+		}
+		if filter != nil && !filter(acc) {
+			return false
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if s == nil {
+			return true
+		}
+		keys := antigravityKeys
+		if !acc.IsAntigravityAPI() {
+			// 非 Antigravity 候选只看 publicModel，与既有单键语义完全一致。
+			if publicKey == "" {
+				return true
+			}
+			keys = []string{publicKey}
+		}
+		for _, key := range keys {
+			if s.accountHasCachedModelCooldownContext(ctx, acc, key) {
+				return false
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+		}
+		return true
 	}
 }
 
@@ -4246,7 +4574,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	s.testModel.Store(settings.TestModel)
 	s.testContent.Store(NormalizeTestContent(settings.TestContent))
 	if err := s.SetBackgroundQuietHours(settings.BackgroundQuietHours); err != nil {
-		log.Printf("ignoring invalid inspection quiet periods: %v", err)
+		log.Printf("忽略无效的巡检暂停时段: %v", err)
 	}
 	s.SetBackgroundRefreshInterval(time.Duration(settings.BackgroundRefreshIntervalMinutes) * time.Minute)
 	s.SetUsageProbeMaxAge(time.Duration(settings.UsageProbeMaxAgeMinutes) * time.Minute)
@@ -4260,6 +4588,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	s.autoCleanExpired.Store(settings.AutoCleanExpired)
 	s.lazyMode.Store(settings.LazyMode)
 	s.codexOAuthKeepalive.Store(settings.CodexOAuthKeepaliveEnabled)
+	s.claudeOAuthKeepalive.Store(settings.ClaudeOAuthKeepaliveEnabled)
 	retries := int64(settings.MaxRetries)
 	if retries <= 0 {
 		retries = 2 // 默认重试 2 次
@@ -4327,6 +4656,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	s.codexWSStatelessSlots.Store(int64(database.NormalizeCodexWSStatelessSlots(settings.CodexWSStatelessSlots)))
 	s.SetCodexWSDownstreamKeepaliveSlots(settings.CodexWSDownstreamKeepaliveSlots)
 	s.overflowAutoCompactEnabled.Store(settings.OverflowAutoCompactEnabled)
+	s.disableChatCompletions.Store(settings.DisableChatCompletions)
 	s.compactViaResponsesEnabled.Store(settings.CompactViaResponsesEnabled)
 	s.codexPreflightSSEPassthroughEnabled.Store(settings.CodexPreflightSSEPassthroughEnabled)
 	s.firstTokenExcludesWsAcquire.Store(settings.FirstTokenExcludesWsAcquire)
@@ -4684,6 +5014,22 @@ func (s *Store) OverflowAutoCompactEnabled() bool {
 		return false
 	}
 	return s.overflowAutoCompactEnabled.Load()
+}
+
+// SetDisableChatCompletions 设置是否全局禁用 /v1/chat/completions 端点。
+func (s *Store) SetDisableChatCompletions(disabled bool) {
+	if s == nil {
+		return
+	}
+	s.disableChatCompletions.Store(disabled)
+}
+
+// DisableChatCompletions 返回是否全局禁用 /v1/chat/completions 端点。
+func (s *Store) DisableChatCompletions() bool {
+	if s == nil {
+		return false
+	}
+	return s.disableChatCompletions.Load()
 }
 
 // SetCompactViaResponsesEnabled 设置是否把 /v1/responses/compact 改写为 /responses body-signal 压缩。
@@ -5541,42 +5887,92 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 	st := row.GetCredential("session_token")
 	at := row.GetCredential("access_token")
 	upstreamType := row.GetCredential("upstream_type")
-	if isRemovedProviderUpstreamType(upstreamType) {
-		log.Printf("[账号 %d] 上游类型 %q 已不再支持（仅支持 ChatGPT/Codex 账号），跳过", row.ID, strings.ToLower(strings.TrimSpace(upstreamType)))
-		return nil
-	}
+	baseURL := row.GetCredential("base_url")
+	apiKey := row.GetCredential("api_key")
 	modelState := row.CodexModelState()
 	models := normalizeModelList(modelState.Models)
+	modelMapping := strings.TrimSpace(row.GetCredential("model_mapping"))
+	responsesIdentityMode := NormalizeResponsesIdentityMode(row.GetCredential(ResponsesIdentityModeCredentialKey))
+	codexClientMetadataMode := NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
+	codexPassthroughMode := NormalizeCodexPassthroughMode(row.GetCredential("codex_passthrough_mode"))
 	codexFingerprintMode := NormalizeCodexFingerprintMode(row.GetCredential(CodexFingerprintModeCredentialKey))
 	accountTimezone := NormalizeAccountTimezone(row.GetCredential(AccountTimezoneCredentialKey))
+	var claudeClientPlatformOverride, claudeVersionPolicyOverride, claudeClientVersionOverride, claudeAuthKind string
+	if strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamClaude) {
+		claudeClientPlatformOverride = strings.ToLower(strings.TrimSpace(row.GetCredential(ClaudeClientPlatformCredentialKey)))
+		claudeVersionPolicyOverride = strings.ToLower(strings.TrimSpace(row.GetCredential(ClaudeVersionPolicyCredentialKey)))
+		claudeClientVersionOverride = strings.TrimSpace(row.GetCredential(ClaudeClientVersionCredentialKey))
+		claudeAuthKind = InferClaudeAuthKind(row.GetCredential(ClaudeAuthKindCredentialKey), at, rt)
+	}
+	isOpenAIResponsesAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamOpenAIResponses) && strings.TrimSpace(baseURL) != "" && strings.TrimSpace(apiKey) != ""
+	responsesUpstreamTransport := ""
+	if isOpenAIResponsesAccount {
+		responsesUpstreamTransport = NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(OpenAIResponsesUpstreamTransportCredentialKey))
+	}
+	isGrokAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamGrok) && (strings.TrimSpace(apiKey) != "" || rt != "" || at != "")
+	isAntigravityAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamAntigravity) && (strings.TrimSpace(apiKey) != "" || rt != "" || at != "")
+	isKiroAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamKiro) && (strings.TrimSpace(apiKey) != "" || rt != "" || at != "")
+	isOpenCodeAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamOpenCode) && strings.TrimSpace(apiKey) != ""
 	// Agent Identity：无 AT/RT，凭 agent_private_key 动态签名，不能被下面的空凭据 guard 拒绝。
 	isAgentIdentityAccount := strings.EqualFold(strings.TrimSpace(row.GetCredential("auth_mode")), CodexAuthModeAgentIdentity) &&
 		strings.TrimSpace(row.GetCredential("agent_runtime_id")) != "" &&
 		strings.TrimSpace(row.GetCredential("agent_private_key")) != ""
-	if rt == "" && st == "" && at == "" && !isAgentIdentityAccount {
+	if rt == "" && st == "" && at == "" && !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isKiroAccount && !isOpenCodeAccount && !isAgentIdentityAccount {
 		log.Printf("[账号 %d] 缺少 refresh_token、session_token 和 access_token，跳过", row.ID)
 		return nil
 	}
 
 	account := &Account{
-		DBID:                    row.ID,
-		codexPlanModels:         &s.codexPlanModels,
-		CredentialGeneration:    row.CredentialGeneration,
-		CredentialFamilyID:      row.CredentialFamilyID,
-		RefreshToken:            rt,
-		SessionToken:            st,
-		ProxyURL:                strings.TrimSpace(row.ProxyURL),
-		CustomHeaders:           row.GetCredentialStringMap("custom_headers"),
-		UpstreamRequestIDHeader: row.GetCredential(UpstreamRequestIDHeaderCredentialKey),
-		HealthTier:              HealthTierWarm,
-		UpstreamType:            upstreamType,
-		Models:                  models,
-		codexModelsSource:       modelState.Source,
-		codexModelsRevision:     modelState.Revision,
-		CodexFingerprintMode:    codexFingerprintMode,
-		Timezone:                accountTimezone,
+		DBID:                         row.ID,
+		codexPlanModels:              &s.codexPlanModels,
+		CredentialGeneration:         row.CredentialGeneration,
+		CredentialFamilyID:           row.CredentialFamilyID,
+		RefreshToken:                 rt,
+		SessionToken:                 st,
+		ProxyURL:                     strings.TrimSpace(row.ProxyURL),
+		CustomHeaders:                row.GetCredentialStringMap("custom_headers"),
+		UpstreamRequestIDHeader:      row.GetCredential(UpstreamRequestIDHeaderCredentialKey),
+		HealthTier:                   HealthTierWarm,
+		UpstreamType:                 upstreamType,
+		AntigravityProjectID:         strings.TrimSpace(row.GetCredential("project_id")),
+		BaseURL:                      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		APIKey:                       strings.TrimSpace(apiKey),
+		Models:                       models,
+		codexModelsSource:            modelState.Source,
+		codexModelsRevision:          modelState.Revision,
+		ModelMapping:                 modelMapping,
+		ResponsesIdentityMode:        responsesIdentityMode,
+		IgnoreDefaultTier:            row.GetCredentialBool(IgnoreDefaultTierKey),
+		CodexClientMetadataMode:      codexClientMetadataMode,
+		CodexPassthroughMode:         codexPassthroughMode,
+		ResponsesUpstreamTransport:   responsesUpstreamTransport,
+		CodexFingerprintMode:         codexFingerprintMode,
+		Timezone:                     accountTimezone,
+		ClaudeFingerprintMode:        claudeFingerprintMode,
+		ClaudeAuthKind:               claudeAuthKind,
+		ClaudeBaseURL:                row.GetCredential(ClaudeBaseURLCredentialKey),
+		ClaudeClientPlatformOverride: claudeClientPlatformOverride,
+		ClaudeVersionPolicyOverride:  claudeVersionPolicyOverride,
+		ClaudeClientVersionOverride:  claudeClientVersionOverride,
+		claudeSessionWindow:          claudeSessionWindowForRow(upstreamType, s.ClaudeSessionWindowLimit()),
 	}
 	account.AddedAt.Store(row.CreatedAt.UnixNano())
+	if strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamClaude) {
+		if observedRaw := strings.TrimSpace(row.GetCredential(ClaudeUsageProbeAtCredentialKey)); observedRaw != "" {
+			if observedAt, parseErr := time.Parse(time.RFC3339, observedRaw); parseErr == nil {
+				// This is only a freshness hint; quota validity remains false until
+				// an actual Anthropic response supplies a window header.
+				account.MarkClaudeUsageObservation(observedAt)
+			} else {
+				log.Printf("[账号 %d] 解析 claude_usage_probe_at 失败: %v", row.ID, parseErr)
+			}
+		}
+		if nextRetryRaw := strings.TrimSpace(row.GetCredential(ClaudeRefreshNextRetryAtCredentialKey)); nextRetryRaw != "" {
+			if nextRetryAt := parseOAuthCredentialExpiry(nextRetryRaw); !nextRetryAt.IsZero() {
+				account.claudeRefreshNextRetryAt = nextRetryAt
+			}
+		}
+	}
 	if account.CredentialGeneration <= 0 {
 		account.CredentialGeneration = 1
 	}
@@ -5621,6 +6017,11 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.PlanType = row.GetCredential("plan_type")
 	}
 
+	// A native Codex account may already have a known plan while waiting for its first access token.
+	if !isGrokAccount && (at != "" || row.IsNativeCodexModelRow()) {
+		account.PlanType = row.GetCredential("plan_type")
+	}
+
 	// Agent Identity：填充签名凭据与身份信息（无 AT/RT，健康档直接置为 healthy）
 	if isAgentIdentityAccount {
 		account.CodexAuthMode = CodexAuthModeAgentIdentity
@@ -5652,6 +6053,17 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 				log.Printf("[账号 %d] 解析 expires_at 失败: %v", row.ID, err)
 			}
 		}
+	}
+	if account.isClaudeAPIKeyLocked() {
+		account.RefreshToken = ""
+		account.SessionToken = ""
+		account.ExpiresAt = time.Time{}
+	}
+	if isKiroAccount {
+		account.applyKiroRowLocked(row)
+	}
+	if isOpenCodeAccount {
+		account.applyOpenCodeRowLocked(row)
 	}
 	if subExp := row.GetCredential("subscription_expires_at"); subExp != "" {
 		if parsed, err := time.Parse(time.RFC3339, subExp); err == nil {
@@ -5823,6 +6235,27 @@ const (
 	// a scan that always times out would starve cross-process pickup forever.
 	dispatchStateReconcileTimeout = 30 * time.Second
 )
+
+func openAIResponsesRuntimeConfigDiffers(acc *Account, row *database.AccountRow) bool {
+	if acc == nil || row == nil ||
+		!strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), UpstreamOpenAIResponses) {
+		return false
+	}
+	acc.mu.RLock()
+	defer acc.mu.RUnlock()
+	return acc.CredentialGeneration != row.CredentialGeneration ||
+		!strings.EqualFold(strings.TrimSpace(acc.UpstreamType), UpstreamOpenAIResponses) ||
+		strings.TrimRight(strings.TrimSpace(acc.BaseURL), "/") != strings.TrimRight(strings.TrimSpace(row.GetCredential("base_url")), "/") ||
+		strings.TrimSpace(acc.APIKey) != strings.TrimSpace(row.GetCredential("api_key")) ||
+		!stringSliceEqual(acc.Models, normalizeModelList(row.GetCredentialStringSlice("models"))) ||
+		strings.TrimSpace(acc.ModelMapping) != strings.TrimSpace(row.GetCredential("model_mapping")) ||
+		acc.IgnoreDefaultTier != row.GetCredentialBool(IgnoreDefaultTierKey) ||
+		NormalizeResponsesIdentityMode(acc.ResponsesIdentityMode) != NormalizeResponsesIdentityMode(row.GetCredential(ResponsesIdentityModeCredentialKey)) ||
+		NormalizeCodexClientMetadataMode(acc.CodexClientMetadataMode) != NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode")) ||
+		NormalizeOpenAIResponsesUpstreamTransport(acc.ResponsesUpstreamTransport) != NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(OpenAIResponsesUpstreamTransportCredentialKey)) ||
+		strings.TrimSpace(acc.ProxyURL) != strings.TrimSpace(row.ProxyURL) ||
+		!stringMapEqual(acc.CustomHeaders, row.GetCredentialStringMap("custom_headers"))
+}
 
 // ReconcileDispatchState repairs the small runtime projection that can become
 // stale when another process updates the shared database. It is intentionally
@@ -6018,6 +6451,8 @@ func (s *Store) StartBackgroundRefresh() {
 	go func() {
 		defer s.wg.Done()
 		refreshTimer := time.NewTimer(s.backgroundRefreshDelay(time.Now()))
+		catalogTimer := time.NewTimer(10 * time.Second)
+		defer catalogTimer.Stop()
 		autoCleanupTicker := time.NewTicker(30 * time.Second)
 		fullUsageCleanupTicker := time.NewTicker(5 * time.Minute)
 		expiredCleanupTicker := time.NewTicker(15 * time.Minute)
@@ -6052,7 +6487,7 @@ func (s *Store) StartBackgroundRefresh() {
 			select {
 			case <-refreshTimer.C:
 				if s.GetLazyMode() {
-					if s.GetCodexOAuthKeepalive() {
+					if s.GetCodexOAuthKeepalive() || s.GetClaudeOAuthKeepalive() {
 						s.parallelRefreshAll(backgroundCtx)
 					}
 					s.TriggerUsageProbeAsync()
@@ -8715,6 +9150,7 @@ func (s *Store) AddAccounts(accounts []*Account) {
 			acc.AddedAt.Store(now)
 		}
 		acc.mu.Lock()
+		acc.grokRuntimeSink = s
 		acc.codexPlanModels = &s.codexPlanModels
 		acc.recomputeEffectiveIgnoreUsageLimitStatus(ignoreUsageLimit)
 		acc.recomputeEffectiveGroupBaseConcurrency(s)
@@ -9101,14 +9537,14 @@ func (s *Store) GetAPIKeyAllowedGroups(apiKeyID int64) []int64 {
 	return cloneInt64Slice(s.apiKeyAllowedGroups[apiKeyID])
 }
 
-// SetAPIKeyUpstreamChannel 设置某 API Key 的上游渠道限定（codex，空=不限）。
+// SetAPIKeyUpstreamChannel 设置某 API Key 的上游渠道限定（codex/grok/antigravity/claude/kiro/opencode，空=不限）。
 // 仅在取值真正变化时重建调度器。
 func (s *Store) SetAPIKeyUpstreamChannel(apiKeyID int64, channel string) {
 	if apiKeyID <= 0 {
 		return
 	}
 	channel = strings.ToLower(strings.TrimSpace(channel))
-	if channel != database.UpstreamChannelCodex {
+	if !database.IsValidUpstreamChannel(channel) {
 		channel = ""
 	}
 	s.apiKeyGroupsMu.Lock()
@@ -9190,7 +9626,7 @@ func (s *Store) APIKeyAllowsAccount(apiKeyID int64, acc *Account) bool {
 	noAffinityGroups := s.apiKeyNoAffinityGroupSets[apiKeyID]
 	allowedPlans := s.apiKeyAllowedPlanSets[apiKeyID]
 	s.apiKeyGroupsMu.RUnlock()
-	return apiKeyAllowsAccountConstraints(acc, allowedGroups, noAffinityGroups, allowedPlans)
+	return apiKeyAllowsAccountConstraints(acc, allowedGroups, noAffinityGroups, allowedPlans, channel)
 }
 
 // APIKeyRowAllowsAccount evaluates the current database row without relying on
@@ -9198,6 +9634,43 @@ func (s *Store) APIKeyAllowsAccount(apiKeyID int64, acc *Account) bool {
 func APIKeyRowAllowsAccount(row *database.APIKeyRow, acc *Account) bool {
 	if row == nil || acc == nil || row.ID <= 0 || !acc.AllowsAPIKey(row.ID) {
 		return false
+	}
+	groups := int64Set(normalizeAllowedGroupIDs(row.AllowedGroupIDs))
+	noAffinity := int64Set(normalizeAllowedGroupIDs(row.Limits.NoAffinityGroupIDs))
+	plans := make(map[string]struct{})
+	for _, plan := range normalizeAllowedPlans(row.Limits.PlanAllow) {
+		plans[plan] = struct{}{}
+	}
+	return apiKeyAllowsAccountConstraints(acc, groups, noAffinity, plans, row.Limits.ResolveUpstreamChannel())
+}
+
+func apiKeyAllowsAccountConstraints(acc *Account, allowedGroups, noAffinityGroups map[int64]struct{}, allowedPlans map[string]struct{}, channel string) bool {
+	// 渠道限定是硬门：grok 渠道只允许 Grok 账号，codex 渠道排除 Grok 账号。
+	switch channel {
+	case database.UpstreamChannelGrok:
+		if !acc.IsGrokAPI() {
+			return false
+		}
+	case database.UpstreamChannelCodex:
+		if acc.IsGrokAPI() || acc.IsAntigravityAPI() || acc.IsClaudeOAuth() || acc.IsKiro() || acc.IsOpenCode() {
+			return false
+		}
+	case database.UpstreamChannelAntigravity:
+		if !acc.IsAntigravityAPI() {
+			return false
+		}
+	case database.UpstreamChannelClaude:
+		if !acc.IsClaudeOAuth() {
+			return false
+		}
+	case database.UpstreamChannelKiro:
+		if !acc.IsKiro() {
+			return false
+		}
+	case database.UpstreamChannelOpenCode:
+		if !acc.IsOpenCode() {
+			return false
+		}
 	}
 	groups := int64Set(normalizeAllowedGroupIDs(row.AllowedGroupIDs))
 	noAffinity := int64Set(normalizeAllowedGroupIDs(row.Limits.NoAffinityGroupIDs))
@@ -9216,6 +9689,27 @@ func apiKeyAllowsAccountConstraints(acc *Account, allowedGroups, noAffinityGroup
 	defer acc.mu.RUnlock()
 	if len(allowedPlans) > 0 {
 		plan := lowerTrimPlan(acc.PlanType)
+		// Grok OAuth archive/JWT labels are not authorization facts. A plan
+		// whitelist is fail-closed unless /user returned an explicit fresh tier.
+		if acc.isGrokAPILocked() {
+			if strings.TrimSpace(acc.APIKey) != "" {
+				plan = "api"
+			} else if acc.GrokLivePlanKnown && acc.GrokFactsGeneration == acc.CredentialGeneration &&
+				!acc.GrokLivePlanExpiresAt.IsZero() && time.Now().Before(acc.GrokLivePlanExpiresAt) {
+				plan = CanonicalGrokLivePlanFilter(acc.GrokLivePlan)
+			} else {
+				return false
+			}
+		}
+		// Antigravity plan_type is Google's display name ("Google AI Pro");
+		// match the key derived from the entitlement tier id instead.
+		if acc.isAntigravityAPILocked() {
+			plan = acc.AntigravityPlanKey
+		}
+		// Kiro plan_type 是上游订阅标题原文，按关键词归一后再匹配。
+		if acc.isKiroLocked() {
+			plan = KiroPlanKey(acc.PlanType)
+		}
 		if _, ok := allowedPlans[plan]; !ok {
 			return false
 		}
@@ -9322,6 +9816,110 @@ func (s *Store) accountAllowedForAPIKey(acc *Account, apiKeyID int64) bool {
 		return false
 	}
 	return acc.AllowsAPIKey(apiKeyID) && s.APIKeyAllowsAccount(apiKeyID, acc)
+}
+
+func (s *Store) ApplyOpenAIResponsesConfig(dbID int64, baseURL, apiKey string, models []string, modelMapping, codexClientMetadataMode, codexPassthroughMode, proxyURL string) bool {
+	if s != nil && s.db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if row, err := s.db.GetAccountByID(ctx, dbID); err == nil &&
+			strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), UpstreamOpenAIResponses) {
+			return s.applyOpenAIResponsesConfig(ctx, row, dbID, baseURL, apiKey, models, modelMapping, codexClientMetadataMode, codexPassthroughMode, proxyURL)
+		}
+	}
+	return s.applyOpenAIResponsesConfig(context.Background(), nil, dbID, baseURL, apiKey, models, modelMapping, codexClientMetadataMode, codexPassthroughMode, proxyURL)
+}
+
+func (s *Store) applyOpenAIResponsesConfig(ctx context.Context, row *database.AccountRow, dbID int64, baseURL, apiKey string, models []string, modelMapping, codexClientMetadataMode, codexPassthroughMode, proxyURL string) bool {
+	acc := s.FindByID(dbID)
+	if acc == nil {
+		return false
+	}
+
+	normalizedBaseURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	effectiveAPIKey := strings.TrimSpace(apiKey)
+	credentialGeneration := int64(0)
+	loadedPersistedConfig := row != nil &&
+		strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), UpstreamOpenAIResponses)
+	if loadedPersistedConfig {
+		normalizedBaseURL = strings.TrimRight(strings.TrimSpace(row.GetCredential("base_url")), "/")
+		effectiveAPIKey = strings.TrimSpace(row.GetCredential("api_key"))
+		models = row.GetCredentialStringSlice("models")
+		modelMapping = row.GetCredential("model_mapping")
+		codexClientMetadataMode = row.GetCredential("codex_client_metadata_mode")
+		codexPassthroughMode = row.GetCredential("codex_passthrough_mode")
+		proxyURL = row.ProxyURL
+		credentialGeneration = row.CredentialGeneration
+	}
+
+	acc.mu.Lock()
+	identityChanged := normalizedBaseURL != strings.TrimRight(strings.TrimSpace(acc.BaseURL), "/") ||
+		((loadedPersistedConfig || effectiveAPIKey != "") && effectiveAPIKey != strings.TrimSpace(acc.APIKey)) ||
+		(credentialGeneration > 0 && credentialGeneration != acc.CredentialGeneration)
+	acc.UpstreamType = UpstreamOpenAIResponses
+	if normalizedBaseURL != strings.TrimRight(strings.TrimSpace(acc.BaseURL), "/") {
+		acc.IgnoreDefaultTier = false
+	}
+	acc.BaseURL = normalizedBaseURL
+	if loadedPersistedConfig || effectiveAPIKey != "" {
+		acc.APIKey = effectiveAPIKey
+	}
+	if credentialGeneration > 0 {
+		acc.CredentialGeneration = credentialGeneration
+	} else if identityChanged {
+		acc.CredentialGeneration++
+	}
+	acc.Models = normalizeModelList(models)
+	acc.ModelMapping = strings.TrimSpace(modelMapping)
+	acc.CodexClientMetadataMode = NormalizeCodexClientMetadataMode(codexClientMetadataMode)
+	acc.CodexPassthroughMode = NormalizeCodexPassthroughMode(codexPassthroughMode)
+	if loadedPersistedConfig {
+		acc.ResponsesIdentityMode = NormalizeResponsesIdentityMode(row.GetCredential(ResponsesIdentityModeCredentialKey))
+		acc.IgnoreDefaultTier = row.GetCredentialBool(IgnoreDefaultTierKey)
+		acc.ResponsesUpstreamTransport = NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(OpenAIResponsesUpstreamTransportCredentialKey))
+	}
+	acc.ProxyURL = strings.TrimSpace(proxyURL)
+	acc.Email = acc.BaseURL
+	acc.PlanType = "api"
+	if identityChanged {
+		acc.Status = StatusReady
+		acc.ErrorMsg = ""
+		acc.CooldownUtil = time.Time{}
+		acc.CooldownReason = ""
+		acc.HealthTier = HealthTierHealthy
+		acc.LatencyEWMA = 0
+		acc.SuccessStreak = 0
+		acc.FailureStreak = 0
+		acc.LastFailureKind = ""
+		acc.LastSuccessAt = time.Time{}
+		acc.LastFailureAt = time.Time{}
+		acc.LastUnauthorizedAt = time.Time{}
+		acc.LastRateLimitedAt = time.Time{}
+		acc.LastTimeoutAt = time.Time{}
+		acc.LastServerErrorAt = time.Time{}
+		acc.RecentResults = [20]uint8{}
+		acc.RecentResultsIdx = 0
+		acc.RecentResultsCnt = 0
+	} else if acc.Status != StatusError {
+		acc.HealthTier = HealthTierHealthy
+	}
+	acc.recomputeSchedulerLocked(s.maxConcurrency.Load())
+	acc.mu.Unlock()
+	if identityChanged {
+		atomic.StoreInt32(&acc.Disabled, 0)
+		s.deleteCachedAccountCooldown(acc.DBID)
+		s.ClearAllModelCooldowns(acc)
+		if s.db != nil {
+			clearCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			if err := s.db.ClearError(clearCtx, acc.DBID); err != nil {
+				log.Printf("[账号 %d] Responses API 身份变更后清理账号状态失败: %v", acc.DBID, err)
+			}
+			cancel()
+		}
+	}
+	s.invalidateRoutingSchedulers()
+	s.fastSchedulerUpdate(acc)
+	return true
 }
 
 // NormalizeAccountModels 归一化账号支持模型列表（去重、去空白、按字典序排序）。
@@ -10013,6 +10611,8 @@ func (s *Store) ClearCooldown(acc *Account) {
 	acc.CooldownReason = ""
 	// 人工清理即重新给自愈机会:重置死 RT 判定,恢复探测资格随之恢复。
 	acc.PermanentRefreshFailures = 0
+	acc.claudeRefreshFailures = 0
+	acc.claudeRefreshNextRetryAt = time.Time{}
 	acc.transientRateLimitBackoff = 0
 	acc.transientRateLimitUntil = time.Time{}
 	if acc.transientRateLimitTimer != nil {
@@ -11249,8 +11849,11 @@ func (s *Store) parallelRefreshAll(ctx context.Context) {
 	sem := make(chan struct{}, 10)
 	var wg sync.WaitGroup
 
+	lazyMode := s.GetLazyMode()
+	codexKeepalive := !lazyMode || s.GetCodexOAuthKeepalive()
+	claudeKeepalive := !lazyMode || s.GetClaudeOAuthKeepalive()
 	for i, acc := range accounts {
-		if !s.shouldBackgroundRefresh(acc, s.GetLazyMode()) {
+		if !s.shouldBackgroundRefreshForPolicy(acc, lazyMode, codexKeepalive, claudeKeepalive) {
 			continue
 		}
 
@@ -11283,7 +11886,708 @@ func (s *Store) refreshAccountForced(ctx context.Context, acc *Account) error {
 
 // refreshAccountWithOptions 刷新单个账号的 AT（带缓存锁与 token 缓存）
 func (s *Store) refreshAccountWithOptions(ctx context.Context, acc *Account, forceRefresh bool) error {
+	if acc.IsAntigravityAPI() {
+		acc.mu.RLock()
+		apiKey := strings.TrimSpace(acc.APIKey)
+		acc.mu.RUnlock()
+		if apiKey != "" {
+			return nil
+		}
+		return s.RefreshAntigravityAccount(ctx, acc)
+	}
+	// Grok 账号走 auth.x.ai 的 OAuth 刷新流程，与 ChatGPT 的 RT 刷新完全不同。
+	if acc.IsGrokAPI() {
+		return s.refreshGrokAccount(ctx, acc, forceRefresh)
+	}
+	// Claude Code OAuth 账号走 platform.claude.com 的 RT 刷新，请求体与端点均与
+	// ChatGPT 不同，单独处理。对所有非 claude 账号此分支恒不进入。
+	if acc.IsClaudeOAuth() {
+		return s.refreshClaudeAccount(ctx, acc, forceRefresh)
+	}
+	if acc.IsKiro() {
+		return s.refreshKiroAccount(ctx, acc, forceRefresh)
+	}
+	if acc.IsOpenCode() {
+		return nil
+	}
 	return s.refreshCodexAccount(ctx, acc, forceRefresh)
+}
+
+func antigravityCredentialFromStoreRow(row *database.AccountRow) AntigravityCredential {
+	if row == nil {
+		return AntigravityCredential{}
+	}
+	credential := AntigravityCredential{
+		AccessToken: row.GetCredential("access_token"), RefreshToken: row.GetCredential("refresh_token"),
+		IDToken: row.GetCredential("id_token"), Email: row.GetCredential("email"),
+		Name: row.GetCredential("name"), AvatarURL: row.GetCredential("avatar_url"),
+		ProjectID: row.GetCredential("project_id"), OAuthClientKey: row.GetCredential("oauth_client_key"),
+		ClientID: row.GetCredential("antigravity_client_id"), ClientSecret: row.GetCredential("antigravity_client_secret"),
+		Scope: row.GetCredential("oauth_scope"), UserProjectID: row.GetCredential(AntigravityUserProjectIDCredentialKey),
+	}
+	credential.ExpiresAt = parseOAuthCredentialExpiry(row.GetCredential("expires_at"))
+	return credential
+}
+
+func antigravityRefreshModels(result AntigravitySyncResult) []string {
+	return AntigravityDiscoveredModels(result.Quota)
+}
+
+// Keep the complete raw catalog in the quota snapshot, but never publish IDs
+// explicitly marked internal by the provider into the dispatch model list.
+func AntigravityDiscoveredModels(quota AntigravityQuotaSnapshot) []string {
+	internal := make(map[string]bool)
+	for _, id := range quota.InternalModelIDs {
+		internal[strings.ToLower(strings.TrimSpace(id))] = true
+	}
+	models := append([]string(nil), quota.CatalogModelIDs...)
+	for _, model := range quota.CatalogModels {
+		models = append(models, model.ModelID)
+	}
+	for _, model := range quota.Models {
+		if id := strings.TrimSpace(model.ModelID); id != "" {
+			models = append(models, id)
+		}
+	}
+	visible := models[:0]
+	for _, id := range models {
+		if !internal[strings.ToLower(strings.TrimSpace(id))] {
+			visible = append(visible, id)
+		}
+	}
+	return normalizeModelList(visible)
+}
+
+func antigravityCredentialRotated(row *database.AccountRow, credential AntigravityCredential) bool {
+	if row == nil || strings.TrimSpace(credential.AccessToken) == "" {
+		return false
+	}
+	return strings.TrimSpace(credential.AccessToken) != strings.TrimSpace(row.GetCredential("access_token")) ||
+		(strings.TrimSpace(credential.RefreshToken) != "" && strings.TrimSpace(credential.RefreshToken) != strings.TrimSpace(row.GetCredential("refresh_token"))) ||
+		strings.TrimSpace(credential.IDToken) != strings.TrimSpace(row.GetCredential("id_token"))
+}
+
+const (
+	antigravityIdentityRevalidationErrorPrefix         = "Antigravity credential rotated before Google identity could be reverified"
+	antigravityPermanentRefreshErrorCredentialKey      = "antigravity_permanent_refresh_error"
+	antigravityPendingRevalidationAccountCredentialKey = "antigravity_pending_revalidation_account_id"
+)
+
+// antigravityRowNeedsIdentityRevalidation 判断持久化账号行是否因换票后 /userinfo 未能
+// 完成身份复验而处于待复验隔离状态（且非永久刷新失败）。
+func antigravityRowNeedsIdentityRevalidation(row *database.AccountRow) bool {
+	if row == nil {
+		return false
+	}
+	syncErr := strings.TrimSpace(row.GetCredential("antigravity_sync_error"))
+	if !strings.HasPrefix(syncErr, antigravityIdentityRevalidationErrorPrefix) {
+		return false
+	}
+	if permanentErr := strings.TrimSpace(row.GetCredential(antigravityPermanentRefreshErrorCredentialKey)); permanentErr != "" && permanentErr == syncErr {
+		return false
+	}
+	return true
+}
+
+// antigravityRowHasPrincipalTransitionFence 判断持久化账号行是否正处于跨 Google 主体
+// 变更隔离状态（需管理端执行身份替换同步）。
+func antigravityRowHasPrincipalTransitionFence(row *database.AccountRow) bool {
+	if row == nil {
+		return false
+	}
+	syncErr := strings.ToLower(strings.TrimSpace(row.GetCredential("antigravity_sync_error")))
+	return strings.Contains(syncErr, "changed google principal")
+}
+
+// antigravityPriorSubjectID 提取账号在进入待复验或跨主体隔离前已确认的原始 Google 主体 ID。
+// 当账号处于待复验或跨主体隔离状态时，优先读取 antigravity_pending_revalidation_account_id
+// （含 "unknown" 哨兵），避免隔离期间写入的临时 account_id 在再次刷新时自证通过。
+func antigravityPriorSubjectID(row *database.AccountRow) string {
+	if row == nil {
+		return ""
+	}
+	if antigravityRowNeedsIdentityRevalidation(row) || antigravityRowHasPrincipalTransitionFence(row) {
+		if pending := strings.TrimSpace(row.GetCredential(antigravityPendingRevalidationAccountCredentialKey)); pending != "" {
+			return pending
+		}
+	}
+	return firstNonEmpty(
+		row.GetCredential("account_id"),
+		row.GetCredential(antigravityPendingRevalidationAccountCredentialKey),
+	)
+}
+
+// antigravitySubjectCredentialFamilyID 按 Google 主体 ID (sub) 计算标准凭据家族哈希。
+func antigravitySubjectCredentialFamilyID(profileID string) string {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("antigravity-credential-v1\x00google-sub\x00" + profileID))
+	return "ag_" + hex.EncodeToString(sum[:])
+}
+
+// antigravityRowMatchesSubjectFamily 判断账号持久化的 credential_family_id 是否已经
+// 绑定到指定的 Google 主体 profileID。
+func antigravityRowMatchesSubjectFamily(row *database.AccountRow, profileID string) bool {
+	if row == nil {
+		return false
+	}
+	expected := antigravitySubjectCredentialFamilyID(profileID)
+	if expected == "" {
+		return false
+	}
+	familyID := firstNonEmpty(row.CredentialFamilyID, row.GetCredential("credential_family_id"))
+	return strings.EqualFold(familyID, expected)
+}
+
+// antigravityIdentityTransitionTarget 判定当前同步结果是否发生了跨主体迁移或无法确认
+// 先前主体，返回需要记录的原主体描述与是否需要转入管理端身份同步隔离。
+func antigravityIdentityTransitionTarget(row *database.AccountRow, nextID string) (string, bool) {
+	nextID = strings.TrimSpace(nextID)
+	if nextID == "" {
+		return "", false
+	}
+	previousID := antigravityPriorSubjectID(row)
+	if (previousID == "" || previousID == "unknown") && antigravityRowMatchesSubjectFamily(row, nextID) {
+		previousID = nextID
+	}
+	if previousID == "unknown" {
+		return "unknown", true
+	}
+	if previousID != "" && previousID != nextID {
+		return previousID, true
+	}
+	if previousID == "" && (antigravityRowNeedsIdentityRevalidation(row) || antigravityRowHasPrincipalTransitionFence(row)) {
+		return "unknown", true
+	}
+	return previousID, false
+}
+
+func antigravityRefreshCredentialUpdates(row *database.AccountRow, result AntigravitySyncResult, syncErr error) (map[string]any, error) {
+	credential := result.Credential
+	updates := map[string]any{
+		"upstream_type": UpstreamAntigravity,
+		"access_token":  strings.TrimSpace(credential.AccessToken), "refresh_token": strings.TrimSpace(credential.RefreshToken),
+		"id_token": strings.TrimSpace(credential.IDToken), "oauth_client_key": strings.TrimSpace(credential.OAuthClientKey),
+		"antigravity_client_id": strings.TrimSpace(credential.ClientID), "antigravity_client_secret": strings.TrimSpace(credential.ClientSecret),
+		"oauth_scope": strings.TrimSpace(credential.Scope),
+		antigravityPermanentRefreshErrorCredentialKey: "",
+		"antigravity_last_sync_attempt_at":            time.Now().UTC().Format(time.RFC3339),
+	}
+	if credential.ExpiresAt.IsZero() {
+		updates["expires_at"] = ""
+	} else {
+		updates["expires_at"] = credential.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	previousID := antigravityPriorSubjectID(row)
+	nextID := strings.TrimSpace(result.Profile.ID)
+	if priorLabel, transitioned := antigravityIdentityTransitionTarget(row, nextID); transitioned {
+		// A rotated RT must not be lost, but it is equally unsafe to publish the
+		// new principal under the old project/catalog. Persist the new token
+		// generation in a quarantined shape; the administrative identity sync can
+		// then establish the replacement family and authoritative snapshots.
+		transitionErr := fmt.Sprintf("Antigravity refresh changed Google principal from %s to %s; administrative identity sync required", priorLabel, nextID)
+		updates["account_id"] = nextID
+		updates[antigravityPendingRevalidationAccountCredentialKey] = priorLabel
+		updates["email"] = strings.TrimSpace(result.Profile.Email)
+		updates["name"] = strings.TrimSpace(result.Profile.Name)
+		updates["avatar_url"] = strings.TrimSpace(result.Profile.Picture)
+		updates["verified_email"] = result.Profile.VerifiedEmail
+		updates["project_id"] = ""
+		updates["plan_type"] = ""
+		updates["models"] = []string{}
+		updates["antigravity_quota"] = ""
+		updates["antigravity_permissions"] = ""
+		updates["antigravity_entitlements"] = ""
+		updates["antigravity_last_synced_at"] = ""
+		updates["antigravity_sync_error"] = transitionErr
+		updates["antigravity_sync_warning"] = result.Warning
+		return updates, nil
+	}
+	if syncErr != nil {
+		if antigravityRowHasPrincipalTransitionFence(row) {
+			existingFence := strings.TrimSpace(row.GetCredential("antigravity_sync_error"))
+			updates[antigravityPendingRevalidationAccountCredentialKey] = firstNonEmpty(previousID, "unknown")
+			updates["project_id"] = ""
+			updates["plan_type"] = ""
+			updates["models"] = []string{}
+			updates["antigravity_quota"] = ""
+			updates["antigravity_permissions"] = ""
+			updates["antigravity_entitlements"] = ""
+			updates["antigravity_capabilities"] = ""
+			updates["antigravity_capability_last_probe_at"] = ""
+			updates["antigravity_catalog_source"] = ""
+			updates["antigravity_catalog_verified"] = false
+			updates["antigravity_last_synced_at"] = ""
+			updates["antigravity_sync_error"] = existingFence
+			updates["antigravity_sync_warning"] = result.Warning
+			return updates, nil
+		}
+		profileVerified := result.Profile.VerifiedEmail && strings.TrimSpace(result.Profile.ID) != "" && strings.TrimSpace(result.Profile.Email) != ""
+		if (antigravityCredentialRotated(row, credential) && !profileVerified) || antigravityRowNeedsIdentityRevalidation(row) {
+			// A rotating refresh token may belong to a different Google principal.
+			// Keep the newly issued token durable, but never publish it with the
+			// prior subject's project, catalog, quota, or capability proof.
+			quarantineErr := antigravityIdentityRevalidationErrorPrefix + ": " + syncErr.Error()
+			updates["account_id"] = ""
+			updates[antigravityPendingRevalidationAccountCredentialKey] = firstNonEmpty(previousID, "unknown")
+			updates["email"] = ""
+			updates["name"] = ""
+			updates["avatar_url"] = ""
+			updates["verified_email"] = false
+			updates["project_id"] = ""
+			updates["plan_type"] = ""
+			updates["models"] = []string{}
+			updates["antigravity_quota"] = ""
+			updates["antigravity_permissions"] = ""
+			updates["antigravity_entitlements"] = ""
+			updates["antigravity_capabilities"] = ""
+			updates["antigravity_capability_last_probe_at"] = ""
+			updates["antigravity_catalog_source"] = ""
+			updates["antigravity_catalog_verified"] = false
+			updates["antigravity_last_synced_at"] = ""
+			updates["antigravity_sync_error"] = quarantineErr
+			updates["antigravity_sync_warning"] = result.Warning
+			return updates, nil
+		}
+		updates["antigravity_sync_error"] = syncErr.Error()
+		updates["antigravity_sync_warning"] = result.Warning
+		return updates, nil
+	}
+	if strings.TrimSpace(credential.AccessToken) == "" {
+		return nil, fmt.Errorf("Antigravity refresh returned no access token")
+	}
+	quota, err := json.Marshal(result.Quota)
+	if err != nil {
+		return nil, err
+	}
+	updates["account_id"] = strings.TrimSpace(result.Profile.ID)
+	updates[antigravityPendingRevalidationAccountCredentialKey] = ""
+	updates["email"] = strings.TrimSpace(result.Profile.Email)
+	updates["name"] = strings.TrimSpace(result.Profile.Name)
+	updates["avatar_url"] = strings.TrimSpace(result.Profile.Picture)
+	updates["verified_email"] = result.Profile.VerifiedEmail
+	updates["models"] = antigravityRefreshModels(result)
+	updates["antigravity_quota"] = string(quota)
+	updates["antigravity_sync_error"] = ""
+	updates["antigravity_sync_warning"] = result.Warning
+	lastSyncedAt := result.Quota.UpdatedAt
+	if lastSyncedAt.IsZero() {
+		lastSyncedAt = time.Now().UTC()
+	}
+	updates["antigravity_last_synced_at"] = lastSyncedAt.UTC().Format(time.RFC3339)
+	if result.EntitlementsObserved {
+		permissions, marshalErr := json.Marshal(result.Entitlements)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		updates["project_id"] = strings.TrimSpace(result.Entitlements.ProjectID)
+		updates["plan_type"] = strings.TrimSpace(result.Entitlements.EffectiveTier)
+		updates["antigravity_permissions"] = string(permissions)
+		updates["antigravity_entitlements"] = string(permissions)
+	}
+	return updates, nil
+}
+
+func antigravityRowHasFreshAccess(row *database.AccountRow, previousAccessToken string) bool {
+	if row == nil {
+		return false
+	}
+	accessToken := strings.TrimSpace(row.GetCredential("access_token"))
+	if accessToken == "" || accessToken == strings.TrimSpace(previousAccessToken) || strings.TrimSpace(row.GetCredential("project_id")) == "" {
+		return false
+	}
+	expiresAt := parseOAuthCredentialExpiry(row.GetCredential("expires_at"))
+	return expiresAt.IsZero() || expiresAt.After(time.Now().Add(30*time.Second))
+}
+
+func (s *Store) publishAntigravityRuntimeRow(acc *Account, row *database.AccountRow) {
+	if s == nil || acc == nil || row == nil {
+		return
+	}
+	credential := antigravityCredentialFromStoreRow(row)
+	models := normalizeModelList(row.GetCredentialStringSlice("models"))
+	hardReason, permanentRefresh := antigravityPersistedHardFence(row)
+	now := time.Now()
+
+	acc.mu.Lock()
+	acc.CredentialGeneration = row.CredentialGeneration
+	acc.CredentialFamilyID = strings.TrimSpace(row.CredentialFamilyID)
+	acc.UpstreamType = strings.TrimSpace(row.GetCredential("upstream_type"))
+	acc.APIKey = strings.TrimSpace(row.GetCredential("api_key"))
+	acc.AccessToken = strings.TrimSpace(credential.AccessToken)
+	acc.RefreshToken = strings.TrimSpace(credential.RefreshToken)
+	acc.SessionToken = strings.TrimSpace(credential.IDToken)
+	acc.ExpiresAt = credential.ExpiresAt
+	acc.AccountID = strings.TrimSpace(row.GetCredential("account_id"))
+	acc.Email = strings.TrimSpace(row.GetCredential("email"))
+	acc.PlanType = strings.TrimSpace(row.GetCredential("plan_type"))
+	planKey := antigravityPlanKeyFromRow(row)
+	planKeyChanged := acc.AntigravityPlanKey != planKey
+	acc.AntigravityPlanKey = planKey
+	acc.AntigravityProjectID = strings.TrimSpace(row.GetCredential("project_id"))
+	acc.Models = models
+	acc.ProxyURL = strings.TrimSpace(row.ProxyURL)
+	acc.AntigravityHardBlocked = hardReason != ""
+	acc.AntigravityHardBlockReason = hardReason
+	acc.applyAntigravityQuotaSchedulingLocked(row.GetCredential("antigravity_quota"))
+	acc.antigravityQuotaEpoch = antigravityQuotaEpochFromRow(row)
+	if permanentRefresh {
+		acc.PermanentRefreshFailures = permanentRefreshFailureTerminalLimit
+	} else if hardReason == "" {
+		acc.PermanentRefreshFailures = 0
+	}
+	switch {
+	case hardReason != "":
+		acc.Status = StatusError
+		acc.ErrorMsg = hardReason
+		acc.CooldownUtil = time.Time{}
+		acc.CooldownReason = ""
+		acc.HealthTier = HealthTierRisky
+	case strings.EqualFold(strings.TrimSpace(row.Status), "error"):
+		acc.Status = StatusError
+		acc.ErrorMsg = strings.TrimSpace(row.ErrorMessage)
+		acc.CooldownUtil = time.Time{}
+		acc.CooldownReason = ""
+		if acc.HealthTier == HealthTierBanned {
+			acc.HealthTier = HealthTierRisky
+		}
+	case row.CooldownUntil.Valid && now.Before(row.CooldownUntil.Time):
+		acc.Status = StatusCooldown
+		acc.CooldownUtil = row.CooldownUntil.Time
+		acc.CooldownReason = strings.TrimSpace(row.CooldownReason)
+		acc.ErrorMsg = strings.TrimSpace(row.ErrorMessage)
+	default:
+		acc.Status = StatusReady
+		acc.ErrorMsg = ""
+		acc.CooldownUtil = time.Time{}
+		acc.CooldownReason = ""
+		if acc.HealthTier == HealthTierBanned {
+			acc.HealthTier = HealthTierWarm
+		}
+	}
+	acc.recomputeSchedulerLocked(s.maxConcurrency.Load())
+	acc.mu.Unlock()
+	atomic.StoreInt32(&acc.Disabled, 0)
+	if row.Enabled {
+		atomic.StoreInt32(&acc.DispatchPaused, 0)
+	} else {
+		atomic.StoreInt32(&acc.DispatchPaused, 1)
+	}
+	s.fastSchedulerUpdate(acc)
+	if planKeyChanged {
+		// plan_allow 受限 Key 的路由子池按成员缓存,套餐变化须重建。
+		s.invalidateRoutingSchedulers()
+	}
+	// 配额快照与硬围栏随本行一起刷新：门禁可能刚刚转为阻断或解除阻断（reset 到期、
+	// clear 动作、止血开关翻转），必须唤醒排队中的等待者立即重新求值，否则它们会
+	// 空等到超时（Spec §6.2 #2）。
+	s.notifySchedulerAvailability()
+}
+
+// reloadAntigravityRuntimeOrRemove reconciles a runtime account with the
+// durable row after a credential mutation. If the authoritative row cannot be
+// read, keeping the older in-memory credential dispatchable would be unsafe, so
+// the account is removed from the runtime pool until a later reload succeeds.
+func (s *Store) reloadAntigravityRuntimeOrRemove(ctx context.Context, acc *Account, accountID int64) (*database.AccountRow, error) {
+	current, err := s.db.GetAccountByID(ctx, accountID)
+	if err != nil {
+		s.RemoveAccount(accountID)
+		return nil, err
+	}
+	s.publishAntigravityRuntimeRow(acc, current)
+	return current, nil
+}
+
+func (s *Store) persistAntigravityPermanentRefreshFailure(ctx context.Context, acc *Account, row *database.AccountRow, refreshErr error) error {
+	if s == nil || s.db == nil || row == nil || refreshErr == nil {
+		return refreshErr
+	}
+	applied, err := s.db.MergeAccountCredentialsForGeneration(ctx, row.ID, row.CredentialGeneration, map[string]any{
+		"antigravity_sync_error":                      refreshErr.Error(),
+		antigravityPermanentRefreshErrorCredentialKey: refreshErr.Error(),
+		"antigravity_last_sync_attempt_at":            time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		s.RemoveAccount(row.ID)
+		return fmt.Errorf("persist permanent Antigravity refresh failure: %w", err)
+	}
+	_, reloadErr := s.reloadAntigravityRuntimeOrRemove(ctx, acc, row.ID)
+	if reloadErr != nil {
+		return fmt.Errorf("reload Antigravity account after refresh failure: %w", reloadErr)
+	}
+	if !applied {
+		return fmt.Errorf("Antigravity credential generation changed while recording permanent refresh failure")
+	}
+	return refreshErr
+}
+
+// antigravityFlightCoordinator 返回 Store 挂载的 Antigravity 控制面协调器
+// （Spec §4.2）。NewStore 已装配默认实例；对绕过 NewStore 的构造路径经
+// sync.Once 惰性兜底为 NewAntigravityCoordinator(4)，保证手动同步始终落入
+// 单账号 flight 单飞，不允许空转绕过协调器。
+func (s *Store) antigravityFlightCoordinator() *AntigravityCoordinator {
+	if s == nil {
+		return nil
+	}
+	s.antigravityCoordinatorMu.Do(func() {
+		if s.antigravityCoordinator == nil {
+			s.antigravityCoordinator = NewAntigravityCoordinator(4)
+		}
+	})
+	return s.antigravityCoordinator
+}
+
+// SyncAntigravityAccountForAdmin 是管理端手动同步的 Store 侧统一入口（Spec §9）：
+//   - 先取单账号 flight 互斥（opType manual_refresh，交互通道，不占后台许可）；
+//     同账号已有在途 flight 时在传入 ctx 范围内有界等待，ctx 取消即返回 ctx.Err()；
+//   - 再复用既有安全换票链路：稳定 credential family lease + DB-first
+//     generation CAS + 运行时投影（publishAntigravityRuntimeRow 内部随
+//     notifySchedulerAvailability 唤醒调度等待者）。
+//
+// 管理端因此不再直接 client.Sync，也不再绕过单飞与 family lease；账号不在运行时
+// 池时按持久化行先载入（与管理端 reload 的 LoadAccountByID 语义一致）。
+func (s *Store) SyncAntigravityAccountForAdmin(ctx context.Context, accountID int64) error {
+	if s == nil {
+		return fmt.Errorf("store is not initialized")
+	}
+	if s.db == nil {
+		return fmt.Errorf("Antigravity manual sync requires a database-backed store")
+	}
+	if accountID <= 0 {
+		return fmt.Errorf("invalid Antigravity account ID")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	coordinator := s.antigravityFlightCoordinator()
+	lease, err := coordinator.AcquireFlight(ctx, accountID, "manual_refresh")
+	if err != nil {
+		return fmt.Errorf("acquire Antigravity manual sync flight: %w", err)
+	}
+	defer lease.Release()
+
+	acc := s.FindByID(accountID)
+	if acc == nil {
+		if err := s.LoadAccountByID(ctx, accountID); err != nil {
+			return fmt.Errorf("load Antigravity account %d into runtime: %w", accountID, err)
+		}
+		acc = s.FindByID(accountID)
+	}
+	if acc == nil {
+		return fmt.Errorf("Antigravity account %d is unavailable in runtime", accountID)
+	}
+	return s.refreshAntigravityAccountDurable(ctx, acc, false)
+}
+
+// ErrAntigravityNoUsableProxy 表示代理池已启用但没有可用出口，控制面调用必须
+// fail-closed。哨兵错误供管理端 errors.Is 映射为对外统一文案。
+var ErrAntigravityNoUsableProxy = errors.New("Antigravity proxy pool is enabled but no usable proxy is available")
+
+// AntigravityAccessDeniedTag 是访问拒绝类硬围栏写入 accounts.error_message 的
+// 归属前缀；SetOwned/ClearOwned 只作用于带该前缀的行状态。
+const AntigravityAccessDeniedTag = "Antigravity access denied by Google"
+
+// ErrAntigravityAccessDenied 表示同步已把访问拒绝事实落库并投影为硬围栏。
+// 它是"已持久化的 Provider 拒绝"而非操作故障：管理端据此回显为成功+警告，
+// 与旧直连路径的 applyAntigravityAccessFence 契约保持一致。
+var ErrAntigravityAccessDenied = errors.New(AntigravityAccessDeniedTag)
+
+// ErrAntigravityCredentialGenerationChanged 表示本次同步结果因凭据代际被并发
+// 推进而作废（结果已丢弃，运行时已对齐 durable winner）。管理端映射为中文
+// 冲突文案，保持手动刷新的对外错误契约不变。
+var ErrAntigravityCredentialGenerationChanged = errors.New("Antigravity credential generation changed during refresh")
+
+// projectAntigravityManualAccessFence 把手动同步后的访问拒绝硬围栏投影到账号行
+// status/error_message（与管理端直连路径 SetOwnedAccountError 契约一致）；持久化
+// 事实恢复正常时按归属前缀回收行状态。401 恢复通道不改行状态，行为保持原样。
+func (s *Store) projectAntigravityManualAccessFence(ctx context.Context, row *database.AccountRow) {
+	if s == nil || s.db == nil || row == nil {
+		return
+	}
+	if reason := antigravityAccessFenceReasonFromRow(row); reason != "" {
+		_, _ = s.db.SetOwnedAccountError(ctx, row.ID, AntigravityAccessDeniedTag, AntigravityAccessDeniedTag+": "+reason)
+		return
+	}
+	_, _ = s.db.ClearOwnedAccountError(ctx, row.ID, AntigravityAccessDeniedTag)
+}
+
+// RefreshAntigravityAccount refreshes a Google OAuth credential after a
+// v1internal 401. Refreshes are serialized by the stable credential family,
+// re-read from the database after acquiring the lease, and published to
+// runtime only after a generation-fenced durable write succeeds.
+func (s *Store) RefreshAntigravityAccount(ctx context.Context, acc *Account) error {
+	return s.refreshAntigravityAccountDurable(ctx, acc, true)
+}
+
+// refreshAntigravityAccountDurable 是 401 恢复与手动同步共用的安全换票/同步链路：
+// 稳定 family lease + 租约内重读 + DB-first generation CAS + 运行时投影。
+// forceRotate=true（401 恢复通道）：调用方已被上游 401，即便存量 AT 名义未过期
+// 也强制换票；forceRotate=false（手动同步通道）：保留存量 AT，交给 client.Sync
+// 仅在临近过期/被拒时换票——手动刷新的价值在刷新 quota/项目事实，不应无条件
+// 消耗 RT 轮换。
+func (s *Store) refreshAntigravityAccountDurable(ctx context.Context, acc *Account, forceRotate bool) error {
+	if s == nil || acc == nil || !acc.IsAntigravityAPI() {
+		return fmt.Errorf("account is not an Antigravity account")
+	}
+	if s.db == nil || acc.DBID <= 0 {
+		return fmt.Errorf("Antigravity refresh requires a database-backed account")
+	}
+	acc.mu.RLock()
+	initialAccessToken := strings.TrimSpace(acc.AccessToken)
+	acc.mu.RUnlock()
+
+	for familyAttempt := 0; familyAttempt < 3; familyAttempt++ {
+		before, err := s.db.GetAccountByID(ctx, acc.DBID)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(strings.TrimSpace(before.GetCredential("upstream_type")), UpstreamAntigravity) ||
+			strings.TrimSpace(before.GetCredential("api_key")) != "" {
+			return fmt.Errorf("account is not an Antigravity OAuth account")
+		}
+		familyID := strings.TrimSpace(before.CredentialFamilyID)
+		if familyID == "" {
+			familyID, err = s.db.EnsureAccountCredentialFamilyID(ctx, before.ID, "")
+			if err != nil {
+				return fmt.Errorf("ensure Antigravity credential family: %w", err)
+			}
+		}
+		lease, err := s.acquireOAuthRefreshFamilyLease(ctx, familyID)
+		if err != nil {
+			return fmt.Errorf("acquire Antigravity OAuth refresh lease: %w", err)
+		}
+
+		familyChanged := false
+		refreshErr := func() error {
+			defer lease.Release()
+			lockedRow, reloadErr := s.db.GetAccountByID(lease.Context(), before.ID)
+			if reloadErr != nil {
+				return reloadErr
+			}
+			if strings.TrimSpace(lockedRow.CredentialFamilyID) != familyID {
+				familyChanged = true
+				return nil
+			}
+			if antigravityRowHasFreshAccess(lockedRow, initialAccessToken) {
+				criticalCtx := lease.CriticalContext()
+				cleared, clearErr := s.db.ClearCooldownIfReason(criticalCtx, lockedRow.ID, "unauthorized")
+				if cleared {
+					s.deleteCachedAccountCooldown(lockedRow.ID)
+				}
+				_, currentErr := s.reloadAntigravityRuntimeOrRemove(criticalCtx, acc, lockedRow.ID)
+				if currentErr != nil {
+					if clearErr != nil {
+						return fmt.Errorf("clear Antigravity unauthorized cooldown: %v; reload durable credential: %w", clearErr, currentErr)
+					}
+					return currentErr
+				}
+				if clearErr != nil {
+					return clearErr
+				}
+				return nil
+			}
+
+			credential := antigravityCredentialFromStoreRow(lockedRow)
+			if strings.TrimSpace(credential.RefreshToken) == "" {
+				return fmt.Errorf("Antigravity account has no refresh token")
+			}
+			groupIDs, groupErr := s.db.GetAccountGroupIDs(lease.Context(), lockedRow.ID)
+			if groupErr != nil {
+				return fmt.Errorf("load Antigravity account groups for proxy resolution: %w", groupErr)
+			}
+			routeAccount := &Account{DBID: lockedRow.ID, ProxyURL: strings.TrimSpace(lockedRow.ProxyURL), GroupIDs: groupIDs}
+			proxyURL, usableEgress := s.ResolveUsableProxyForAccount(routeAccount)
+			if !usableEgress {
+				return ErrAntigravityNoUsableProxy
+			}
+			client, clientErr := NewAntigravityClient(proxyURL)
+			if clientErr != nil {
+				return clientErr
+			}
+			if err := lease.Context().Err(); err != nil {
+				return err
+			}
+			// The caller reached this path after an upstream 401. Force the token
+			// exchange even when the stored expiry still claims the bearer is fresh.
+			// 手动同步不强制：保留存量 AT，由 client.Sync 在临近过期时才换票。
+			if forceRotate {
+				credential.AccessToken = ""
+			}
+			criticalCtx := lease.CriticalContext()
+			result, syncErr := client.Sync(criticalCtx, credential)
+			_, principalChanged := antigravityIdentityTransitionTarget(lockedRow, result.Profile.ID)
+			if syncErr != nil && !antigravityCredentialRotated(lockedRow, result.Credential) && !principalChanged {
+				if isNonRetryable(syncErr) {
+					return s.persistAntigravityPermanentRefreshFailure(criticalCtx, acc, lockedRow, syncErr)
+				}
+				return syncErr
+			}
+			updates, updateErr := antigravityRefreshCredentialUpdates(lockedRow, result, syncErr)
+			if updateErr != nil {
+				if antigravityCredentialRotated(lockedRow, result.Credential) {
+					s.RemoveAccount(lockedRow.ID)
+				}
+				return updateErr
+			}
+			_, applied, casErr := s.db.UpdateAccountCredentialsCAS(criticalCtx, lockedRow.ID, lockedRow.CredentialGeneration, updates)
+			if casErr != nil {
+				// The provider may already have consumed and rotated the refresh
+				// token. A failed/ambiguous durable write cannot safely leave the
+				// old credential dispatchable in memory.
+				s.RemoveAccount(lockedRow.ID)
+				return fmt.Errorf("persist Antigravity refreshed credential: %w", casErr)
+			}
+			if !applied {
+				current, currentErr := s.reloadAntigravityRuntimeOrRemove(criticalCtx, acc, lockedRow.ID)
+				if currentErr != nil {
+					return currentErr
+				}
+				if antigravityRowHasFreshAccess(current, lockedRow.GetCredential("access_token")) {
+					return nil
+				}
+				return fmt.Errorf("%w; discarded stale provider result", ErrAntigravityCredentialGenerationChanged)
+			}
+			cleared, clearErr := s.db.ClearCooldownIfReason(criticalCtx, lockedRow.ID, "unauthorized")
+			if cleared {
+				s.deleteCachedAccountCooldown(lockedRow.ID)
+			}
+			current, currentErr := s.reloadAntigravityRuntimeOrRemove(criticalCtx, acc, lockedRow.ID)
+			if currentErr != nil {
+				if clearErr != nil {
+					return fmt.Errorf("clear Antigravity unauthorized cooldown: %v; reload durable credential: %w", clearErr, currentErr)
+				}
+				return currentErr
+			}
+			if clearErr != nil {
+				return clearErr
+			}
+			if !forceRotate {
+				s.projectAntigravityManualAccessFence(criticalCtx, current)
+			}
+			if syncErr != nil {
+				if principalChanged || antigravityRowHasPrincipalTransitionFence(current) {
+					if reason, _ := antigravityPersistedHardFence(current); reason != "" {
+						return fmt.Errorf("%s: %w", reason, syncErr)
+					}
+				}
+				return syncErr
+			}
+			if reason, _ := antigravityPersistedHardFence(current); reason != "" {
+				if accessReason := antigravityAccessFenceReasonFromRow(current); accessReason != "" {
+					return fmt.Errorf("%w: %s", ErrAntigravityAccessDenied, accessReason)
+				}
+				return errors.New(reason)
+			}
+			return nil
+		}()
+		if familyChanged {
+			continue
+		}
+		return refreshErr
+	}
+	return fmt.Errorf("Antigravity credential family changed repeatedly during refresh")
 }
 
 // propagateSharedOAuthCredentials 将一次成功刷新得到的新凭据同步给使用同一旧 RT

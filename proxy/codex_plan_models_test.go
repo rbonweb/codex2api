@@ -159,7 +159,7 @@ func TestCodexPlanIndexedDispatchSkipsWaitForExcludedPool(t *testing.T) {
 	store.SetSchedulerEngine("indexed")
 	store.SetCodexPlanModelAllowlists(map[string][]string{"free": {"gpt-5.5"}})
 	h := NewHandler(store, nil, nil, nil)
-	opts := auth.SelectionOptions{Policy: auth.DispatchPolicyStandard, Model: "gpt-6.2-sol"}
+	opts := selectionOptionsForCandidatePool(nil, "gpt-6.2-sol", auth.DispatchPolicyStandard, true)
 	if h.codexPlanExcludesPool(7, opts) {
 		t.Fatal("empty pool must keep waiting for capacity")
 	}
@@ -174,12 +174,12 @@ func TestCodexPlanIndexedDispatchSkipsWaitForExcludedPool(t *testing.T) {
 	if h.codexPlanExcludesPool(7, auth.SelectionOptions{Model: "gpt-image-2"}) {
 		t.Fatal("text plan policy must not short-circuit media admission")
 	}
-	// An account outside the key's scope cannot serve the model, so it does not keep the wait alive.
-	scoped := &auth.Account{DBID: 2, AccessToken: "test-scoped", PlanType: "plus"}
-	scoped.SetAllowedAPIKeyIDs([]int64{7})
-	store.AddAccount(scoped)
+	// Another provider can route a public name through its own model mapping.
+	relay := &auth.Account{DBID: 2, UpstreamType: auth.UpstreamOpenAIResponses, BaseURL: "https://relay.example", APIKey: "test", Models: []string{"internal-target"}, ModelMapping: `{"gpt-6.2-sol":"internal-target"}`}
+	relay.SetAllowedAPIKeyIDs([]int64{7})
+	store.AddAccount(relay)
 	if h.codexPlanExcludesPool(7, opts) || !h.codexPlanExcludesPool(8, opts) {
-		t.Fatal("fast failure did not respect the key scope")
+		t.Fatal("fast failure did not respect the relay's key scope")
 	}
 	paid := &auth.Account{DBID: 3, AccessToken: "test-paid", PlanType: "plus"}
 	store.AddAccount(paid)

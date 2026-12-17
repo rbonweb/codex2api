@@ -16,7 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func newPagedAccountsHandler(t *testing.T, codexAccessTokens ...string) (*Handler, []int64) {
+func newPagedAccountsHandler(t *testing.T, codexAccessTokens ...string) (*Handler, []int64, []int64) {
 	t.Helper()
 	db := newTestAdminDB(t)
 	ctx := context.Background()
@@ -199,6 +199,7 @@ func TestAccountListTeamPlanIncludesCodexTeam5x(t *testing.T) {
 		{"team5x", database.UpstreamChannelCodex, team5x, "team", "active", true},
 		{"team5x raw plan", database.UpstreamChannelCodex, team5x, team5x, "active", true},
 		{"prolite", database.UpstreamChannelCodex, "prolite", "team", "active", false},
+		{"claude", database.UpstreamChannelClaude, team5x, "team", "active", false},
 		{"unauthorized", database.UpstreamChannelCodex, team5x, "team", "unauthorized", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

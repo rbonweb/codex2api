@@ -234,7 +234,7 @@ async function assertActionsFollowStatus(scope) {
  const history = scope.getByRole('button', {name: '检测记录', exact: true})
  await detect.waitFor()
  const group = detect.locator('..').locator('..')
- const badge = group.locator('[data-slot="badge"]').first()
+ const badge = group.locator('[data-slot="status-badge"]').first()
  const [statusBox, detectBox, historyBox] = await Promise.all([badge.boundingBox(), detect.boundingBox(), history.boundingBox()])
  assert.ok(detectBox.x > statusBox.x + statusBox.width, 'detect follows the status badge')
  assert.ok(historyBox.x > detectBox.x, 'history follows detect')
@@ -276,8 +276,7 @@ test('account table, card and detail show their independent intelligence history
  await page.screenshot({ path: path.join(artifactDir, 'accounts-card-mobile.png'), fullPage: true })
  await page.setViewportSize({width:1280,height:900})
  await page.locator('.codex-account-card__actions').getByRole('button', { name: '查看详情', exact: true }).click()
- // Existing account detail opens the quick-config sheet above the detail sheet.
- await page.keyboard.press('Escape')
+ // Detail and quick config share one drawer; "查看详情" opens it on the overview tab.
  await page.getByRole('dialog').getByLabel('最近 20 次降智检测，由旧到新').waitFor()
  await assertActionsFollowStatus(page.getByRole('dialog'))
  await page.screenshot({ path: path.join(artifactDir, 'accounts-detail.png'), fullPage: true })
@@ -303,9 +302,34 @@ test('account bar shows recovery progress and persisted next probe', async t => 
  await page.screenshot({path:path.join(artifactDir,'account-recovering.png'),fullPage:true})
 })
 
+
+test('source switches preserve legacy defaults, change independently and save without altering adaptive policy', async t => {
+ const page = await fixture(t)
+ const source = label => page.getByRole('switch', {name: label + ' 自动降智检测', exact: true})
+ for (const [label, value] of [['GPT / Codex','true'],['Claude','true'],['Grok','false'],['Antigravity','false']]) {
+  assert.equal(await source(label).getAttribute('aria-checked'), value)
+ }
+ await source('Claude').click()
+ assert.equal(await source('GPT / Codex').getAttribute('aria-checked'), 'true')
+ assert.equal(await source('Antigravity').getAttribute('aria-checked'), 'false')
+ await source('Grok').click()
+ assert.equal(await source('Claude').getAttribute('aria-checked'), 'false')
+ await page.getByLabel('Grok 检测模型', {exact:true}).fill('grok-4.7')
+ assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.name==='saveIntelligenceSettings').length),0)
+ await page.getByRole('button',{name:'保存配置',exact:true}).click()
+ await page.getByRole('button',{name:'保存配置',exact:true,disabled:true}).waitFor()
+ const config = await page.evaluate(()=>window.__config)
+ assert.deepEqual(config.channels, {codex:true,claude:false,grok:true,antigravity:false})
+ assert.equal(config.grok_model,'grok-4.7')
+ assert.equal(config.enabled,false)
+ assert.equal(config.pause_initial_seconds,1800)
+ assert.equal(config.recovery_initial_seconds,300)
+ assert.equal(config.adaptive_enabled,false)
+})
+
 test('adding a question works on insecure HTTP origins without crypto.randomUUID', async t => {
  const page = await fixture(t)
- // Simulate an insecure context (plain HTTP site): randomUUID is missing but getRandomValues is still there.
+ // 模拟非安全上下文（HTTP 站点）：randomUUID 不存在，但 getRandomValues 仍在。
  await page.evaluate(() => {
   const source = window.crypto
   const getRandomValues = source.getRandomValues.bind(source)

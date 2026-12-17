@@ -14,7 +14,7 @@ into the synchronized CLI version using `{{codex_cli_version}}`:
 The account stores the template. HTTP requests, compact requests, new upstream
 WebSocket handshakes, and maintenance requests expand it at send time from one
 runtime version snapshot. Existing literal overrides keep their behavior.
-Other headers do not expand this token.
+Other headers and non-Codex relay accounts do not expand this token.
 
 The selected version is the greater of the built-in CLI version and the valid
 successfully synchronized CLI version. Failed synchronization retains the last

@@ -29,12 +29,10 @@ function useCountdownRemaining(until: string): string {
   return `${seconds}s`;
 }
 
-// UsingCreditsBadge follows the rate-limit badge: the account still shows as rate limited
-// (the usage window really is full), and this badge says "credits are standing in for the
-// limit, so the account still takes part in scheduling".
-// The backend using_credits flag already evaluates every precondition (both switches, a real
-// balance right now, a really full window); this component only displays it and never
-// recomputes, so the two sides cannot drift apart.
+// UsingCreditsBadge 紧跟在限流徽章后面：账号显示仍是「限流」（用量窗口客观上确实打满了），
+// 这个积分徽章表示"正在用积分顶替限流，因此仍在参与调度"。
+// 后端 using_credits 已经算过全部前提（两个开关 + 当下确有余额 + 窗口真打满），
+// 这里只负责显示，不重算，避免两边判定漂移。
 export function UsingCreditsBadge({
   account,
 }: {
@@ -42,9 +40,8 @@ export function UsingCreditsBadge({
 }) {
   const { t } = useTranslation();
   if (!account.using_credits) return null;
-  // Icon only: the balance is already shown in the badge under the email, so repeating it
-  // here is redundant and would stretch the gap between "rate limited | 7d" and the
-  // countdown. The meaning is carried by title / aria-label.
+  // 纯图标：余额已经在邮箱下方的徽章里显示过，这里再写一遍是重复信息，
+  // 而且会把「限流 | 7d」和倒计时之间撑开。语义靠 title / aria-label 承载。
   return (
     <span
       className="inline-flex size-5 shrink-0 items-center justify-center rounded-md border border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300"
@@ -56,7 +53,7 @@ export function UsingCreditsBadge({
   );
 }
 
-// Cooldown countdown component
+// 冷却倒计时组件
 export function CooldownTimer({ until }: { until: string }) {
   const remaining = useCountdownRemaining(until);
   const title = formatBeijingTime(until);

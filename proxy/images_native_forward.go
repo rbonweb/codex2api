@@ -61,6 +61,7 @@ func (h *Handler) executeNativeImagesRequest(c *gin.Context, account *auth.Accou
 	}
 	ApplyCodexFingerprintHeaders(req.Header, account, headers)
 	applyAccountCustomHeaders(req, account)
+	CurrentUpstreamHeaderOverrides().Apply(req.Header)
 	req.Header.Set("Authorization", "Bearer "+token)
 	if accountID != "" {
 		req.Header.Set("Chatgpt-Account-Id", accountID)
@@ -177,7 +178,7 @@ func (h *Handler) forwardNativeImagesRequest(c *gin.Context, inboundEndpoint, se
 			SendAPIKeyLimitError(c, http.StatusTooManyRequests, msg)
 		} else if h.accountPoolConcurrencySaturated(apiKeyID, excluded, eligible, dispatchPolicyForModel(sentModel)) {
 			setConcurrencySaturatedRetryAfter(c)
-			c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+			c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 		} else {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": ErrorTypeServerError, "code": ErrorCodeNoAvailableAccount, "message": "No eligible Codex OAuth account is available for native Images"}})
 		}

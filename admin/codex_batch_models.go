@@ -25,40 +25,40 @@ type batchCodexModelsRequest struct {
 
 func (req *batchCodexModelsRequest) validate() error {
 	if (req.IDs == nil) == (req.Selector == nil) {
-		return errors.New("provide either ids or selector, not both")
+		return errors.New("请提供 ids 或 selector，且只能选择一种")
 	}
 	if req.Selector != nil && !strings.EqualFold(strings.TrimSpace(req.Selector.Channel), database.UpstreamChannelCodex) {
-		return errors.New("selector.channel must be codex")
+		return errors.New("selector.channel 必须为 codex")
 	}
 	if req.IDs != nil {
 		if len(*req.IDs) == 0 {
-			return errors.New("ids must not be empty")
+			return errors.New("ids 不能为空")
 		}
 		for _, id := range *req.IDs {
 			if id <= 0 {
-				return errors.New("account IDs must be positive integers")
+				return errors.New("账号 ID 必须为正整数")
 			}
 		}
 	}
 	switch req.Action {
 	case "set":
 		if req.Models == nil {
-			return errors.New("provide models to set the list, or pass [] explicitly to clear it")
+			return errors.New("设置名单请提供 models，清空名单请显式传入 []")
 		}
 		models, err := normalizeCodexModelList(*req.Models)
 		if err != nil {
 			return err
 		}
 		if len(models) == 0 && len(*req.Models) != 0 {
-			return errors.New("pass models: [] explicitly to clear the list")
+			return errors.New("清空名单请显式传入 models: []")
 		}
 		req.Models = &models
 	case "sync":
 		if req.Models != nil {
-			return errors.New("omit models when syncing from upstream")
+			return errors.New("从上游同步时请省略 models")
 		}
 	default:
-		return errors.New("action must be set or sync")
+		return errors.New("action 必须为 set 或 sync")
 	}
 	return nil
 }
@@ -71,7 +71,7 @@ func (h *Handler) BatchCodexModels(c *gin.Context) {
 	// A misspelled selector field must not broaden an operation to the whole pool.
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
-		writeError(c, http.StatusBadRequest, "invalid request body or unsupported field")
+		writeError(c, http.StatusBadRequest, "请求格式错误或包含不支持的字段")
 		return
 	}
 	if err := req.validate(); err != nil {
@@ -79,7 +79,7 @@ func (h *Handler) BatchCodexModels(c *gin.Context) {
 		return
 	}
 	if h.db == nil || h.store == nil {
-		writeError(c, http.StatusServiceUnavailable, "account storage is unavailable")
+		writeError(c, http.StatusServiceUnavailable, "账号存储不可用")
 		return
 	}
 	ctx, cancel := context.WithCancel(c.Request.Context())
@@ -139,7 +139,7 @@ func (h *Handler) BatchCodexModels(c *gin.Context) {
 	if stream {
 		sendSSEJSON(c, state)
 	} else {
-		c.JSON(http.StatusOK, struct {
+		writeLocalizedJSON(c, http.StatusOK, struct {
 			batchOperationEvent
 			Results []batchOperationEvent `json:"results"`
 		}{state, results})
@@ -192,30 +192,30 @@ func (h *Handler) applyBatchCodexModels(ctx context.Context, req batchCodexModel
 	}
 	row, err := h.db.GetAccountByID(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fail(http.StatusNotFound, "account not found or already deleted")
+		return fail(http.StatusNotFound, "账号不存在或已删除")
 	}
 	if err != nil {
-		return fail(http.StatusInternalServerError, "failed to read the account")
+		return fail(http.StatusInternalServerError, "读取账号失败")
 	}
 	event.AccountName, event.AccountEmail = row.Name, row.GetCredential("email")
 	if !row.IsNativeCodexModelRow() {
-		return fail(http.StatusBadRequest, "only native Codex accounts are supported")
+		return fail(http.StatusBadRequest, "仅支持原生 Codex 账号")
 	}
 	if req.Action == "set" {
 		if err := h.saveManualCodexModelsByID(ctx, id, *req.Models); err != nil {
-			return fail(http.StatusInternalServerError, "failed to save the model list: "+security.SanitizeLog(err.Error()))
+			return fail(http.StatusInternalServerError, "保存模型名单失败："+security.SanitizeLog(err.Error()))
 		}
-		event.Message = fmt.Sprintf("set %d supported models", len(*req.Models))
+		event.Message = fmt.Sprintf("已设置 %d 个支持模型", len(*req.Models))
 		if len(*req.Models) == 0 {
-			event.Message = "cleared the account list; the plan rule applies again"
+			event.Message = "已清空账号名单，恢复继承套餐规则"
 		}
 	} else {
 		account := h.store.FindByID(id)
 		if isAgentIdentityCredentialRow(row) {
-			return fail(http.StatusBadRequest, "signed (Agent Identity) accounts cannot sync a model list from upstream")
+			return fail(http.StatusBadRequest, "签名账号不支持从上游同步模型清单")
 		}
 		if account == nil || !isCodexOAuthAccount(account) || account.GetAccessToken() == "" {
-			return fail(http.StatusConflict, "the account has no usable access token; refresh it and retry")
+			return fail(http.StatusConflict, "账号缺少可用访问令牌，请刷新后重试")
 		}
 		models, err := h.syncAndSaveCodexModels(ctx, account)
 		if err != nil {
@@ -225,9 +225,9 @@ func (h *Handler) applyBatchCodexModels(ctx context.Context, req batchCodexModel
 			} else if errors.Is(err, context.DeadlineExceeded) {
 				status = http.StatusGatewayTimeout
 			}
-			return fail(status, "failed to sync the model list: "+security.SanitizeLog(err.Error()))
+			return fail(status, "同步模型名单失败："+security.SanitizeLog(err.Error()))
 		}
-		event.Message = fmt.Sprintf("synced and saved %d models from upstream", len(models))
+		event.Message = fmt.Sprintf("已从上游同步并保存 %d 个模型", len(models))
 	}
 	event.Status, event.HTTPStatus = "success", http.StatusOK
 	return event

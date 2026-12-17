@@ -24,14 +24,11 @@ type CodexOutboundClientIdentity struct {
 // ResolveCodexOutboundClientIdentity 将版本不可用错误传到出站前的调用者。
 func ResolveCodexOutboundClientIdentity(input CodexClientIdentityInput) (CodexOutboundClientIdentity, error) {
 	settings := CurrentRuntimeSettings()
-	// Forced client emulation takes priority over device stabilization so a downstream
-	// profile cannot override the configured client identity.
+	// 强制模拟优先于设备稳定化，避免下游画像覆盖已配置的客户端身份。
 	if settings.ClientCompatMode != ClientCompatModeForce && IsDeviceProfileStabilizationEnabled(input.DeviceConfig) {
-		// When "preserve client" is selected explicitly, a recognized official client
-		// identity wins over the stabilization fallback profile. Stabilization is on by
-		// default, so returning the device profile first would rewrite legitimate clients
-		// whose version is below the built-in TUI baseline (for example Windows Desktop)
-		// into the default macOS codex-tui (upstream issue #899).
+		// 显式选择「保留客户端」时，已识别的官方客户端身份优先于稳定化兜底画像。
+		// 稳定化默认开启，若先返回设备画像，Windows Desktop 等版本低于内置 TUI
+		// 基线的合法客户端会被改写成默认 macOS codex-tui（issue #899）。
 		if settings.ClientCompatMode == ClientCompatModePreserve {
 			if identity, ok := preservedOfficialCodexClientIdentity(input); ok {
 				return identity, nil
@@ -72,11 +69,9 @@ func codexIdentityVersionFloor(settings RuntimeSettings) string {
 	return ""
 }
 
-// preservedOfficialCodexClientIdentity returns the official client identity that can be
-// passed through in "preserve client" mode. An explicitly configured outbound UA
-// (CODEX_USER_AGENT) still wins and is never overridden by the downstream UA. Only a full
-// official UA whose version can be parsed is passed through; unrecognized clients keep
-// falling back to device stabilization.
+// preservedOfficialCodexClientIdentity 返回「保留客户端」模式下可直接透传的官方客户端
+// 身份。显式配置的出站 UA（CODEX_USER_AGENT）仍然优先，不会被下游 UA 覆盖。
+// 只透传能解析出版本的完整官方 UA；无法识别的客户端继续走设备稳定化兜底。
 func preservedOfficialCodexClientIdentity(input CodexClientIdentityInput) (CodexOutboundClientIdentity, bool) {
 	if input.DeviceConfig != nil && strings.TrimSpace(input.DeviceConfig.UserAgent) != "" {
 		return CodexOutboundClientIdentity{}, false

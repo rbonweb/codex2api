@@ -52,7 +52,7 @@ func codexBatchJSON(t *testing.T, h *Handler, payload any) codexBatchTestResult 
 }
 
 func TestCodexBatchModelsFixedAcrossFilteredPagesAndClear(t *testing.T) {
-	h, codex := newPagedAccountsHandler(t)
+	h, codex, grok := newPagedAccountsHandler(t)
 	ctx := context.Background()
 	rules := map[string][]string{"free": {"gpt-5.5"}}
 	if err := h.db.UpdateSystemSettings(ctx, &database.SystemSettings{CodexPlanModelAllowlists: rules}); err != nil {
@@ -88,11 +88,11 @@ func TestCodexBatchModelsFixedAcrossFilteredPagesAndClear(t *testing.T) {
 			t.Errorf("free row %d missing override", id)
 		}
 	}
-	if len(modelsFor(codex[0])) != 0 {
-		t.Fatal("filtered operation modified another plan")
+	if len(modelsFor(codex[0])) != 0 || len(modelsFor(grok[0])) != 0 {
+		t.Fatal("filtered operation modified another plan or channel")
 	}
-	res = codexBatchJSON(t, h, map[string]any{"ids": []int64{free[0], free[0], 999999}, "action": "set", "models": []string{}})
-	if res.Success != 1 || res.Failed != 1 || res.Total != 2 || len(res.Results) != 2 {
+	res = codexBatchJSON(t, h, map[string]any{"ids": []int64{free[0], free[0], grok[0], 999999}, "action": "set", "models": []string{}})
+	if res.Success != 1 || res.Failed != 2 || res.Total != 3 || len(res.Results) != 3 {
 		t.Fatalf("partial result with duplicate IDs: %+v", res)
 	}
 	outcomes := make(map[int64]int)
@@ -100,14 +100,14 @@ func TestCodexBatchModelsFixedAcrossFilteredPagesAndClear(t *testing.T) {
 		outcomes[result.AccountID] = result.HTTPStatus
 	}
 	acc := h.store.FindByID(free[0])
-	if outcomes[free[0]] != http.StatusOK || outcomes[999999] != http.StatusNotFound ||
-		len(modelsFor(free[0])) != 0 || !acc.SupportsCodexModel("gpt-5.5") || acc.SupportsCodexModel("gpt-6.2-sol") {
+	if outcomes[free[0]] != http.StatusOK || outcomes[grok[0]] != http.StatusBadRequest || outcomes[999999] != http.StatusNotFound ||
+		len(modelsFor(free[0])) != 0 || len(modelsFor(grok[0])) != 0 || !acc.SupportsCodexModel("gpt-5.5") || acc.SupportsCodexModel("gpt-6.2-sol") {
 		t.Fatalf("clear outcomes %v, stored %v, runtime %v plan %q rules %v", outcomes, modelsFor(free[0]), acc.CodexModels(), acc.GetPlanType(), h.store.GetCodexPlanModelAllowlists())
 	}
 }
 
 func TestCodexBatchModelsRejectsAmbiguousRequests(t *testing.T) {
-	h, _ := newPagedAccountsHandler(t)
+	h, _, _ := newPagedAccountsHandler(t)
 	for _, body := range []map[string]any{
 		{"ids": []int{1}, "action": "set"},
 		{"ids": []int{1}, "action": "set", "models": []string{"   "}},
@@ -149,7 +149,7 @@ func codexBatchEvents(t *testing.T, w *httptest.ResponseRecorder) []batchOperati
 }
 
 func TestCodexBatchModelsSyncUnavailablePreservesSavedListAndStreams(t *testing.T) {
-	h, ids := newPagedAccountsHandler(t)
+	h, ids, _ := newPagedAccountsHandler(t)
 	codexBatchJSON(t, h, map[string]any{"action": "set", "ids": ids[:1], "models": []string{"gpt-5.5"}})
 	events := codexBatchEvents(t, callCodexBatch(t, h, map[string]any{"action": "sync", "ids": ids[:1]}, true))
 	if len(events) != 3 || events[0].Type != "start" || events[1].AccountID != ids[0] || events[1].Status != "failed" ||
@@ -165,7 +165,7 @@ func TestCodexBatchModelsSyncUnavailablePreservesSavedListAndStreams(t *testing.
 func TestCodexBatchModelsSyncWritesPerAccountAndRetriesFailures(t *testing.T) {
 	// The scheduler outbox reloads accounts after model writes. Seed the
 	// tokens in the database so reloading cannot erase a memory-only fixture.
-	h, ids := newPagedAccountsHandler(t, "test-active-token", "test-retry-token")
+	h, ids, _ := newPagedAccountsHandler(t, "test-active-token", "test-retry-token")
 	active, failing := ids[0], ids[1]
 	fixed := codexBatchJSON(t, h, map[string]any{"action": "set", "ids": ids[:2], "models": []string{"gpt-5.5"}})
 	if fixed.Success != 2 {

@@ -2,6 +2,10 @@
 
 Codex2API 的 Responses 入口同时服务 Codex 客户端、OpenAI SDK 和不同上游。兼容程度取决于实际选中的账号、协议及上游能力；模型名称、模型目录和 HTTP 200 都不能证明全部官方功能可用。
 
+## HTTP Responses relay 断流
+
+`/v1/responses` 的 OpenAI Responses HTTP relay 已开始写出 SSE、但上游在终态前断流时，仍以 `response.failed`（`upstream_stream_break`）结束，不补发成功终态或在写出后重试。`response.id`、`response.model` 分别沿用本次尝试在合成失败前已下发的合法生命周期帧；不从请求、错误、输出 item、仍在缓冲的帧或之前的尝试补造。回归入口：`proxy/TestOpenAIResponsesRelaySSEUnexpectedEOF`。
+
 ## 请求字段与严格模式
 
 Responses 请求保留原生 `reasoning.effort`、`text.format`、JSON Schema 约束及大整数，原生 JSON 模式不会自动改写用户提示。`reasoning_effort`、`response_format` 等兼容别名仍有显式转换；原生字段优先。HTTP 出站会删除仅属于 WebSocket 信封的顶层 `type`、`stream_id`。网关内部使用命名流标识进行分流，最终发往上游的 WS 帧也不携带网关 `stream_id`；嵌套输入或 schema 里的同名字段仍保留。内置 `tool_search` 不会被自动补入其上游协议不接受的 `description`，用户显式字段由上游验证。
@@ -21,6 +25,12 @@ X-Codex2API-Strict-Compatibility: true
 - 工具或结构化输出 schema 会被 Codex 清洗改变时拒绝；超过 128 个工具、会被删除的工具声明、会被改写的搜索配置也明确报错。`additional_tools` 中的工具同样检查，保留工具命名空间沿用原样透传规则。检查受工具累计数和错误数预算限制；原生 Codex 路径会丢失精度的 schema 数字也拒绝。
 
 这是一套已知有损转换门禁，**不是完整 schema 验证器或全字段无损证明**。账号映射、管理员 Payload Rules、上游模型限制和未知嵌套扩展仍可能影响最终行为。启用严格模式可能使过去被自动修复的请求改为报错，应据字段列表修正请求或改用支持该语义的上游。
+
+## 跨协议流的工具调用与用量
+
+Grok 或 OpenCode 经 Chat 上游服务 Responses 请求时，会按工具调用的索引或 ID 还原并行调用。上游以 `finish_reason=length` 结束时，Responses 发送 `response.incomplete`，原因为 `max_output_tokens`。此时工具参数可能是未闭合的 JSON，客户端应按截断结果处理。
+
+Messages 和 Antigravity 的 Gemini 流转换为 Responses 时，会按字段保留上游已经报告的累计用量。后续帧省略字段或只带空用量对象时仍保留前值。上游报告的思考 token 作为输出 token 的明细展示。
 
 ## HTTP 续链的恢复要求
 
@@ -42,7 +52,15 @@ HTTP Responses/Compact 在处理原始 JSON 时拒绝重复的顶层 `input` 或
 
 `stream_id` 决定排序，`previous_response_id` 决定历史来源。对于 `store:false` 原生 WS 缓存，同一客户端连接可以从另一个流**已提交**的响应分叉，新响应写入自己的流缓存。连接内索引最多保留 256 个响应标识，仍须命中完整上下文并满足账号/密钥、路由分组、凭据和缓存限制。另一个客户端连接不能凭这个索引读取未观察到的跨流历史；索引淘汰、缓存过期或重启后，客户端应提供完整历史。Memory 与 Redis 的恢复规则详见 [Responses 上下文](API.md#responses-上下文不可用)。
 
-`response.append` 和官方 GPT-6 `response.steer` 目前返回 `status:400`、错误码 `unsupported_feature` 的 WebSocket 错误帧。本次没有实现生成中改向；等待当前轮终止后发送新的 `response.create` 是另一轮请求。真正的 steering 还需要覆盖 accepted/pending/failed、原响应 incomplete、自动后继响应、工具结果、配额与提交状态，不能仅转发一帧控制消息后宣称成功。
+实时 GPT-6 单代理轮次可在收到 `response.created` 后，通过同一条下游 WebSocket 追加用户文字。使用当前响应 ID，控制帧不要带 `stream_id`、模型或其他设置。
+
+```json
+{"type":"response.steer","previous_response_id":"resp_current","input":"请先检查数据库迁移能否回滚。"}
+```
+
+网关校验目标、权限、输入和预算，并将指令送往正在生成的上游连接。每个目标最多一条待处理指令。上游确认后，原响应可能以 `incomplete` 结束，继续读取上游自动创建的后继响应，两个响应分别记账。若目标不存在、存在歧义或上游拒绝，客户端应按实际错误处理。
+
+仅支持用户纯文本或只包含用户文本的消息数组。客户端工具、审批、多代理、自动压缩、`conversation`、整轮缓冲、启用高级输出检测或缺少实时上游 WS 控制通道时无法改向。可在原轮结束后用 `response.create` 和 `previous_response_id` 继续。`response.append` 仍不支持。下游 WS 禁止 `background:true`，请使用 [HTTP 后台任务](API.md#responses-后台任务)。
 
 Codex 的中断控制事件与 `response.steer` 不同：
 
@@ -54,7 +72,7 @@ Codex 的中断控制事件与 `response.steer` 不同：
 
 已结束轮次的迟到中断会本地确认，重复中断不重复转发；连接内最多记住最近 256 个已结束轮次，不能用旧 ID 取消下一轮或其他连接的请求。中断确认等待上限为 30 秒，超时销毁对应上游连接，避免残留确认进入后续租约。未知目标返回带相同 `response_id` 的 `response.interrupt.failed`；无 WebSocket 控制通道的上游返回 `interrupt_not_supported`。缺少或类型错误的 `response_id`、不支持的 `mode`、非法 JSON、非对象载荷及重复的路由/控制字段返回请求错误。
 
-`response.incomplete` 的 `interrupted`、`steered`、`content_filter` 和 `max_messages` 原因即使输出为零也保留原终态，不进入空回复修复或自动重试。已完成输出与用量继续按原续链和计费路径处理，未完成输出是否丢弃由上游 `discard_partial_items` 语义决定。
+`response.incomplete` 的 `interrupted`、`steered`、`reasoning_deadline_exceeded`、`content_filter` 和 `max_messages` 原因即使输出为零也保留原终态，不进入空回复修复或自动重试。已完成输出与用量继续按原续链和计费路径处理，未完成输出是否丢弃由上游 `discard_partial_items` 语义决定。
 
 ## 能力目录与工具边界
 
@@ -66,7 +84,7 @@ Codex 的中断控制事件与 `response.steer` 不同：
 | strict / parallel 工具 | 保留可传递字段，严格模式拒绝已知有损 schema；不同 WS 流可独立进行工具回合 | 目录中的并行工具声明不代表支持 steering |
 | compact / previous_response_id | 按实际上游保留或转换，默认完整快照恢复失败时明确报错；显式启用 `CODEX_WS_CONTINUATION_FAIL_OPEN=true` 会开启有损降级 | 不伪造官方 Conversations 或存储查询生命周期 |
 | hosted tools / MCP / 文件 / 图像 / 音频 | 支持的原生请求交给相应上游执行和校验 | 授权、资源归属、模型及协议限制仍由上游决定；不会从本地工具声明合成官方托管能力 |
-| background / conversation | 由上游验证；Codex 严格模式拒绝不支持的语义 | 没有新增完整的查询、取消、Conversations 或后台任务端点 |
+| background / conversation | HTTP 中转可按设置开启后台创建、查询、断流续读与取消 | 下游 WS、原生 OAuth 和压缩端点不接受后台创建。未提供 Conversations 端点 |
 
 ## 本地验证与真实验收
 

@@ -153,9 +153,8 @@ var codexUACatalog = map[CodexClientKind]*codexUAKindSpec{
 			{"Mac OS", "26.4.0", "arm64", 1},
 		},
 		ReferencePlatforms: codexUAReferencePlatforms,
-		// Only stable pairs are listed; alpha builds are not part of the presets. The 0.170.0 pair
-		// comes from the official appcast so an unsynchronized deployment can still pass the
-		// upstream version gate of the gpt-6.2 series.
+		// 只收录正式版配对;alpha 构建不进预设。0.170.0 配对取自官方 appcast,
+		// 保证未同步的部署也能越过 gpt-6.2 系列的上游版本门槛。
 		VersionPairs: []codexUAVersionPair{
 			{"0.170.0", "26.1111.71025", 1},
 			{"0.160.0", "26.930.51102", 1},
@@ -179,8 +178,8 @@ var codexUACatalog = map[CodexClientKind]*codexUAKindSpec{
 			{"Windows", "10.0.22631", "aarch64", 1}, {"Mac OS", "26.5.2", "arm64", 1},
 		},
 		ReferencePlatforms: codexUAReferencePlatforms,
-		// The plugin's main line is still 0.153.0, out of step with the latest CLI. The 0.170.0
-		// pair comes from the official marketplace and serves the same purpose as on the desktop app.
+		// 插件主力仍是 0.153.0,与 CLI 最新版不同步。0.170.0 配对取自官方
+		// marketplace,作用同桌面端。
 		VersionPairs: []codexUAVersionPair{
 			{"0.170.0", "26.51111.21308", 1},
 			{"0.160.0", "26.930.41038", 1},

@@ -22,8 +22,114 @@ func (h *Handler) buildAccountResponse(
 	usage7d *database.AccountTimeRangeUsage,
 	includeDetails bool,
 ) accountResponse {
+	upstreamType := strings.TrimSpace(row.GetCredential("upstream_type"))
+	isOpenAIResponsesAccount := strings.EqualFold(upstreamType, auth.UpstreamOpenAIResponses)
+	isGrokAccount := strings.EqualFold(upstreamType, auth.UpstreamGrok)
+	isAntigravityAccount := strings.EqualFold(upstreamType, auth.UpstreamAntigravity)
+	isClaudeAccount := strings.EqualFold(upstreamType, auth.UpstreamClaude)
+	isKiroAccount := strings.EqualFold(upstreamType, auth.UpstreamKiro)
+	isOpenCodeAccount := strings.EqualFold(upstreamType, auth.UpstreamOpenCode)
+	antigravityAuthKind := ""
+	if isAntigravityAccount {
+		if strings.TrimSpace(row.GetCredential("api_key")) != "" {
+			antigravityAuthKind = auth.AntigravityAuthKindAPIKey
+		} else {
+			antigravityAuthKind = auth.AntigravityAuthKindOAuth
+		}
+	}
+	grokAuthKind := ""
+	var grokBilling json.RawMessage
+	var antigravityQuota json.RawMessage
+	var antigravityPermissions json.RawMessage
+	var antigravityDeclaredModels []string
+	models := row.GetCredentialStringSlice("models")
+	if isGrokAccount {
+		if strings.TrimSpace(row.GetCredential("api_key")) != "" {
+			grokAuthKind = auth.GrokAuthKindAPIKey
+		} else {
+			grokAuthKind = auth.GrokAuthKindOAuth
+		}
+		// Quota bars on the paged Grok list need this compact credential
+		// (issue #521). It is a small JSON projection, not the expensive
+		// control-plane / cooldown / mapping payload gated by includeDetails.
+		if detail := strings.TrimSpace(row.GetCredential("grok_billing_detail")); detail != "" && json.Valid([]byte(detail)) {
+			grokBilling = json.RawMessage(detail)
+		}
+	}
+	if isAntigravityAccount {
+		quota := antigravityQuotaFromRow(row)
+		if antigravityAuthKind == auth.AntigravityAuthKindAPIKey {
+			if includeDetails {
+				antigravityDeclaredModels = models
+			}
+			models = googleInteractionsAdminModels(models)
+		} else {
+			if len(models) == 0 {
+				models = auth.AntigravityDefaultModelIDs()
+			}
+			models = antigravityPublishedModels(antigravityVisibleModels(models, quota))
+		}
+		if quota != nil {
+			if encoded, err := json.Marshal(antigravityPublishedQuota(*quota)); err == nil {
+				antigravityQuota = encoded
+			}
+		}
+		if raw := strings.TrimSpace(row.GetCredential("antigravity_permissions")); raw != "" && json.Valid([]byte(raw)) {
+			antigravityPermissions = json.RawMessage(raw)
+		} else if raw := strings.TrimSpace(row.GetCredential("antigravity_entitlements")); raw != "" && json.Valid([]byte(raw)) {
+			antigravityPermissions = json.RawMessage(raw)
+		}
+	}
 	email := row.GetCredential("email")
 	planType := row.GetCredential("plan_type")
+	if isOpenAIResponsesAccount && planType == "" {
+		planType = "api"
+	}
+	if isGrokAccount && grokAuthKind == auth.GrokAuthKindAPIKey {
+		planType = "api"
+	}
+	if isGrokAccount && runtimeAccount != nil {
+		if runtimePlan := runtimeAccount.GetPlanType(); runtimePlan != "" {
+			planType = runtimePlan
+		}
+	}
+	if isGrokAccount && row.GrokPlanDisplay != nil {
+		planType = row.GrokPlanDisplay.Plan
+	}
+	var grokPlan *auth.GrokPlan
+	if isGrokAccount {
+		if resolved, ok := auth.ResolveGrokPlan(planType); ok {
+			grokPlan = &resolved
+		}
+	}
+	responsesIdentityMode := ""
+	if isOpenAIResponsesAccount && includeDetails {
+		responsesIdentityMode = auth.NormalizeResponsesIdentityMode(row.GetCredential(auth.ResponsesIdentityModeCredentialKey))
+	}
+	codexClientMetadataMode := ""
+	if isOpenAIResponsesAccount && includeDetails {
+		codexClientMetadataMode = auth.NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
+	}
+	codexPassthroughMode := ""
+	if isOpenAIResponsesAccount && includeDetails {
+		codexPassthroughMode = auth.NormalizeCodexPassthroughMode(row.GetCredential("codex_passthrough_mode"))
+	}
+	responsesUpstreamTransport := ""
+	if isOpenAIResponsesAccount && includeDetails {
+		responsesUpstreamTransport = auth.NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(auth.OpenAIResponsesUpstreamTransportCredentialKey))
+	}
+	balanceQueryURL := ""
+	if isOpenAIResponsesAccount && includeDetails {
+		balanceQueryURL = row.GetCredential(openAIResponsesBalanceQueryURLCredential)
+	}
+	// 指纹收敛只作用于 Codex 官方出站路径，中转/Grok 账号不暴露该字段。
+	codexFingerprintMode := ""
+	if !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount && !isKiroAccount && !isOpenCodeAccount {
+		codexFingerprintMode = auth.NormalizeCodexFingerprintMode(row.GetCredential(auth.CodexFingerprintModeCredentialKey))
+	}
+	// Claude Code 指纹收敛模式仅 Claude OAuth 账号暴露；绑定时区对所有账号暴露：
+	// Claude 用它做身份标签，Codex 官方账号用它改写出站 environment_context。
+	claudeFingerprintMode := ""
 	accountTimezone := strings.TrimSpace(row.GetCredential(auth.AccountTimezoneCredentialKey))
 	// 指纹收敛只作用于 Codex 官方出站路径。
 	codexFingerprintMode := auth.NormalizeCodexFingerprintMode(row.GetCredential(auth.CodexFingerprintModeCredentialKey))
@@ -48,60 +154,111 @@ func (h *Handler) buildAccountResponse(
 		allowedAPIKeyIDs = row.GetCredentialInt64Slice("allowed_api_key_ids")
 	}
 	resp := accountResponse{
-		DetailLoaded:             includeDetails,
-		ID:                       row.ID,
-		Name:                     row.Name,
-		Email:                    email,
-		EmailDomain:              accountEmailDomain(email),
-		ChatGPTAccountID:         row.GetCredential("account_id"),
-		TokenWorkspaceID:         tokenWorkspaceID,
-		WorkspaceIDOverride:      workspaceIDOverride,
-		EffectiveWorkspaceID:     effectiveWorkspaceID,
-		PlanType:                 planType,
-		SubscriptionExpiresAt:    row.GetCredential("subscription_expires_at"),
-		Subscription:             subscriptionStatusViewForRow(row, planType),
-		CodexLastRefreshAt:       row.GetCredential("codex_last_refresh_at"),
-		CodexRefreshError:        row.GetCredential("codex_refresh_error"),
-		Status:                   row.Status,
-		ErrorMessage:             row.ErrorMessage,
-		ATOnly:                   row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
-		CreditEnabled:            row.CreditEnabled,
-		CreditSkipUsageWindow:    row.CreditSkipUsageWindow,
-		SkipWarmTier:             row.SkipWarmTier,
-		AccountType:              row.Type,
-		AccessTokenType:          accountAccessTokenType(row),
-		AgentIdentity:            isAgentIdentityCredentialRow(row),
-		AvatarURL:                row.GetCredential("avatar_url"),
-		VerifiedEmail:            row.GetCredentialBool("verified_email"),
-		ProjectID:                row.GetCredential("project_id"),
-		BaseURL:                  row.GetCredential("base_url"),
-		Models:                   row.GetCredentialStringSlice("models"),
-		ModelMapping:             modelMapping,
-		CodexFingerprintMode:     codexFingerprintMode,
-		Timezone:                 accountTimezone,
-		AccountHref:              strings.TrimSpace(row.GetCredential(auth.AccountHrefCredentialKey)),
-		CustomHeaders:            customHeaders,
-		UpstreamRequestIDHeader:  row.GetCredential(auth.UpstreamRequestIDHeaderCredentialKey),
-		ProxyURL:                 row.ProxyURL,
-		Enabled:                  row.Enabled,
-		Locked:                   row.Locked,
-		AllowedAPIKeyIDs:         allowedAPIKeyIDs,
-		Tags:                     append([]string(nil), row.Tags...),
-		Note:                     row.Note,
-		ScoreBiasOverride:        nullableInt64Pointer(row.ScoreBiasOverride),
-		ScoreBiasEffective:       effectiveScoreBias(planType, row.ScoreBiasOverride),
-		BaseConcurrencyOverride:  nullableInt64Pointer(row.BaseConcurrencyOverride),
-		BaseConcurrencyEffective: effectiveBaseConcurrency(row.BaseConcurrencyOverride, int64(h.store.GetMaxConcurrency())),
-		CreatedAt:                row.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:                row.UpdatedAt.Format(time.RFC3339),
-		CodexUsageUpdatedAt:      row.GetCredential("codex_usage_updated_at"),
-		Codex5HUsageUpdatedAt:    row.GetCredential("codex_5h_usage_updated_at"),
-		UsageLimitOverride:       ignoreUsageLimitStatusOverride,
-		UsageLimitEffective:      ignoreUsageLimitStatusEffective,
+		DetailLoaded:                 includeDetails,
+		ID:                           row.ID,
+		Name:                         row.Name,
+		Email:                        email,
+		EmailDomain:                  accountEmailDomain(email),
+		ChatGPTAccountID:             row.GetCredential("account_id"),
+		TokenWorkspaceID:             tokenWorkspaceID,
+		WorkspaceIDOverride:          workspaceIDOverride,
+		EffectiveWorkspaceID:         effectiveWorkspaceID,
+		PlanType:                     planType,
+		SubscriptionExpiresAt:        row.GetCredential("subscription_expires_at"),
+		Subscription:                 subscriptionStatusViewForRow(row, planType),
+		CodexLastRefreshAt:           row.GetCredential("codex_last_refresh_at"),
+		CodexRefreshError:            row.GetCredential("codex_refresh_error"),
+		ClaudeLastRefreshAt:          claudeRowOAuthRefreshMeta(row, isClaudeAccount, auth.ClaudeLastRefreshAtCredentialKey),
+		ClaudeRefreshError:           claudeRowOAuthRefreshMeta(row, isClaudeAccount, auth.ClaudeRefreshErrorCredentialKey),
+		ClaudeRefreshNextRetryAt:     claudeRowOAuthRefreshMeta(row, isClaudeAccount, auth.ClaudeRefreshNextRetryAtCredentialKey),
+		Status:                       row.Status,
+		ErrorMessage:                 row.ErrorMessage,
+		ATOnly:                       !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount && !isKiroAccount && !isOpenCodeAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
+		CreditEnabled:                row.CreditEnabled,
+		CreditSkipUsageWindow:        row.CreditSkipUsageWindow,
+		SkipWarmTier:                 row.SkipWarmTier,
+		AccountType:                  row.Type,
+		AccessTokenType:              accountAccessTokenType(row),
+		OpenAIResponsesAPI:           isOpenAIResponsesAccount,
+		GrokAPI:                      isGrokAccount,
+		AntigravityAPI:               isAntigravityAccount,
+		ClaudeAPI:                    isClaudeAccount,
+		ClaudeAuthKind:               claudeAuthKindForRow(row, isClaudeAccount),
+		KiroAPI:                      isKiroAccount,
+		KiroAuthKind:                 kiroAuthKindForRow(row, isKiroAccount),
+		KiroLoginSource:              kiroRowString(row, auth.KiroLoginSourceCredentialKey, isKiroAccount),
+		KiroUsage:                    kiroUsageForRow(row, isKiroAccount),
+		KiroPlan:                     kiroPlanForRow(row, isKiroAccount),
+		OpenCodeAPI:                  isOpenCodeAccount,
+		OpenCodeMode:                 openCodeModeForRow(row, isOpenCodeAccount),
+		OpenCodeAnthropicBaseURL:     openCodeRowString(row, auth.OpenCodeAnthropicBaseURLCredentialKey, isOpenCodeAccount),
+		OpenCodeProtocolRules:        openCodeProtocolRulesForRow(row, isOpenCodeAccount),
+		OpenCodeCatalogModels:        openCodeCatalogModelsForRow(row, isOpenCodeAccount),
+		OpenCodeUsage:                openCodeUsageForRow(row, isOpenCodeAccount),
+		ClaudeBaseURL:                row.GetCredential(auth.ClaudeBaseURLCredentialKey),
+		AntigravityAuthKind:          antigravityAuthKind,
+		AntigravityDeclaredModels:    antigravityDeclaredModels,
+		AgentIdentity:                isAgentIdentityCredentialRow(row),
+		GrokAuthKind:                 grokAuthKind,
+		GrokPlan:                     grokPlan,
+		GrokPlanDisplay:              row.GrokPlanDisplay,
+		GrokModels:                   row.GrokModels,
+		GrokBilling:                  grokBilling,
+		AvatarURL:                    row.GetCredential("avatar_url"),
+		VerifiedEmail:                row.GetCredentialBool("verified_email"),
+		ProjectID:                    row.GetCredential("project_id"),
+		AntigravityUserProjectID:     row.GetCredential(auth.AntigravityUserProjectIDCredentialKey),
+		AntigravityQuota:             antigravityQuota,
+		AntigravityPermissions:       antigravityPermissions,
+		AntigravitySyncWarning:       row.GetCredential("antigravity_sync_warning"),
+		BaseURL:                      baseURL,
+		BalanceQueryURL:              balanceQueryURL,
+		Models:                       models,
+		ModelMapping:                 modelMapping,
+		ResponsesIdentityMode:        responsesIdentityMode,
+		IgnoreDefaultTier:            includeDetails && isOpenAIResponsesAccount && row.GetCredentialBool(auth.IgnoreDefaultTierKey) && auth.CustomResponsesRelay(baseURL),
+		CodexClientMetadataMode:      codexClientMetadataMode,
+		CodexPassthroughMode:         codexPassthroughMode,
+		ResponsesUpstreamTransport:   responsesUpstreamTransport,
+		CodexFingerprintMode:         codexFingerprintMode,
+		ClaudeFingerprintMode:        claudeFingerprintMode,
+		ClaudeUserAgent:              claudeUserAgent,
+		ClaudeClientPlatform:         string(claudeClientPolicy.Platform),
+		ClaudeVersionPolicy:          string(claudeClientPolicy.VersionPolicy),
+		ClaudeClientVersion:          claudeClientPolicy.ClientVersion,
+		ClaudeClientPlatformOverride: claudeClientPlatformOverride,
+		ClaudeVersionPolicyOverride:  claudeVersionPolicyOverride,
+		ClaudeClientVersionOverride:  claudeClientVersionOverride,
+		Timezone:                     accountTimezone,
+		AccountHref:                  strings.TrimSpace(row.GetCredential(auth.AccountHrefCredentialKey)),
+		CustomHeaders:                customHeaders,
+		UpstreamRequestIDHeader:      row.GetCredential(auth.UpstreamRequestIDHeaderCredentialKey),
+		ProxyURL:                     row.ProxyURL,
+		Enabled:                      row.Enabled,
+		Locked:                       row.Locked,
+		AllowedAPIKeyIDs:             allowedAPIKeyIDs,
+		Tags:                         append([]string(nil), row.Tags...),
+		Note:                         row.Note,
+		ScoreBiasOverride:            nullableInt64Pointer(row.ScoreBiasOverride),
+		ScoreBiasEffective:           effectiveScoreBias(planType, row.ScoreBiasOverride),
+		BaseConcurrencyOverride:      nullableInt64Pointer(row.BaseConcurrencyOverride),
+		BaseConcurrencyEffective:     effectiveBaseConcurrency(row.BaseConcurrencyOverride, int64(h.store.GetMaxConcurrency())),
+		CreatedAt:                    row.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:                    row.UpdatedAt.Format(time.RFC3339),
+		CodexUsageUpdatedAt:          row.GetCredential("codex_usage_updated_at"),
+		Codex5HUsageUpdatedAt:        row.GetCredential("codex_5h_usage_updated_at"),
+		ClaudeUsageProbeAt:           row.GetCredential(auth.ClaudeUsageProbeAtCredentialKey),
+		ClaudeUsageProbeError:        row.GetCredential(auth.ClaudeUsageProbeErrorCredentialKey),
+		ClaudeUsageWindows:           claudeAccountUsageWindows(row),
+		UsageLimitOverride:           ignoreUsageLimitStatusOverride,
+		UsageLimitEffective:          ignoreUsageLimitStatusEffective,
 	}
+	// 凭据里只要存在 usage 窗口键(哪怕是空数组)就代表 OAuth usage 采样跑过。
+	resp.ClaudeUsageWindowsProbed = strings.TrimSpace(row.GetCredential(auth.ClaudeUsageWindowsCredentialKey)) != ""
 	if row.IsNativeCodexModelRow() {
 		resp.ModelsSource = row.CodexModelState().Source
 	}
+
 	resp.AutoPause5hThreshold = accountQuotaAutoPauseThreshold(row, "auto_pause_5h_threshold")
 	resp.AutoPause7dThreshold = accountQuotaAutoPauseThreshold(row, "auto_pause_7d_threshold")
 	resp.AutoPause5hDisabled = row.GetCredentialBool("auto_pause_5h_disabled")
@@ -242,12 +399,14 @@ func (h *Handler) buildAccountResponse(
 				})
 			}
 		}
-		resp.Status = liveUsage.Status
-		resp.QuotaPauseWindow = liveUsage.QuotaPauseWindow
-		resp.UsingCredits = liveUsage.UsingCredits
-		runtimeAccount.Mu().RLock()
-		resp.ErrorMessage = runtimeAccount.ErrorMsg
-		runtimeAccount.Mu().RUnlock()
+		if !isAntigravityAccount {
+			resp.Status = liveUsage.Status
+			resp.QuotaPauseWindow = liveUsage.QuotaPauseWindow
+			resp.UsingCredits = liveUsage.UsingCredits
+			runtimeAccount.Mu().RLock()
+			resp.ErrorMessage = runtimeAccount.ErrorMsg
+			runtimeAccount.Mu().RUnlock()
+		}
 	} else if row.CooldownUntil.Valid && row.CooldownUntil.Time.After(now) {
 		resp.CooldownReason = row.CooldownReason
 		resp.CooldownUntil = row.CooldownUntil.Time.Format(time.RFC3339)
@@ -295,11 +454,61 @@ func (h *Handler) buildAccountResponse(
 	return resp
 }
 
+// Keep header-only windows when an OAuth probe has no equivalent bucket;
+// when both sources observed the same bucket, display the newer observation.
+func claudeAccountUsageWindows(row *database.AccountRow) []auth.ClaudeUsageWindow {
+	windows := parseClaudeUsageWindows(row.GetCredential(auth.ClaudeUsageWindowsCredentialKey))
+	var header auth.ClaudeHeaderUsageSnapshot
+	if json.Unmarshal([]byte(row.GetCredential(auth.ClaudeHeaderUsageCredentialKey)), &header) != nil {
+		return windows
+	}
+	probedAt, _ := time.Parse(time.RFC3339Nano, row.GetCredential(auth.ClaudeUsageProbeAtCredentialKey))
+	for _, observed := range header.Windows {
+		found := false
+		for i := range windows {
+			if windows[i].Name == observed.Name {
+				found = true
+				if !header.ObservedAt.Before(probedAt) {
+					windows[i] = observed
+				}
+				break
+			}
+		}
+		if !found {
+			windows = append(windows, observed)
+		}
+	}
+	return windows
+}
+
+func claudeRowOAuthRefreshMeta(row *database.AccountRow, isClaude bool, key string) string {
+	if !isClaude || row == nil || claudeAuthKindForRow(row, true) != auth.ClaudeAuthKindOAuth {
+		return ""
+	}
+	return strings.TrimSpace(row.GetCredential(key))
+}
+
+func parseClaudeUsageWindows(raw string) []auth.ClaudeUsageWindow {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var windows []auth.ClaudeUsageWindow
+	if err := json.Unmarshal([]byte(raw), &windows); err != nil {
+		return nil
+	}
+	return windows
+}
+
 func stripAccountDetailFields(resp *accountResponse) {
 	if resp == nil {
 		return
 	}
 	resp.ModelMapping = ""
+	resp.AntigravityDeclaredModels = nil
+	resp.ResponsesIdentityMode = ""
+	resp.IgnoreDefaultTier = false
+	resp.CodexClientMetadataMode = ""
 	resp.CodexPassthroughMode = ""
 	resp.CustomHeaders = nil
 	resp.AllowedAPIKeyIDs = nil

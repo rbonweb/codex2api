@@ -20,11 +20,11 @@ func TestTranslateRequestPreservesDeveloperMessages(t *testing.T) {
 			messages := make([]map[string]any, 0, len(roles))
 			wantTexts := make([][]string, len(roles))
 			for i, role := range roles {
-				text := fmt.Sprintf(" %s instruction %d\n", role, i)
+				text := fmt.Sprintf(" %s 指令 %d\n", role, i)
 				var content any = text
 				wantTexts[i] = []string{text}
 				if segmented {
-					second := fmt.Sprintf("second segment %d", i)
+					second := fmt.Sprintf("第二段 %d", i)
 					content = []map[string]string{{"type": "text", "text": text}, {"type": "text", "text": second}}
 					wantTexts[i] = append(wantTexts[i], second)
 				}

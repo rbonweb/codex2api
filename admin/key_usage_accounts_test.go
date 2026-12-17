@@ -43,16 +43,17 @@ func TestKeyUsageUnloadedAccountPermission(t *testing.T) {
 		t.Fatal("reverse-restricted unloaded account visible")
 	}
 	item.AllowedAPIKeyIDs = nil
+	row.Limits.UpstreamChannel = database.UpstreamChannelGrok
+	if keyUsageUnloadedAccountAllowed(row, item, []int64{11}) {
+		t.Fatal("cross-channel unloaded account visible")
+	}
+	item.UpstreamType = "grok"
 	if !keyUsageUnloadedAccountAllowed(row, item, []int64{11}) {
-		t.Fatal("unrestricted unloaded account hidden")
+		t.Fatal("allowed channel hidden")
 	}
 	row.Limits.PlanAllow = []string{"plus"}
-	if !keyUsageUnloadedAccountAllowed(row, item, []int64{11}) {
-		t.Fatal("matching plan hidden")
-	}
-	item.PlanType = ""
 	if keyUsageUnloadedAccountAllowed(row, item, []int64{11}) {
-		t.Fatal("unknown plan entitlement should fail closed")
+		t.Fatal("unknown Grok entitlement should fail closed")
 	}
 }
 

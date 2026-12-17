@@ -23,6 +23,7 @@ import (
 	"github.com/codex2api/cache"
 	"github.com/codex2api/config"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/internal/imagestore"
 	"github.com/codex2api/internal/version"
 	"github.com/codex2api/proxy"
@@ -49,6 +50,8 @@ func configureCodexIdleUsageObserver(store *auth.Store) {
 // main 加载配置、初始化存储与路由，并启动 Codex2API HTTP 服务。
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
+	// 日志在输出边界按 CODEX_LANG 翻译(默认 zh,保持原样)。
+	log.SetOutput(i18n.NewLogWriter(os.Stderr))
 	log.Println("Codex2API v2 启动中...")
 
 	// 1. 加载配置 (.env)
@@ -56,6 +59,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("加载核心环境配置失败 (请检查 .env 文件): %v", err)
 	}
+	// .env 由 godotenv 写入进程环境,这里重新读取 CODEX_LANG 以便 .env 中的设置生效。
+	i18n.SetDefault(os.Getenv(i18n.EnvVar))
 	proxy.ConfigureDownstreamKeepaliveFromEnv()
 	if err := proxy.ConfigureCodexIdentityTimeFromEnv(); err != nil {
 		log.Fatal(err)
@@ -234,6 +239,40 @@ func main() {
 		log.Fatalf("加载响应缓存设置失败: %v", err)
 	}
 	responseCacheCancel()
+	antigravityOAuthCtx, antigravityOAuthCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if raw, err := db.LoadAntigravityOAuthConfig(antigravityOAuthCtx); err != nil {
+		log.Printf("加载 Antigravity OAuth client 设置失败(继续以环境变量为准): %v", err)
+	} else if parsed, parseErr := auth.ParseAntigravityOAuthSettings(raw); parseErr != nil {
+		log.Printf("Antigravity OAuth client 设置解析失败(继续以环境变量为准,请在管理页重新保存): %v", parseErr)
+	} else {
+		auth.SetConfiguredAntigravityOAuth(parsed)
+		if len(parsed.Clients) > 0 {
+			log.Printf("Antigravity OAuth client 设置已加载: %d 个 client", len(parsed.Clients))
+		}
+	}
+	antigravityOAuthCancel()
+	antigravityCfgCtx, antigravityCfgCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if raw, err := db.LoadAntigravityConfig(antigravityCfgCtx); err != nil {
+		log.Printf("加载 Antigravity 渠道设置失败(模型重定向不生效): %v", err)
+	} else if parsed, parseErr := auth.ParseAntigravitySettings(raw); parseErr != nil {
+		log.Printf("Antigravity 渠道设置解析失败(模型重定向不生效,请在管理页重新保存): %v", parseErr)
+	} else {
+		auth.SetConfiguredAntigravitySettings(parsed)
+		if len(parsed.ModelRedirects) > 0 {
+			log.Printf("Antigravity 模型重定向已加载: %d 条", len(parsed.ModelRedirects))
+		}
+		if parsed.ExposeThoughts {
+			log.Printf("Antigravity 思考内容下发已开启")
+		}
+	}
+	antigravityCfgCancel()
+	kiroCfgCtx, kiroCfgCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if kiroSettings, err := db.LoadKiroSettings(kiroCfgCtx); err != nil {
+		log.Printf("加载 Kiro 渠道设置失败(按默认值运行): %v", err)
+	} else {
+		admin.ApplyKiroSettings(kiroSettings)
+	}
+	kiroCfgCancel()
 
 	appliedResponseCache := proxy.GetResponseCacheAppliedConfig()
 	log.Printf(
@@ -403,6 +442,10 @@ func main() {
 	adminHandler.StartAutoResetCredits(backgroundCtx)
 	adminHandler.StartAutoActivate5hWindow(backgroundCtx)
 	adminHandler.StartScheduledConnectionTests(backgroundCtx)
+	adminHandler.StartKiroSync(backgroundCtx)
+	adminHandler.StartOpenCodeSync(backgroundCtx)
+	// Grok 账号状态定期探测（默认关，由 grok 系统设置开关/间隔控制）
+	adminHandler.StartGrokStatusProbe(backgroundCtx)
 	// 官方结算用量按天快照：上游只保留 7 天，不落库就永久丢失，长期历史全靠这个任务。
 	adminHandler.StartWhamDailyUsageProbe(backgroundCtx)
 	// 官方模型价目轮询默认关闭；启用后只在网络解析完成后做一次短数据库写入。
@@ -456,6 +499,9 @@ func main() {
 	deviceCfg := proxy.DeviceProfileConfigFromEnv(os.Getenv)
 	handler := proxy.NewHandler(store, db, cfg, deviceCfg)
 	handler.SetRuntimeCache(tc)
+	handler.StartPromptRequestRetention(backgroundCtx)
+	handler.StartBackgroundResponseWorker(backgroundCtx)
+	adminHandler.StartPromptTraceExport(backgroundCtx, cfg.PromptTraceExport)
 	defer handler.CloseAPIKeyAuthCache()
 	adminHandler.SetAPIKeyAuthCacheHandler(handler)
 

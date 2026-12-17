@@ -37,7 +37,7 @@ type tokenCredentialSeed struct {
 	codex5HUsageUpdatedAt string
 	codexUsageUpdatedAt   string
 	customHeaders         map[string]string
-	// Bound when the account is created; re-imports and credential rotation keep the timezone of an existing account.
+	// 新建时绑定，重新导入或轮换凭证时保留已有账号的时区。
 	newAccountTimezone string
 }
 

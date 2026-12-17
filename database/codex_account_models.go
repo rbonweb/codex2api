@@ -14,7 +14,7 @@ const (
 	CodexModelsUpstream = "upstream"
 )
 
-var ErrCodexModelsChanged = errors.New("the account credentials or model settings changed; sync again")
+var ErrCodexModelsChanged = errors.New("账号凭据或模型设置已更新，请重新同步")
 
 type CodexAccountModelState struct {
 	Models     []string
@@ -61,16 +61,16 @@ func (db *DB) SaveCodexAccountModels(ctx context.Context, id int64, models []str
 		}
 		row.Credentials = decodeCredentials(raw)
 		if !row.IsNativeCodexModelRow() {
-			return errors.New("the account is not a native Codex account")
+			return errors.New("账号不是 Codex 原生账号")
 		}
 		state = row.CodexModelState()
 		source := CodexModelsManual
 		if observed != nil {
 			if len(models) == 0 {
-				return errors.New("the upstream model list is empty")
+				return errors.New("上游模型清单为空")
 			}
 			if strings.EqualFold(strings.TrimSpace(row.GetCredential("auth_mode")), "agentIdentity") {
-				return errors.New("Agent Identity accounts cannot fetch an OAuth model list")
+				return errors.New("Agent Identity 账号无法拉取 OAuth 模型清单")
 			}
 			if !overwriteManual && (state.Source == CodexModelsManual || (freeOnly && !strings.EqualFold(strings.TrimSpace(row.GetCredential("plan_type")), "free"))) {
 				return nil

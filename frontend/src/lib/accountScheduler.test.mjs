@@ -44,8 +44,6 @@ function editor(t, overrides = {}) {
     editAutoPause5hThresholdInput: '', editAutoPause7dThresholdInput: '',
     editAutoPause5hDisabled: false, editAutoPause7dDisabled: false,
     editIgnoreUsageLimitStatusMode: 'inherit', editDispatchCountLimitInput: '', editSchedulerPriorityInput: '12',
-    // The fork's handler always sends these Codex fields (no per-channel branches).
-    parsedScoreBias: null, parsedBaseConcurrency: null, editCodexFingerprintMode: 'off', editTimezone: '',
     editCustomHeadersText: '', parseCustomHeadersText: () => ({ ok: true, value: {} }),
     isOAuthAccount: () => false, isCodexOfficialAccount: () => false,
     accountGroupChanges: () => ({}), percentThresholdInputToRatio: () => null,

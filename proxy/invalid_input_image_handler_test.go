@@ -12,19 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/codex2api/auth"
-	"github.com/codex2api/config"
 	"github.com/codex2api/database"
 	"github.com/gin-gonic/gin"
 )
 
-// The Codex upstream is an httptest server reached through the Resin forwarder (see codex_restored_test.go).
-// Tests that swap Resin or the runtime settings must not call t.Parallel().
 func TestInvalidInputImageResponsesReturnsWithoutReplay(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, upstreamStream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("stream=%t/upstreamStream=%t", stream, upstreamStream), func(t *testing.T) {
-				gin.SetMode(gin.TestMode)
 				previous := CurrentRuntimeSettings()
 				t.Cleanup(func() { ApplyRuntimeSettings(previous) })
 				settings := previous
@@ -33,7 +28,12 @@ func TestInvalidInputImageResponsesReturnsWithoutReplay(t *testing.T) {
 				var calls atomic.Int32
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
-					if upstreamStream {
+					if upstreamStream && !stream {
+						// Non-streaming relays return JSON, including a failed
+						// protocol response carried by HTTP 200.
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"id":"resp_invalid","object":"response","status":"failed","error":`+invalidInputImageTestProblem+`}`)
+					} else if upstreamStream {
 						w.Header().Set("Content-Type", "text/event-stream")
 						_, _ = io.WriteString(w, "event: response.failed\ndata: "+`{"type":"response.failed","response":{"status":"failed","error":`+invalidInputImageTestProblem+`}}`+"\n\n")
 					} else {
@@ -43,17 +43,14 @@ func TestInvalidInputImageResponsesReturnsWithoutReplay(t *testing.T) {
 					}
 				}))
 				t.Cleanup(upstream.Close)
-				codexRestoredUseResin(t, upstream.URL)
-				store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 2, MaxRetries: 2, TestConcurrency: 1, TestModel: "gpt-5.5"})
+				store := newOpenAIResponsesRelayStore(upstream.URL)
 				t.Cleanup(store.Stop)
-				store.AddAccount(&auth.Account{DBID: 1, AccessToken: "at-1", PlanType: "pro", AccountID: "acct-1"})
-				store.AddAccount(&auth.Account{DBID: 2, AccessToken: "at-2", PlanType: "pro", AccountID: "acct-2"})
-				handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
+				handler := NewHandler(store, nil, nil, nil)
 				recorder := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(recorder)
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
-				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(fmt.Sprintf(`{"model":"gpt-5.5","input":"synthetic image rejection","stream":%t}`, stream))).WithContext(ctx)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(fmt.Sprintf(`{"model":"gpt-4.1-direct","input":"synthetic image rejection","stream":%t}`, stream))).WithContext(ctx)
 				c.Request.Header.Set("Content-Type", "application/json")
 				handler.Responses(c)
 				if calls.Load() != 1 {

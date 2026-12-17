@@ -1,6 +1,7 @@
-import type { ChangeEvent, FocusEvent, ReactNode } from 'react'
+import { astraFixedEfforts, isAstra63 } from '../lib/astra'
+import type { ChangeEvent, FocusEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { useTranslation } from 'react-i18next'
+import { Trans, useTranslation } from 'react-i18next'
 import { api, resetAdminAuthState, setAdminKey } from '../api'
 import { formatBeijingTime } from '../utils/time'
 import DisplayTimezoneSelect from '../components/DisplayTimezoneSelect'
@@ -8,10 +9,15 @@ import PageHeader from '../components/PageHeader'
 import CodexClientVersionsPanel from '../components/CodexClientVersionsPanel'
 import CodexPlanModelAllowlists from '../components/CodexPlanModelAllowlists'
 import BackgroundQuietHoursEditor from '../components/BackgroundQuietHoursEditor'
+import UpstreamHeadersEditor from '../components/UpstreamHeadersEditor'
+import { prepareUpstreamHeaders, type HeaderRow } from '../lib/upstreamHeaders'
+import IPGeoDatabasePanel from '../components/IPGeoDatabasePanel'
+import SettingsQuickSearch, { type SettingsQuickJumpEntry } from '../components/SettingsQuickSearch'
 import StateShell from '../components/StateShell'
 import { useDataLoader } from '../hooks/useDataLoader'
 import { useToast } from '../hooks/useToast'
-import type { CodexClientVersionSyncResult, CodexClientVersionTarget, CodexUserAgentCatalog, CodexUserAgentPreview, HealthResponse, ModelInfo, SiteBranding, SystemSettings } from '../types'
+import type { AntigravityOAuthClientSetting, AntigravitySettingsResponse, ChannelTestSettings, CodexClientVersionSyncResult, CodexClientVersionTarget, CodexUserAgentCatalog, CodexUserAgentPreview, HealthResponse, KiroSettings, ModelInfo, SiteBranding, SystemSettings, UpstreamChannel } from '../types'
+import { ANTIGRAVITY_DEFAULT_MODELS, isAntigravityDisabledModel } from '../lib/antigravityModels'
 import { countPayloadRules, PAYLOAD_RULE_GROUPS } from './PayloadRules'
 import { getErrorMessage } from '../utils/error'
 import { buildWritableSettingsPayload } from '../lib/settingsPayload'
@@ -51,7 +57,7 @@ import {
   validateOutputGuardHierarchy,
   validateOutputGuardRanges,
 } from '../lib/outputGuardSettings'
-import { DEFAULT_SITE_LOGO, isBrandingVideo, sanitizeBrandingImage, sanitizeBrandingLogo, useBranding } from '../branding'
+import { isBrandingVideo, sanitizeBrandingImage, sanitizeBrandingLogo, useBranding } from '../branding'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -87,6 +93,7 @@ import {
 import {
   Activity,
   ArrowRight,
+  ArrowUp,
   ArrowUpRight,
   Braces,
   Brain,
@@ -96,6 +103,7 @@ import {
   CircleAlert,
   CircleHelp,
   Cloud,
+  Copy,
   Database,
   ExternalLink,
   Eye,
@@ -106,6 +114,7 @@ import {
   Layers,
   Link2,
   Loader2,
+  Lock,
   Palette,
   Plus,
   RefreshCw,
@@ -126,6 +135,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import ChannelLogo from '../components/ChannelLogo'
 
@@ -199,6 +209,9 @@ const REASONING_EFFORT_OPTIONS = ['none', 'minimal', 'low', 'medium', 'high', 'x
   label: effort,
   value: effort,
 }))
+const reasoningOptionsForModel = (model: string) => isAstra63(model)
+  ? REASONING_EFFORT_OPTIONS.filter(({ value }) => astraFixedEfforts.includes(value))
+  : REASONING_EFFORT_OPTIONS
 const AUTO_SAVE_STATUS_RESET_MS = 1800
 const AUTO_SAVE_TOAST_MS = 2000
 const DEFAULT_RESPONSE_CACHE_TOTAL_BYTES = 64 * MIB
@@ -226,8 +239,17 @@ const DEFAULT_CODEX_UA_CONFIG: Required<CodexUserAgentConfig> = {
   pool_mix: {},
 }
 
-type SettingsTabKey = 'codex' | 'appearance' | 'general'
-const SETTINGS_TAB_KEYS: readonly SettingsTabKey[] = ['codex', 'appearance', 'general']
+type SettingsTabKey = 'codex' | 'claude' | 'antigravity' | 'grok' | 'kiro' | 'opencode' | 'appearance' | 'general'
+// 设置项适用渠道（按后端消费点核对）：
+//   CODEX_ONLY   仅 Codex（Responses/WS、生图存储、Tier 计费、模型清单）
+//   CODEX_CLAUDE 依赖 5h/7d 用量窗口的逻辑，Codex 与 Claude 都会写该窗口
+//   STREAMING    经 handleStreamResponse 的 Chat 流式路径（Claude 原生 Messages 不经过）
+//   RELAY        中转/API Key 型账号（Grok 强制走 OAuth 策略，不在其中）
+const CHANNELS_CODEX_ONLY: readonly UpstreamChannel[] = ['codex']
+const CHANNELS_CODEX_CLAUDE: readonly UpstreamChannel[] = ['codex', 'claude']
+const CHANNELS_STREAMING: readonly UpstreamChannel[] = ['codex', 'grok', 'antigravity']
+const CHANNELS_RELAY: readonly UpstreamChannel[] = ['codex', 'antigravity']
+const SETTINGS_TAB_KEYS: readonly SettingsTabKey[] = ['codex', 'claude', 'antigravity', 'grok', 'kiro', 'opencode', 'appearance', 'general']
 const DEFAULT_SETTINGS_TAB: SettingsTabKey = 'codex'
 const HIDDEN_IMAGE_DRIVER_MODELS = new Set(['gpt-5.3-codex-spark', 'codex-auto-review', 'gpt-reserve'])
 const isSettingsTabKey = (value: string | null): value is SettingsTabKey =>
@@ -236,6 +258,7 @@ const isSettingsTabKey = (value: string | null): value is SettingsTabKey =>
 const LEGACY_SECTION_TABS: Record<string, SettingsTabKey> = {
   'settings-overview': 'general',
   'settings-traffic': 'general',
+  'settings-headers': 'general',
   'settings-runtime': 'general',
   'settings-storage': 'general',
   'settings-security': 'general',
@@ -245,6 +268,11 @@ const LEGACY_SECTION_TABS: Record<string, SettingsTabKey> = {
   'settings-codex-transport': 'codex',
   'settings-codex-client': 'codex',
   'settings-codex-images': 'codex',
+  'settings-grok': 'grok',
+  'settings-claude': 'claude',
+  'settings-antigravity': 'antigravity',
+  'settings-kiro': 'kiro',
+  'settings-opencode': 'opencode',
   'settings-appearance': 'appearance',
 }
 // 每个 Tab 内的分区目录：多于一个分区的 Tab 渲染侧边目录并按滚动位置高亮。
@@ -257,10 +285,16 @@ const SETTINGS_TAB_SECTION_INDEX: Record<SettingsTabKey, ReadonlyArray<{ id: str
     { id: 'settings-codex-images', labelKey: 'settings.nav.codexImages', icon: <ImageIcon /> },
     { id: 'settings-models', labelKey: 'settings.nav.models', icon: <Layers /> },
   ],
+  claude: [{ id: 'settings-claude', labelKey: 'settings.nav.claude', icon: <ChannelLogo channel="claude" size={16} /> }],
+  antigravity: [{ id: 'settings-antigravity', labelKey: 'settings.nav.antigravity', icon: <ChannelLogo channel="antigravity" size={16} /> }],
+  grok: [{ id: 'settings-grok', labelKey: 'settings.nav.grok', icon: <ChannelLogo channel="grok" size={16} /> }],
+  kiro: [{ id: 'settings-kiro', labelKey: 'settings.nav.kiro', icon: <ChannelLogo channel="kiro" size={16} /> }],
+  opencode: [{ id: 'settings-opencode', labelKey: 'settings.nav.opencode', icon: <ChannelLogo channel="opencode" size={16} /> }],
   appearance: [{ id: 'settings-appearance', labelKey: 'settings.nav.appearance', icon: <Palette /> }],
   general: [
     { id: 'settings-overview', labelKey: 'settings.nav.overview', icon: <Activity /> },
     { id: 'settings-traffic', labelKey: 'settings.nav.traffic', icon: <Gauge /> },
+    { id: 'settings-headers', labelKey: 'settings.headers.title', icon: <ArrowUpRight /> },
     { id: 'settings-runtime', labelKey: 'settings.nav.runtime', icon: <Wrench /> },
     { id: 'settings-storage', labelKey: 'settings.nav.storage', icon: <ImageIcon /> },
     { id: 'settings-security', labelKey: 'settings.nav.security', icon: <Shield /> },
@@ -271,6 +305,45 @@ const SETTINGS_TAB_SECTION_INDEX: Record<SettingsTabKey, ReadonlyArray<{ id: str
 const SETTINGS_SECTION_SPY_OFFSET_PX = 140
 // 手动保存字段的脏检查里跳过的键：生成号是服务端只读，自定义 Prompt 规则由规则页单独保存。
 const SETTINGS_DIRTY_IGNORED_KEYS: ReadonlySet<string> = new Set(['response_cache_config_generation', 'output_guard_config_generation', 'prompt_filter_custom_patterns', 'codex_images_default_main_model', 'codex_egress'])
+
+const APPEARANCE_DIRTY_KEYS: ReadonlySet<string> = new Set([
+  'site_name',
+  'site_logo',
+  'background_image',
+  'background_opacity',
+  'background_blur',
+  'background_glass_opacity',
+  'background_glass_blur',
+])
+
+function resolveDirtyTab(key: string): SettingsTabKey {
+  if (APPEARANCE_DIRTY_KEYS.has(key)) return 'appearance'
+  if (key.startsWith('grok_')) return 'grok'
+  if (
+    key.startsWith('codex_') ||
+    key.startsWith('background_refresh_') ||
+    key.startsWith('background_quiet_') ||
+    key.startsWith('usage_probe_') ||
+    key.startsWith('recovery_probe_') ||
+    key.startsWith('test_') ||
+    key.startsWith('auto_reset_credits_') ||
+    key.startsWith('auto_activate_5h_') ||
+    key.startsWith('global_auto_pause_') ||
+    key.startsWith('response_cache_') ||
+    key.startsWith('persistent_') ||
+    key === 'background_responses_enabled' ||
+    key === 'response_binding_ttl_hours' ||
+    key.startsWith('overflow_auto_compact_') ||
+    key.startsWith('compact_via_responses_') ||
+    key.startsWith('utls_shutdown_') ||
+    key === 'lazy_mode' ||
+    key === 'model_mapping' ||
+    key === 'reasoning_effort_models'
+  ) {
+    return 'codex'
+  }
+  return 'general'
+}
 
 // 以 KiB/MiB 展示、blur 自动保存的字节上限字段：展示值是四舍五入后的整数，
 // blur 提交必须回到持久化的原始字节值判断，否则未编辑的字段也会被舍入改写。
@@ -663,7 +736,12 @@ function ReasoningEffortModelsEditor({
   }
 
   const handleChange = (index: number, patch: Partial<ReasoningEffortModelEntry>) => {
-    const next = entries.map((entry, i) => (i === index ? { ...entry, ...patch } : entry))
+    const next = entries.map((entry, i) => {
+      if (i !== index) return entry
+      const updated = { ...entry, ...patch }
+      if (isAstra63(updated.model) && !astraFixedEfforts.includes(updated.effort)) updated.effort = 'xhigh'
+      return updated
+    })
     updateEntries(next)
   }
 
@@ -718,7 +796,7 @@ function ReasoningEffortModelsEditor({
                 <Select
                   compact
                   value={normalizeReasoningEffortValue(entry.effort)}
-                  options={REASONING_EFFORT_OPTIONS}
+                  options={reasoningOptionsForModel(entry.model)}
                   onValueChange={(effort) => handleChange(i, { effort })}
                 />
               </div>
@@ -760,7 +838,7 @@ function ReasoningEffortModelsEditor({
               <Select
                 compact
                 value={normalizeReasoningEffortValue(entry.effort)}
-                options={REASONING_EFFORT_OPTIONS}
+                options={reasoningOptionsForModel(entry.model)}
                 onValueChange={(effort) => handleChange(i, { effort })}
               />
               <div className="flex min-w-0">
@@ -799,6 +877,750 @@ const SETTINGS_ROW_LIST = 'divide-y divide-border/60'
 // 卡片级双列栅格：卡片高度不一，必须顶对齐，否则矮卡被拉高留下大片空白。
 const SETTINGS_CARD_GRID_2 = 'grid gap-4 lg:grid-cols-2 lg:items-stretch'
 
+// ClaudeCodeSettingsCard 是 ClaudeCode 全局配置卡片(独立读写 /settings/claude-config)。
+// 全体 Claude 账号默认遵守;个体账号可在「账号管理 → 编辑账号」里覆盖。
+// Claude / Antigravity 渠道的连通性测试卡片:独立于全局 test_model/test_content(那是
+// Codex 语义),按渠道保存默认探测模型与测活内容;留空模型 = 按账号目录自动选。
+const CLAUDE_TEST_MODEL_CHOICES = ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5', 'claude-opus-4-5', 'claude-sonnet-4-5']
+const KIRO_TEST_MODEL_CHOICES = ['claude-haiku-4.5', 'claude-sonnet-4.6', 'claude-sonnet-4.5', 'claude-opus-4.6']
+const OPENCODE_TEST_MODEL_CHOICES = ['glm-5.3', 'glm-5.3-flash', 'gpt-5.6-luna', 'grok-4.7', 'minimax-m2.7', 'qwen3.8-max']
+
+function ChannelConnectivityTestCard({ channel }: { channel: 'antigravity' | 'claude' | 'kiro' | 'opencode' }) {
+  const { t } = useTranslation()
+  const { showToast } = useToast()
+  const [settings, setSettings] = useState<ChannelTestSettings | null>(null)
+  const [defaultContent, setDefaultContent] = useState('')
+  const [defaultConcurrency, setDefaultConcurrency] = useState(0)
+  const [contentDraft, setContentDraft] = useState('')
+  const [catalogChoices, setCatalogChoices] = useState<string[]>([])
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void api.getChannelTestSettings().then((response) => {
+      if (!active) return
+      setSettings(response[channel])
+      setContentDraft(response[channel].test_content)
+      setDefaultContent(response.default_test_content)
+      setDefaultConcurrency(response.default_test_concurrency)
+      setCatalogChoices(response.model_choices?.[channel] ?? [])
+    }).catch((error) => {
+      if (!active) return
+      showToast(getErrorMessage(error), 'error')
+    })
+    return () => {
+      active = false
+    }
+  }, [channel, showToast])
+
+  const save = useCallback(async (patch: Partial<ChannelTestSettings>) => {
+    setSaving(true)
+    try {
+      const response = await api.updateChannelTestSettings({ [channel]: patch })
+      setSettings(response[channel])
+      setContentDraft(response[channel].test_content)
+      setDefaultContent(response.default_test_content)
+      setDefaultConcurrency(response.default_test_concurrency)
+      setCatalogChoices(response.model_choices?.[channel] ?? [])
+      showToast(t('settings.channelTest.saved'), 'success')
+    } catch (error) {
+      showToast(getErrorMessage(error), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }, [channel, showToast, t])
+
+  // 候选优先取后端汇总的号池目录并集(Claude 多为带日期的具体 ID),读不到再回落常量。
+  const modelChoices = useMemo(() => {
+    const base = catalogChoices.length > 0
+      ? catalogChoices
+      : channel === 'antigravity' ? [...ANTIGRAVITY_DEFAULT_MODELS] : channel === 'kiro' ? KIRO_TEST_MODEL_CHOICES : channel === 'opencode' ? OPENCODE_TEST_MODEL_CHOICES : CLAUDE_TEST_MODEL_CHOICES
+    const current = settings?.test_model?.trim() ?? ''
+    const list = current && !base.includes(current) ? [current, ...base] : base
+    return [
+      { value: '', label: t('settings.channelTest.autoModel') },
+      ...list
+        .filter((model) => channel !== 'antigravity' || !isAntigravityDisabledModel(model))
+        .map((model) => ({ value: model, label: model })),
+    ]
+  }, [catalogChoices, channel, settings?.test_model, t])
+
+  return (
+    <SettingsCard
+      title={t('settings.connectivityTest')}
+      description={t(channel === 'antigravity' ? 'settings.channelTest.antigravityDesc' : channel === 'kiro' ? 'settings.channelTest.kiroDesc' : channel === 'opencode' ? 'settings.channelTest.opencodeDesc' : 'settings.channelTest.claudeDesc')}
+      icon={<Wifi className="size-4" />}
+    >
+      <div className="space-y-4">
+        <div className={SETTINGS_FIELD_GRID}>
+          <SettingField label={t('settings.testModelLabel')} description={t('settings.channelTest.modelHint')}>
+            <Select
+              value={channel === 'antigravity' && isAntigravityDisabledModel(settings?.test_model ?? '') ? '' : settings?.test_model ?? ''}
+              onValueChange={(value) => void save({ test_model: value })}
+              options={modelChoices}
+              disabled={settings === null || saving}
+            />
+          </SettingField>
+          <SettingField
+            label={t('settings.testConcurrency')}
+            description={t('settings.channelTest.concurrencyHint', { value: defaultConcurrency || 1 })}
+          >
+            <DraftNumberInput
+              min={0}
+              max={200}
+              value={settings?.test_concurrency ?? 0}
+              placeholder={String(defaultConcurrency || 1)}
+              disabled={settings === null || saving}
+              onValueChange={(value) => {
+                if (value !== (settings?.test_concurrency ?? 0)) void save({ test_concurrency: value })
+              }}
+            />
+          </SettingField>
+        </div>
+        <SettingField label={t('settings.testContent')} description={t('settings.channelTest.contentHint')}>
+          <textarea
+            rows={3}
+            value={contentDraft}
+            placeholder={defaultContent || t('settings.testContentPlaceholder')}
+            disabled={settings === null || saving}
+            onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setContentDraft(e.target.value)}
+            onBlur={(e) => {
+              const next = e.currentTarget.value.trim()
+              if (next !== (settings?.test_content ?? '')) void save({ test_content: next })
+            }}
+            className={cn(
+              'flex min-h-[88px] w-full resize-y rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+            )}
+          />
+        </SettingField>
+      </div>
+    </SettingsCard>
+  )
+}
+
+// Kiro 渠道设置:上游域名(AWS 默认 / kiro.dev)与本地 prompt cache 模拟(默认关,
+// 只在上游没给精确用量时按 cache_control 断点估算 cache 读写拆分)。改动即时生效。
+function KiroSettingsCard() {
+  const { t } = useTranslation()
+  const { showToast } = useToast()
+  const [settings, setSettings] = useState<KiroSettings | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void api.getKiroSettings().then((response) => {
+      if (active) setSettings(response)
+    }).catch((error) => {
+      if (active) showToast(getErrorMessage(error), 'error')
+    })
+    return () => {
+      active = false
+    }
+  }, [showToast])
+
+  const save = useCallback(async (patch: Partial<KiroSettings>) => {
+    setSaving(true)
+    try {
+      setSettings(await api.updateKiroSettings(patch))
+      showToast(t('settings.kiro.saved'), 'success')
+    } catch (error) {
+      showToast(getErrorMessage(error), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }, [showToast, t])
+
+  return (
+    <SettingsCard title={t('settings.kiro.title')} description={t('settings.kiro.description')} icon={<SlidersHorizontal className="size-4" />}>
+      <div className={SETTINGS_ROW_LIST}>
+        <SettingField label={t('settings.kiro.apiDomain')} description={t('settings.kiro.apiDomainDesc')} layout="row">
+          <SegmentedPillGroup
+            value={settings?.api_domain ?? 'amazonaws'}
+            onChange={(value) => void save({ api_domain: value })}
+            disabled={settings === null || saving}
+            options={[
+              { value: 'amazonaws', label: t('settings.kiro.apiDomainAws') },
+              { value: 'kiro', label: t('settings.kiro.apiDomainKiro') },
+            ]}
+          />
+        </SettingField>
+        <SettingField label={t('settings.kiro.cacheSimulation')} description={t('settings.kiro.cacheSimulationDesc')} layout="row">
+          <Switch
+            aria-label={t('settings.kiro.cacheSimulation')}
+            checked={settings?.cache_simulation ?? false}
+            disabled={settings === null || saving}
+            onCheckedChange={(checked) => void save({ cache_simulation: checked })}
+          />
+        </SettingField>
+      </div>
+    </SettingsCard>
+  )
+}
+
+// Antigravity 模型重定向:下游请求不带思考强度后缀的逻辑模型(gemini-3.8-flash)时,
+// 自动落到配置的固定档位(gemini-3.8-flash-high)。候选档位由后端按模型目录给出。
+function AntigravityModelRedirectCard() {
+  const { t } = useTranslation()
+  const { showToast } = useToast()
+  const [settings, setSettings] = useState<AntigravitySettingsResponse | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void api.getAntigravitySettings().then((response) => {
+      if (active) setSettings(response)
+    }).catch((error) => {
+      if (active) showToast(getErrorMessage(error), 'error')
+    })
+    return () => {
+      active = false
+    }
+  }, [showToast])
+
+  const save = useCallback(async (patch: { model_redirects?: Record<string, string>; redirect_overrides_effort?: boolean }) => {
+    setSaving(true)
+    try {
+      setSettings(await api.updateAntigravitySettings(patch))
+      showToast(t('settings.antigravityRedirect.saved'), 'success')
+    } catch (error) {
+      showToast(getErrorMessage(error), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }, [showToast, t])
+
+  const setRedirect = (model: string, target: string) => {
+    if (!settings) return
+    const next = { ...settings.model_redirects }
+    if (target) next[model] = target
+    else delete next[model]
+    void save({ model_redirects: next })
+  }
+
+  return (
+    <SettingsCard
+      title={t('settings.antigravityRedirect.title')}
+      description={t('settings.antigravityRedirect.description')}
+      icon={<Shuffle className="size-4" />}
+    >
+      <div className="space-y-4">
+        <div className={SETTINGS_FIELD_GRID}>
+          {(settings?.choices ?? []).map((choice) => (
+            <SettingField
+              key={choice.model}
+              label={choice.model}
+              description={t('settings.antigravityRedirect.rowHint', { level: choice.default_level })}
+            >
+              <Select
+                value={settings?.model_redirects[choice.model] ?? ''}
+                onValueChange={(value) => setRedirect(choice.model, value)}
+                disabled={settings === null || saving}
+                options={[
+                  { value: '', label: t('settings.antigravityRedirect.noRedirect', { level: choice.default_level }) },
+                  ...choice.tiers.map((tier) => ({ value: tier, label: tier })),
+                ]}
+              />
+            </SettingField>
+          ))}
+        </div>
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2.5">
+          <div className="min-w-0">
+            <div className="text-sm font-medium">{t('settings.antigravityRedirect.overrideLabel')}</div>
+            <p className="mt-0.5 text-xs text-muted-foreground">{t('settings.antigravityRedirect.overrideHint')}</p>
+          </div>
+          <Switch
+            checked={settings?.redirect_overrides_effort ?? false}
+            disabled={settings === null || saving}
+            onCheckedChange={(checked) => void save({ redirect_overrides_effort: checked })}
+          />
+        </div>
+      </div>
+    </SettingsCard>
+  )
+}
+
+// Antigravity 思考内容下发:开启后 OAuth 账号的 Gemini thought 片段作为 reasoning 输出下发。
+function AntigravityThinkingCard() {
+  const { t } = useTranslation()
+  const { showToast } = useToast()
+  const [exposeThoughts, setExposeThoughts] = useState<boolean | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void api.getAntigravitySettings().then((response) => {
+      if (active) setExposeThoughts(response.expose_thoughts)
+    }).catch((error) => {
+      if (active) showToast(getErrorMessage(error), 'error')
+    })
+    return () => {
+      active = false
+    }
+  }, [showToast])
+
+  const save = useCallback(async (checked: boolean) => {
+    setSaving(true)
+    try {
+      const response = await api.updateAntigravitySettings({ expose_thoughts: checked })
+      setExposeThoughts(response.expose_thoughts)
+      showToast(t('settings.antigravityThinking.saved'), 'success')
+    } catch (error) {
+      showToast(getErrorMessage(error), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }, [showToast, t])
+
+  return (
+    <SettingsCard
+      title={t('settings.antigravityThinking.title')}
+      description={t('settings.antigravityThinking.description')}
+      icon={<Brain className="size-4" />}
+    >
+      <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2.5">
+        <div className="min-w-0">
+          <div className="text-sm font-medium">{t('settings.antigravityThinking.label')}</div>
+          <p className="mt-0.5 text-xs text-muted-foreground">{t('settings.antigravityThinking.hint')}</p>
+        </div>
+        <Switch
+          checked={exposeThoughts ?? false}
+          disabled={exposeThoughts === null || saving}
+          onCheckedChange={(checked) => void save(checked)}
+        />
+      </div>
+    </SettingsCard>
+  )
+}
+
+// Antigravity 配额自动刷新与硬门禁(Spec §8):保存走后端整 JSON CAS,
+// GET 返回生效值,PUT 缺失字段 = 保留现值,因此这里只提交本次修改的字段。
+function AntigravityQuotaSettingsCard() {
+  const { t } = useTranslation()
+  const { showToast } = useToast()
+  const [settings, setSettings] = useState<AntigravitySettingsResponse | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void api.getAntigravitySettings().then((response) => {
+      if (active) setSettings(response)
+    }).catch((error) => {
+      if (active) showToast(getErrorMessage(error), 'error')
+    })
+    return () => {
+      active = false
+    }
+  }, [showToast])
+
+  const save = useCallback(async (patch: Parameters<typeof api.updateAntigravitySettings>[0]) => {
+    setSaving(true)
+    try {
+      setSettings(await api.updateAntigravitySettings(patch))
+      showToast(t('antigravityQuota.saved'), 'success')
+    } catch (error) {
+      showToast(getErrorMessage(error), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }, [showToast, t])
+
+  const intervalMinutes = settings?.quota_refresh_interval_minutes ?? 10
+  const expiryHorizonHours = settings?.expiry_priority_horizon_hours ?? 24
+
+  return (
+    <SettingsCard
+      title={t('antigravityQuota.cardTitle')}
+      description={t('antigravityQuota.cardDescription')}
+      icon={<Gauge className="size-4" />}
+    >
+      <div className="space-y-4">
+        <div className={SETTINGS_FIELD_GRID}>
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="text-sm font-medium">{t('antigravityQuota.refreshEnabled')}</div>
+              <p className="mt-0.5 text-xs text-muted-foreground">{t('antigravityQuota.refreshEnabledHint')}</p>
+            </div>
+            <Switch
+              aria-label={t('antigravityQuota.refreshEnabled')}
+              checked={settings?.quota_refresh_enabled ?? false}
+              disabled={settings === null || saving}
+              onCheckedChange={(checked) => void save({ quota_refresh_enabled: checked })}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="text-sm font-medium">{t('antigravityQuota.gateEnabled')}</div>
+              <p className="mt-0.5 text-xs text-muted-foreground">{t('antigravityQuota.gateEnabledHint')}</p>
+            </div>
+            <Switch
+              aria-label={t('antigravityQuota.gateEnabled')}
+              checked={settings?.quota_gate_enabled ?? false}
+              disabled={settings === null || saving}
+              onCheckedChange={(checked) => void save({ quota_gate_enabled: checked })}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="text-sm font-medium">{t('antigravityQuota.expiryPriority')}</div>
+              <p className="mt-0.5 text-xs text-muted-foreground">{t('antigravityQuota.expiryPriorityHint')}</p>
+            </div>
+            <Switch
+              aria-label={t('antigravityQuota.expiryPriority')}
+              checked={settings?.expiry_priority_enabled ?? false}
+              disabled={settings === null || saving}
+              onCheckedChange={(checked) => void save({ expiry_priority_enabled: checked })}
+            />
+          </div>
+        </div>
+        <SettingField
+          label={t('antigravityQuota.expiryHorizon')}
+          description={t('antigravityQuota.expiryHorizonHint')}
+        >
+          <DraftNumberInput
+            aria-label={t('antigravityQuota.expiryHorizon')}
+            value={expiryHorizonHours}
+            min={1}
+            max={168}
+            integer
+            disabled={settings === null || saving || !settings?.expiry_priority_enabled}
+            className="max-w-32"
+            onValueCommit={(value) => {
+              if (value !== expiryHorizonHours) void save({ expiry_priority_horizon_hours: value })
+            }}
+            onValueChange={() => {}}
+          />
+        </SettingField>
+        <SettingField
+          label={t('antigravityQuota.refreshInterval')}
+          description={t('antigravityQuota.refreshIntervalHint')}
+        >
+          <DraftNumberInput
+            aria-label={t('antigravityQuota.refreshInterval')}
+            value={intervalMinutes}
+            min={3}
+            max={60}
+            integer
+            disabled={settings === null || saving}
+            className="max-w-32"
+            onValueCommit={(value) => {
+              if (value !== intervalMinutes) void save({ quota_refresh_interval_minutes: value })
+            }}
+            onValueChange={() => {}}
+          />
+        </SettingField>
+        <p className="text-xs text-muted-foreground">{t('antigravityQuota.hint')}</p>
+      </div>
+    </SettingsCard>
+  )
+}
+
+function ClaudeCodeSettingsCard() {
+  const { t } = useTranslation()
+  const { showToast } = useToast()
+  const [fingerprintMode, setFingerprintMode] = useState<'preserve' | 'force' | ''>('')
+  const [clientPlatform, setClientPlatform] = useState<'any' | 'claude_code_cli_only'>('any')
+  const [versionPolicy, setVersionPolicy] = useState<'passthrough' | 'fixed' | 'minimum'>('passthrough')
+  const [clientVersion, setClientVersion] = useState('')
+  const [timezone, setTimezone] = useState('')
+  const [timezoneCustom, setTimezoneCustom] = useState(false)
+  const [sessionWindow, setSessionWindow] = useState('')
+  const [allowServiceTier, setAllowServiceTier] = useState(false)
+  const [allowInferenceGeo, setAllowInferenceGeo] = useState(false)
+  const [allowSpeed, setAllowSpeed] = useState(false)
+  const [allowSafetyIdentifier, setAllowSafetyIdentifier] = useState(false)
+  const [allowedBetaHeaders, setAllowedBetaHeaders] = useState('')
+  const [maxOutputTokens, setMaxOutputTokens] = useState('0')
+  const [maxToolCount, setMaxToolCount] = useState('0')
+  const [maxToolSchemaBytes, setMaxToolSchemaBytes] = useState('0')
+  const [cliVersionSyncEnabled, setCliVersionSyncEnabled] = useState(true)
+  const [cliVersionSyncIntervalHours, setCliVersionSyncIntervalHours] = useState(12)
+  const [firstTokenTimeoutSeconds, setFirstTokenTimeoutSeconds] = useState(120)
+  const [streamKeepaliveEnabled, setStreamKeepaliveEnabled] = useState(true)
+  const [syncedCliVersion, setSyncedCliVersion] = useState('')
+  const [effectiveCliVersion, setEffectiveCliVersion] = useState('')
+  const [syncingCliVersion, setSyncingCliVersion] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    void api
+      .getClaudeConfig()
+      .then((cfg) => {
+        if (cancelled) return
+        setFingerprintMode((cfg.fingerprint_mode as 'preserve' | 'force' | '') ?? '')
+        setClientPlatform(cfg.client_platform ?? 'any')
+        setVersionPolicy(cfg.version_policy ?? 'passthrough')
+        setClientVersion(cfg.client_version ?? '')
+        setTimezone(cfg.default_timezone ?? '')
+        setTimezoneCustom(Boolean(cfg.default_timezone && !findClaudeTimezoneOption(cfg.default_timezone)))
+        setSessionWindow(cfg.session_window_limit ? String(cfg.session_window_limit) : '')
+        setAllowServiceTier(Boolean(cfg.allow_service_tier))
+        setAllowInferenceGeo(Boolean(cfg.allow_inference_geo))
+        setAllowSpeed(Boolean(cfg.allow_speed))
+        setAllowSafetyIdentifier(Boolean(cfg.allow_safety_identifier))
+        setAllowedBetaHeaders((cfg.allowed_beta_headers ?? []).join(', '))
+        setMaxOutputTokens(String(cfg.max_output_tokens ?? 0))
+        setMaxToolCount(String(cfg.max_tool_count ?? 0))
+        setMaxToolSchemaBytes(String(cfg.max_tool_schema_bytes ?? 0))
+        setCliVersionSyncEnabled(cfg.cli_version_sync_enabled ?? true)
+        setCliVersionSyncIntervalHours(cfg.cli_version_sync_interval_hours || 12)
+        setFirstTokenTimeoutSeconds(cfg.first_token_timeout_seconds ?? 120)
+        setStreamKeepaliveEnabled(cfg.stream_keepalive_enabled ?? true)
+        setSyncedCliVersion(cfg.synced_cli_version ?? '')
+        setEffectiveCliVersion(cfg.effective_cli_version ?? cfg.builtin_cli_version ?? '')
+      })
+      .catch(() => {
+        /* 读取失败保持默认空 */
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const save = useCallback(async () => {
+    setSaving(true)
+    try {
+      const n = Number(sessionWindow.trim())
+      const maxOutputValue = Number(maxOutputTokens.trim())
+      const maxToolValue = Number(maxToolCount.trim())
+      const maxToolSchemaValue = Number(maxToolSchemaBytes.trim())
+      await api.updateClaudeConfig({
+        fingerprint_mode: fingerprintMode,
+        client_platform: clientPlatform,
+        version_policy: versionPolicy,
+        client_version: versionPolicy === 'passthrough' ? '' : clientVersion.trim(),
+        default_timezone: timezone.trim(),
+        session_window_limit: Number.isFinite(n) && n > 0 ? Math.floor(n) : 0,
+        allow_service_tier: allowServiceTier,
+        allow_inference_geo: allowInferenceGeo,
+        allow_speed: allowSpeed,
+        allow_safety_identifier: allowSafetyIdentifier,
+        allowed_beta_headers: allowedBetaHeaders.split(',').map((item) => item.trim()).filter(Boolean),
+        max_output_tokens: Number.isFinite(maxOutputValue) && maxOutputValue >= 0 ? Math.floor(maxOutputValue) : 0,
+        max_tool_count: Number.isFinite(maxToolValue) && maxToolValue >= 0 ? Math.floor(maxToolValue) : 0,
+        max_tool_schema_bytes: Number.isFinite(maxToolSchemaValue) && maxToolSchemaValue >= 0 ? Math.floor(maxToolSchemaValue) : 0,
+        cli_version_sync_enabled: cliVersionSyncEnabled,
+        cli_version_sync_interval_hours: cliVersionSyncIntervalHours,
+        first_token_timeout_seconds: firstTokenTimeoutSeconds,
+        stream_keepalive_enabled: streamKeepaliveEnabled,
+      })
+      showToast(t('settings.claudeSaved'), 'success')
+    } catch (error) {
+      showToast(getErrorMessage(error), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }, [allowInferenceGeo, allowSafetyIdentifier, allowServiceTier, allowSpeed, allowedBetaHeaders, cliVersionSyncEnabled, cliVersionSyncIntervalHours, clientPlatform, clientVersion, fingerprintMode, firstTokenTimeoutSeconds, maxOutputTokens, maxToolCount, maxToolSchemaBytes, sessionWindow, showToast, streamKeepaliveEnabled, t, timezone, versionPolicy])
+
+  const handleSyncClaudeCliVersion = useCallback(async () => {
+    setSyncingCliVersion(true)
+    try {
+      const result = await api.syncClaudeCLIVersion()
+      if (result.updated) setSyncedCliVersion(result.fetched_version)
+      setEffectiveCliVersion(result.effective_version)
+      showToast(t('settings.claudeCliVersionSyncSuccess', { version: result.effective_version, accounts: result.accounts_refreshed }), 'success')
+      if (result.warning) {
+        showToast(t('settings.claudeCliVersionSyncWarning', { version: result.effective_version, message: result.warning }), 'warning')
+      }
+    } catch (error) {
+      showToast(`${t('settings.claudeCliVersionSyncFailed')}: ${getErrorMessage(error)}`, 'error')
+    } finally {
+      setSyncingCliVersion(false)
+    }
+  }, [showToast, t])
+
+  return (
+    <SettingsCard
+      title={t('settings.claudeSettingsTitle')}
+      description={t('settings.claudeSettingsDesc')}
+      icon={<ChannelLogo channel="claude" size={16} />}
+      footer={
+        <div className="flex justify-end">
+          <Button onClick={() => void save()} disabled={loading || saving}>
+            {t('common.save')}
+          </Button>
+        </div>
+      }
+    >
+      <div className={SETTINGS_FIELD_GRID_3}>
+        <SettingField label={t('settings.claudeSessionWindow')} description={t('settings.claudeSessionWindowDesc')}>
+          <Input
+            value={sessionWindow}
+            onChange={(e) => setSessionWindow(e.target.value)}
+            placeholder={t('settings.claudeFollowGlobal')}
+            inputMode="numeric"
+          />
+        </SettingField>
+        <SettingField label={t('settings.claudeFingerprintMode')} description={t('settings.claudeFingerprintModeDesc')}>
+          <Select
+            value={fingerprintMode}
+            onValueChange={(value) => setFingerprintMode(value as 'preserve' | 'force' | '')}
+            options={[
+              { value: '', label: t('settings.claudeFpPreserve') },
+              { value: 'preserve', label: t('settings.claudeFpPreserveExplicit') },
+              { value: 'force', label: t('settings.claudeFpForce') },
+            ]}
+          />
+        </SettingField>
+        <SettingField label={t('settings.claudeClientPlatform')} description={t('settings.claudeClientPlatformDesc')}>
+          <Select
+            value={clientPlatform}
+            onValueChange={(value) => setClientPlatform(value as 'any' | 'claude_code_cli_only')}
+            options={[
+              { value: 'any', label: t('settings.claudeClientPlatformAny') },
+              { value: 'claude_code_cli_only', label: t('settings.claudeClientPlatformCLIOnly') },
+            ]}
+          />
+        </SettingField>
+        <SettingField label={t('settings.claudeVersionPolicy')} description={t('settings.claudeVersionPolicyDesc')}>
+          <div className="space-y-1.5">
+            <Select
+              value={versionPolicy}
+              onValueChange={(value) => setVersionPolicy(value as 'passthrough' | 'fixed' | 'minimum')}
+              options={[
+                { value: 'passthrough', label: t('settings.claudeVersionPolicyPassthrough') },
+                { value: 'fixed', label: t('settings.claudeVersionPolicyFixed') },
+                { value: 'minimum', label: t('settings.claudeVersionPolicyMinimum') },
+              ]}
+            />
+            {versionPolicy !== 'passthrough' ? <Input value={clientVersion} onChange={(e) => setClientVersion(e.target.value)} placeholder="2.1.251" /> : null}
+          </div>
+        </SettingField>
+        <SettingField label={t('settings.claudeDefaultTimezone')} description={t('settings.claudeDefaultTimezoneDesc')}>
+          <div className="space-y-1.5">
+            <Select
+              value={timezoneCustom ? CLAUDE_TIMEZONE_CUSTOM : (findClaudeTimezoneOption(timezone)?.value ?? (timezone ? CLAUDE_TIMEZONE_CUSTOM : ''))}
+              onValueChange={(value) => {
+                if (value === CLAUDE_TIMEZONE_CUSTOM) {
+                  setTimezoneCustom(true)
+                  if (findClaudeTimezoneOption(timezone)) setTimezone('')
+                  return
+                }
+                setTimezoneCustom(false)
+                setTimezone(value)
+              }}
+              options={[
+                { value: '', label: t('settings.claudeTimezoneUnset') },
+                ...CLAUDE_TIMEZONE_OPTIONS,
+                { value: CLAUDE_TIMEZONE_CUSTOM, label: t('settings.claudeTimezoneCustom') },
+              ]}
+            />
+            {timezoneCustom ? <Input value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="Asia/Shanghai" /> : null}
+            {timezone ? <p className="text-[10px] text-muted-foreground">{claudeTimezoneLabel(timezone)}</p> : null}
+          </div>
+        </SettingField>
+        <SettingField label={t('settings.claudeCliVersionSync')} description={t('settings.claudeCliVersionSyncDesc')}>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="outline" onClick={() => void handleSyncClaudeCliVersion()} disabled={syncingCliVersion}>
+              <RefreshCw className={cn('size-3.5', syncingCliVersion && 'animate-spin')} />
+              {syncingCliVersion ? t('settings.claudeCliVersionSyncing') : t('settings.claudeCliVersionSyncNow')}
+            </Button>
+            {effectiveCliVersion ? (
+              <span className="font-mono text-xs text-muted-foreground">
+                {effectiveCliVersion}
+                {!syncedCliVersion ? ` · ${t('settings.claudeCliVersionBuiltin')}` : ''}
+              </span>
+            ) : null}
+          </div>
+        </SettingField>
+        {/* 自动同步开关 + 间隔成对横排，与 Codex 运行时优化保持同一布局 */}
+        <div className="sm:col-span-2 grid gap-0 overflow-hidden rounded-lg border border-border/60 bg-muted/15 sm:grid-cols-2 sm:divide-x sm:divide-border/60">
+          <div className="flex min-h-[48px] items-center justify-between gap-3 px-3 py-2.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="text-[13px] font-medium leading-snug text-foreground sm:text-sm">{t('settings.claudeCliVersionAutoSync')}</span>
+              <SettingHelp text={t('settings.claudeCliVersionAutoSyncDesc')} />
+            </div>
+            <Switch checked={cliVersionSyncEnabled} onCheckedChange={setCliVersionSyncEnabled} />
+          </div>
+          <div className={cn('flex min-h-[48px] items-center justify-between gap-3 border-t border-border/60 px-3 py-2.5 sm:border-t-0', !cliVersionSyncEnabled && 'opacity-60')}>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="text-[13px] font-medium leading-snug text-foreground sm:text-sm">{t('settings.claudeCliVersionSyncInterval')}</span>
+              <SettingHelp text={t('settings.claudeCliVersionSyncIntervalDesc')} />
+            </div>
+            <div className="relative w-[7.25rem] shrink-0">
+              <DraftNumberInput
+                min={1}
+                max={720}
+                className="h-9 pr-10 tabular-nums"
+                disabled={!cliVersionSyncEnabled}
+                value={cliVersionSyncIntervalHours}
+                onValueChange={setCliVersionSyncIntervalHours}
+              />
+              <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">h</span>
+            </div>
+          </div>
+        </div>
+        {/* 首字超时 + 首字前保活成对横排：两者都只作用于 Claude OAuth 路径 */}
+        <div className="sm:col-span-2 grid gap-0 overflow-hidden rounded-lg border border-border/60 bg-muted/15 sm:grid-cols-2 sm:divide-x sm:divide-border/60">
+          <div className="flex min-h-[48px] items-center justify-between gap-3 px-3 py-2.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="text-[13px] font-medium leading-snug text-foreground sm:text-sm">{t('settings.claudeFirstTokenTimeout')}</span>
+              <SettingHelp text={t('settings.claudeFirstTokenTimeoutDesc')} />
+            </div>
+            <div className="relative w-[7.25rem] shrink-0">
+              <DraftNumberInput
+                min={0}
+                max={600}
+                className="h-9 pr-10 tabular-nums"
+                value={firstTokenTimeoutSeconds}
+                onValueChange={setFirstTokenTimeoutSeconds}
+              />
+              <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">s</span>
+            </div>
+          </div>
+          <div className="flex min-h-[48px] items-center justify-between gap-3 border-t border-border/60 px-3 py-2.5 sm:border-t-0">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="text-[13px] font-medium leading-snug text-foreground sm:text-sm">{t('settings.claudeStreamKeepalive')}</span>
+              <SettingHelp text={t('settings.claudeStreamKeepaliveDesc')} />
+            </div>
+            <Switch checked={streamKeepaliveEnabled} onCheckedChange={setStreamKeepaliveEnabled} />
+          </div>
+        </div>
+      </div>
+      <details className="mt-4 rounded-lg border border-primary/20 bg-primary/5">
+        <summary className="cursor-pointer px-3 py-2.5 text-sm font-semibold text-foreground">
+          {t('settings.claudeSecurityTitle')}
+        </summary>
+        <div className="space-y-4 border-t border-primary/10 px-3 pb-3 pt-3">
+          <p className="text-xs leading-relaxed text-muted-foreground">{t('settings.claudeSecurityDesc')}</p>
+          <div className={SETTINGS_SWITCH_GRID}>
+            <SettingField label={t('settings.claudeAllowServiceTier')} description={t('settings.claudeAllowServiceTierDesc')} layout="switch">
+              <Switch checked={allowServiceTier} onCheckedChange={setAllowServiceTier} />
+            </SettingField>
+            <SettingField label={t('settings.claudeAllowInferenceGeo')} description={t('settings.claudeAllowInferenceGeoDesc')} layout="switch">
+              <Switch checked={allowInferenceGeo} onCheckedChange={setAllowInferenceGeo} />
+            </SettingField>
+            <SettingField label={t('settings.claudeAllowSpeed')} description={t('settings.claudeAllowSpeedDesc')} layout="switch">
+              <Switch checked={allowSpeed} onCheckedChange={setAllowSpeed} />
+            </SettingField>
+            <SettingField label={t('settings.claudeAllowSafetyIdentifier')} description={t('settings.claudeAllowSafetyIdentifierDesc')} layout="switch">
+              <Switch checked={allowSafetyIdentifier} onCheckedChange={setAllowSafetyIdentifier} />
+            </SettingField>
+          </div>
+          <div className={SETTINGS_FIELD_GRID}>
+            <SettingField label={t('settings.claudeAllowedBetaHeaders')} description={t('settings.claudeAllowedBetaHeadersDesc')}>
+              <Input value={allowedBetaHeaders} onChange={(event) => setAllowedBetaHeaders(event.target.value)} placeholder="token-efficient-tools-2025-02-19" />
+            </SettingField>
+            <SettingField label={t('settings.claudeMaxOutputTokens')} description={t('settings.claudeMaxOutputTokensDesc')}>
+              <Input value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} inputMode="numeric" min={0} type="number" placeholder={t('settings.claudeUnlimitedPlaceholder')} />
+            </SettingField>
+            <SettingField label={t('settings.claudeMaxToolCount')} description={t('settings.claudeMaxToolCountDesc')}>
+              <Input value={maxToolCount} onChange={(event) => setMaxToolCount(event.target.value)} inputMode="numeric" min={0} type="number" />
+            </SettingField>
+            <SettingField label={t('settings.claudeMaxToolSchemaBytes')} description={t('settings.claudeMaxToolSchemaBytesDesc')}>
+              <Input value={maxToolSchemaBytes} onChange={(event) => setMaxToolSchemaBytes(event.target.value)} inputMode="numeric" min={0} type="number" />
+            </SettingField>
+          </div>
+        </div>
+      </details>
+    </SettingsCard>
+  )
+}
+
 function SettingsCard({
   title,
   description,
@@ -823,40 +1645,48 @@ function SettingsCard({
   return (
     <Card
       className={cn(
-        'gap-0 py-0 border-border/60 bg-card shadow-2xs',
-        tone === 'danger' && 'border-destructive/30 bg-destructive/[0.02]',
+        'gap-0 overflow-hidden rounded-2xl border-border/75 bg-card py-0 shadow-2xs transition-colors hover:border-border',
+        tone === 'danger' && 'border-destructive/30 bg-destructive/[0.025] hover:border-destructive/45',
         className,
       )}
     >
-      <CardContent className={cn('p-4.5 sm:p-5.5', contentClassName)}>
-        <div className="mb-4.5 flex shrink-0 items-start gap-3">
-          {icon ? (
-            <div
-              className={cn(
-                'flex size-8 shrink-0 items-center justify-center rounded-lg ring-1 ring-inset',
-                tone === 'danger'
-                  ? 'bg-destructive/10 text-destructive ring-destructive/20'
-                  : 'bg-muted/70 text-muted-foreground ring-border/60',
-              )}
-              aria-hidden="true"
-            >
-              <span className="[&_svg]:size-4">{icon}</span>
-            </div>
-          ) : null}
-          <div className="min-w-0 flex-1 pt-0.5">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-              <h3 className="text-sm font-semibold leading-snug tracking-tight text-foreground sm:text-[15px]">
-                {title}
-              </h3>
-              {badge}
-            </div>
-            {description ? (
-              <p className="mt-1 text-xs leading-relaxed text-muted-foreground/90">{description}</p>
-            ) : null}
+      <div
+        className={cn(
+          'flex shrink-0 items-start gap-3 border-b px-5 py-3.5',
+          tone === 'danger'
+            ? 'border-destructive/20 bg-destructive/[0.05]'
+            : 'border-border/50 bg-muted/22',
+        )}
+      >
+        {icon ? (
+          <div
+            className={cn(
+              'flex size-8 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset',
+              tone === 'danger'
+                ? 'bg-destructive/12 text-destructive ring-destructive/25'
+                : 'bg-background text-primary shadow-2xs ring-border/70',
+            )}
+            aria-hidden="true"
+          >
+            <span className="[&_svg]:size-4">{icon}</span>
           </div>
+        ) : null}
+        <div className="min-w-0 flex-1 pt-0.5">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <h3 className="text-[14.5px] font-semibold leading-snug tracking-tight text-foreground">
+              {title}
+            </h3>
+            {badge}
+            {channels && channels.length > 0 ? <ChannelScopeBadges channels={channels} /> : null}
+          </div>
+          {description ? (
+            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{description}</p>
+          ) : null}
         </div>
+      </div>
+      <CardContent className={cn('p-5', contentClassName)}>
         {children}
-        {footer ? <div className="mt-4.5 border-t border-border/60 pt-4 sm:mt-5">{footer}</div> : null}
+        {footer ? <div className="mt-4.5 border-t border-border/55 pt-4 sm:mt-5">{footer}</div> : null}
       </CardContent>
     </Card>
   )
@@ -872,11 +1702,11 @@ function SettingsCollapsibleNote({
   return (
     <details
       role="note"
-      className="group overflow-hidden rounded-lg border border-primary/20 bg-primary/5"
+      className="group overflow-hidden rounded-xl border border-primary/20 bg-primary/[0.04]"
     >
-      <summary className="flex cursor-pointer list-none items-center gap-2.5 px-3 py-2.5 marker:content-none transition-colors hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+      <summary className="flex cursor-pointer list-none items-center gap-2.5 px-3.5 py-2.5 marker:content-none transition-colors hover:bg-primary/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
         <CircleHelp className="size-4 shrink-0 text-primary" aria-hidden="true" />
-        <span className="min-w-0 flex-1 text-xs font-semibold text-foreground">
+        <span className="min-w-0 flex-1 text-xs font-medium text-foreground">
           {title}
         </span>
         <ChevronDown
@@ -884,8 +1714,8 @@ function SettingsCollapsibleNote({
           aria-hidden="true"
         />
       </summary>
-      <div className="border-t border-primary/10 px-3 pb-2.5 pt-2">
-        <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
+      <div className="border-t border-primary/10 px-3.5 pb-3 pt-2">
+        <p className="text-[11.5px] leading-relaxed text-muted-foreground sm:text-xs">
           {children}
         </p>
       </div>
@@ -900,7 +1730,7 @@ function SettingHelp({ text }: { text: string }) {
         <TooltipTrigger asChild>
           <button
             type="button"
-            className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground/80 transition-colors hover:bg-muted hover:text-foreground"
+            className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
             aria-label={text}
           >
             <CircleHelp className="size-3.5" />
@@ -909,7 +1739,7 @@ function SettingHelp({ text }: { text: string }) {
         <TooltipContent
           side="top"
           sideOffset={6}
-          className="max-w-[280px] bg-popover px-3 py-2 text-left text-xs leading-relaxed text-popover-foreground shadow-md"
+          className="max-w-[280px] rounded-xl bg-popover px-3 py-2 text-left text-xs leading-relaxed text-popover-foreground shadow-lg"
         >
           {text}
         </TooltipContent>
@@ -943,10 +1773,10 @@ function SettingField({
 }) {
   const control = suffix ? (
     <div className="relative min-w-0">
-      <div className="[&_[data-slot=input]]:pr-11 [&_[data-slot=select-trigger]]:pr-11 [&_input]:pr-11">
+      <div className="[&_[data-slot=input]]:pr-14 [&_[data-slot=select-trigger]]:pr-14 [&_input]:pr-14">
         {children}
       </div>
-      <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-medium tabular-nums text-muted-foreground">
+      <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded-md bg-muted/70 px-1.5 py-0.5 font-sans text-[10.5px] font-medium tabular-nums text-muted-foreground">
         {suffix}
       </span>
     </div>
@@ -956,10 +1786,10 @@ function SettingField({
 
   if (layout === 'row') {
     return (
-      <div className={cn('flex min-w-0 items-start justify-between gap-4 py-4 first:pt-0 last:pb-0', className)}>
+      <div className={cn('-mx-2 flex min-w-0 items-start justify-between gap-4 rounded-xl px-2 py-3.5 transition-colors first:pt-1 last:pb-1 hover:bg-muted/25', className)}>
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <label className="text-[13px] font-semibold leading-snug text-foreground sm:text-sm">{label}</label>
+            <label className="text-[13px] font-medium leading-snug text-foreground sm:text-[13.5px]">{label}</label>
             {help ? <SettingHelp text={help} /> : null}
           </div>
           {description ? (
@@ -979,14 +1809,23 @@ function SettingField({
   if (layout === 'switch') {
     return (
       <div
+        onClick={(e) => {
+          const target = e.target as HTMLElement | null
+          if (!target) return
+          if (target.closest('button, a, input, select, textarea, [role="switch"], [data-slot="tooltip-trigger"]')) {
+            return
+          }
+          const switchEl = e.currentTarget.querySelector<HTMLButtonElement>('button[role="switch"]:not(:disabled)')
+          switchEl?.click()
+        }}
         className={cn(
-          'flex min-h-[52px] min-w-0 items-center justify-between gap-3 rounded-xl border border-border/70 bg-card p-3.5 shadow-2xs transition-colors hover:border-border/90',
+          'flex min-h-[48px] min-w-0 cursor-pointer select-none items-center justify-between gap-3 rounded-xl border border-border/55 bg-muted/20 px-3.5 py-2.5 transition-all duration-150 hover:border-border/85 hover:bg-muted/40 active:scale-[0.996] has-[[data-state=checked]]:border-primary/30 has-[[data-state=checked]]:bg-primary/[0.045] has-[[data-state=checked]]:shadow-2xs',
           className,
         )}
       >
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex items-center gap-1.5">
-            <label className="block text-[13px] font-semibold leading-snug text-foreground sm:text-sm">
+            <label className="block cursor-pointer text-[13px] font-medium leading-snug text-foreground">
               {label}
             </label>
             {tooltip ? <SettingHelp text={tooltip} /> : null}
@@ -1005,7 +1844,7 @@ function SettingField({
   return (
     <div className={cn('flex min-w-0 flex-col gap-1.5', stretch && 'flex-1', className)}>
       <div className="flex min-h-5 items-center gap-1.5">
-        <label className="block text-[13px] font-semibold leading-none text-foreground sm:text-sm">
+        <label className="block text-[12.5px] font-medium leading-none text-foreground/90">
           {label}
         </label>
         {tooltip ? <SettingHelp text={tooltip} /> : null}
@@ -1395,15 +2234,15 @@ function StatusTile({
   return (
     <div
       data-slot="status-tile"
-      className="flex min-h-[80px] flex-col justify-between gap-2.5 rounded-xl border border-border/70 bg-gradient-to-br from-card via-card to-muted/20 p-3.5 shadow-2xs transition-all hover:border-border"
+      className="flex min-h-[78px] flex-col justify-between gap-2.5 rounded-xl border border-border/65 bg-muted/20 p-3.5 transition-colors hover:border-border"
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/90">
+        <span className="text-[11.5px] font-medium text-muted-foreground">
           {label}
         </span>
-        {icon ? <span className="text-muted-foreground/70 [&_svg]:size-4">{icon}</span> : null}
+        {icon ? <span className="text-muted-foreground/70 [&_svg]:size-3.5">{icon}</span> : null}
       </div>
-      <div className="flex min-h-6 items-center text-sm font-bold tabular-nums text-foreground">
+      <div className="flex min-h-6 items-center font-sans text-[19px] font-semibold tracking-[-0.02em] tabular-nums text-foreground">
         {children}
       </div>
     </div>
@@ -1429,14 +2268,14 @@ function SegmentedPillGroup<T extends string>({
   return (
     <div
       className={cn(
-        'relative flex items-center rounded-xl border border-border/70 bg-muted/35 p-1 shadow-2xs select-none',
+        'relative flex items-center rounded-xl border border-border/70 bg-muted/40 p-1 shadow-2xs select-none',
         className,
       )}
     >
       {/* 平滑滑块背景 indicator */}
       {activeIndex >= 0 && count > 0 ? (
         <div
-          className="absolute inset-y-1 rounded-lg bg-background shadow-xs ring-1 ring-border/60 transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+          className="absolute inset-y-1 rounded-lg bg-background shadow-2xs ring-1 ring-border/70 transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
           style={{
             width: `calc((100% - 0.5rem) / ${count})`,
             left: `calc(0.25rem + ${activeIndex} * ((100% - 0.5rem) / ${count}))`,
@@ -1455,9 +2294,9 @@ function SegmentedPillGroup<T extends string>({
               disabled={disabled}
               onClick={() => onChange(opt.value)}
               className={cn(
-                'flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors duration-200 active:scale-98',
+                'flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors duration-150',
                 active
-                  ? 'text-foreground font-bold'
+                  ? 'font-semibold text-foreground'
                   : 'text-muted-foreground hover:text-foreground',
                 disabled && 'opacity-50 cursor-not-allowed',
               )}
@@ -1486,19 +2325,22 @@ function SettingsSection({
   children: ReactNode
 }) {
   return (
-    <section id={id} data-settings-section={id} className="scroll-mt-32 space-y-4">
+    <section id={id} data-settings-section={id} className="scroll-mt-36 space-y-4 rounded-2xl transition-shadow duration-500">
       <div className="space-y-1 px-0.5">
         <div className="flex items-center gap-2.5">
           {icon ? (
-            <span className="shrink-0 text-muted-foreground [&_svg]:size-4" aria-hidden="true">
+            <span
+              className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-primary/[0.08] text-primary [&_svg]:size-3.5"
+              aria-hidden="true"
+            >
               {icon}
             </span>
           ) : null}
-          <h2 className="text-[15px] font-semibold tracking-tight text-foreground sm:text-base">{title}</h2>
-          <div className="ml-1 h-px flex-1 bg-border/60" />
+          <h2 className="text-[15px] font-semibold tracking-tight text-foreground">{title}</h2>
+          <div className="ml-1 h-px flex-1 bg-gradient-to-r from-border/75 to-transparent" />
         </div>
         {description ? (
-          <p className="max-w-3xl text-xs leading-relaxed text-muted-foreground">{description}</p>
+          <p className="max-w-3xl pl-8.5 text-xs leading-relaxed text-muted-foreground">{description}</p>
         ) : null}
       </div>
       <div className="space-y-4">{children}</div>
@@ -1567,7 +2409,7 @@ function useActiveSettingsSection(sectionIds: readonly string[]) {
   return { activeId, pinSection }
 }
 
-// Tab 内分区目录：Tab 栏下方居中的磨砂玻璃胶囊条，随 Tab 栏一起粘顶，按滚动位置高亮当前分区。
+// Tab 内分区目录：作为顶部浮动导航坞的下层子导航条，与主 Tab 一体化粘顶。
 function SettingsSectionIndex({
   items,
   activeId,
@@ -1579,12 +2421,20 @@ function SettingsSectionIndex({
   label: string
   onSelect: (id: string) => void
 }) {
+  const reducedMotion = useReducedMotion()
   return (
-    <nav aria-label={label} className="flex justify-center">
+    <nav
+      aria-label={label}
+      className="flex items-center gap-2 rounded-b-2xl border-t border-border/50 bg-muted/22 px-3 py-1.5 dark:bg-muted/15"
+    >
+      <span className="hidden shrink-0 items-center gap-1.5 pr-1 text-[11px] font-medium tracking-wide text-muted-foreground/75 sm:inline-flex">
+        <span className="size-1.5 rounded-full bg-primary/50" aria-hidden="true" />
+        {label}
+      </span>
+      <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-border/70 sm:block" />
       <div
         className={cn(
-          'flex max-w-full items-center gap-1 overflow-x-auto rounded-full border border-white/50 bg-card/55 p-1 backdrop-blur-xl backdrop-saturate-150 dark:border-white/10 dark:bg-card/45',
-          'shadow-[0_8px_30px_rgb(0_0_0/0.06)] ring-1 ring-black/[0.04] dark:ring-white/[0.05]',
+          'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-1 -mx-1 -my-1',
           '[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
         )}
       >
@@ -1597,21 +2447,111 @@ function SettingsSectionIndex({
               onClick={() => onSelect(item.id)}
               aria-current={active ? 'location' : undefined}
               className={cn(
-                'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold transition-colors duration-200 [&_svg]:size-3.5',
+                'relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-xs font-medium transition-colors duration-150 [&_svg]:size-3.5',
                 active
-                  ? 'bg-primary/12 text-primary shadow-2xs ring-1 ring-primary/15'
-                  : 'text-muted-foreground hover:bg-background/70 hover:text-foreground',
+                  ? 'font-semibold text-foreground'
+                  : 'text-muted-foreground hover:bg-background/60 hover:text-foreground',
               )}
             >
-              <span className={cn('shrink-0', active ? 'opacity-100' : 'opacity-75')} aria-hidden="true">
+              {active ? (
+                <motion.span
+                  layoutId="settings-active-section-pill"
+                  transition={reducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 500, damping: 38 }}
+                  className="pointer-events-none absolute inset-0 rounded-lg bg-background shadow-2xs ring-1 ring-border/75 dark:bg-card dark:ring-primary/30"
+                  aria-hidden="true"
+                />
+              ) : null}
+              <span
+                className={cn('relative z-10 inline-flex shrink-0 items-center transition-colors', active ? 'text-primary' : 'opacity-70')}
+                aria-hidden="true"
+              >
                 {item.icon}
               </span>
-              {item.label}
+              <span className="relative z-10">{item.label}</span>
             </button>
           )
         })}
       </div>
     </nav>
+  )
+}
+
+const VISIBLE_CHANNEL_LABELS: Record<UpstreamChannel, string> = {
+  codex: 'Codex',
+  claude: 'Claude',
+  antigravity: 'Antigravity',
+  grok: 'Grok',
+  kiro: 'Kiro',
+  opencode: 'OpenCode',
+}
+
+// 供应商显示选择器：一组可多选的 Studio 渠道卡片芯片，点一下即保存；兜底渠道锁定在选中态。
+function VisibleChannelsPicker() {
+  const { t } = useTranslation()
+  const { showToast } = useToast()
+  const { channels, saveChannels } = useVisibleChannels()
+  const [saving, setSaving] = useState(false)
+  const toggle = async (channel: UpstreamChannel) => {
+    if (channel === FALLBACK_VISIBLE_CHANNEL || saving) return
+    setSaving(true)
+    try {
+      await saveChannels(toggleVisibleChannel(channels, channel))
+      showToast(t('settings.autoSaved'), 'success', AUTO_SAVE_TOAST_MS)
+    } catch (error) {
+      showToast(`${t('settings.visibleChannelsSaveFailed')}: ${getErrorMessage(error)}`, 'error')
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <div className="space-y-2.5">
+      <div
+        role="group"
+        aria-label={t('settings.visibleChannelsTitle')}
+        className="grid grid-cols-2 gap-2.5 sm:grid-cols-3"
+      >
+        {ALL_VISIBLE_CHANNEL_OPTIONS.map((channel) => {
+          const selected = channels.includes(channel)
+          const locked = channel === FALLBACK_VISIBLE_CHANNEL
+          return (
+            <button
+              key={channel}
+              type="button"
+              aria-pressed={selected}
+              aria-disabled={locked || undefined}
+              disabled={saving}
+              title={locked ? t('settings.visibleChannelsFallbackHint') : undefined}
+              onClick={() => void toggle(channel)}
+              className={cn(
+                'flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left text-[13px] font-medium transition-all duration-150',
+                selected
+                  ? 'border-primary/40 bg-background text-foreground shadow-2xs ring-1 ring-primary/15'
+                  : 'border-border/55 bg-muted/25 text-muted-foreground opacity-75 hover:border-border hover:bg-muted/45 hover:opacity-100',
+                locked && 'cursor-default',
+                saving && 'opacity-70',
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <span className={cn('inline-flex shrink-0', !selected && 'opacity-65 grayscale')}>
+                  <ChannelLogo channel={channel} size={16} />
+                </span>
+                <span className="truncate">{VISIBLE_CHANNEL_LABELS[channel]}</span>
+              </span>
+              {locked ? (
+                <Lock className="size-3.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
+              ) : selected ? (
+                <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-primary/12 text-primary">
+                  <Check className="size-2.5" aria-hidden="true" />
+                </span>
+              ) : (
+                <span className="size-4 shrink-0 rounded-full border border-border/80" aria-hidden="true" />
+              )}
+            </button>
+          )
+        })}
+      </div>
+      <p className="text-xs leading-relaxed text-muted-foreground">{t('settings.visibleChannelsFallbackHint')}</p>
+    </div>
   )
 }
 
@@ -1624,24 +2564,25 @@ function SaveStatusPill({
   dirtyCount: number
 }) {
   const { t } = useTranslation()
-  let tone = 'text-muted-foreground'
-  let icon: ReactNode = <Check className="size-3.5" />
+  let tone = 'border-border/65 bg-muted/35 text-muted-foreground'
+  let icon: ReactNode = <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
   let text = t('settings.saveStatusSaved')
   let title: string | undefined
   if (autoSaveStatus === 'saving') {
+    tone = 'border-primary/25 bg-primary/[0.07] text-primary'
     icon = <Loader2 className="size-3.5 animate-spin" />
     text = t('settings.autoSaving')
   } else if (dirtyCount > 0) {
-    tone = 'text-amber-700 dark:text-amber-300'
-    icon = <span className="size-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+    tone = 'border-amber-500/30 bg-amber-500/[0.08] text-amber-700 dark:text-amber-300'
+    icon = <span className="size-1.5 rounded-full bg-amber-500 animate-pulse" aria-hidden="true" />
     text = t('settings.saveStatusUnsaved', { n: dirtyCount })
     title = t('settings.saveStatusUnsavedHint')
   } else if (autoSaveStatus === 'error') {
-    tone = 'text-destructive'
+    tone = 'border-destructive/30 bg-destructive/[0.08] text-destructive'
     icon = <CircleAlert className="size-3.5" />
     text = t('settings.autoSaveFailed')
   } else if (autoSaveStatus === 'saved') {
-    tone = 'text-emerald-700 dark:text-emerald-300'
+    tone = 'border-emerald-500/25 bg-emerald-500/[0.08] text-emerald-700 dark:text-emerald-300'
     text = t('settings.autoSaved')
   }
   return (
@@ -1649,7 +2590,10 @@ function SaveStatusPill({
       data-slot="save-status"
       title={title}
       aria-live="polite"
-      className={cn('inline-flex h-8 items-center gap-1.5 whitespace-nowrap px-1 text-xs font-medium tabular-nums', tone)}
+      className={cn(
+        'inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 font-sans text-xs font-medium tabular-nums transition-colors',
+        tone,
+      )}
     >
       {icon}
       {text}
@@ -1811,7 +2755,8 @@ async function compressSiteLogoFile(file: File, mimeType: string) {
 export default function Settings() {
   const { t } = useTranslation()
   const navigate = useNavigate()
-  const { applyBranding } = useBranding()
+  const { applyBranding, defaultLogo } = useBranding()
+  const defaultClaudeModelMappingEntries = useMemo(() => getDefaultModelMappingEntries(), [])
   const schedulerModeOptions = [
     { label: t('settings.schedulerModeRoundRobin'), value: 'round_robin' },
     { label: t('settings.schedulerModeRemainingQuota'), value: 'remaining_quota' },
@@ -1904,6 +2849,10 @@ export default function Settings() {
       codex_model_auto_sync_mode: cacheNormalized.codex_model_auto_sync_mode ?? 'off',
       codex_images_main_model: cacheNormalized.codex_images_main_model ?? '',
       codex_images_native_enabled: cacheNormalized.codex_images_native_enabled ?? false,
+      persistent_first_token_timeout_seconds: cacheNormalized.persistent_first_token_timeout_seconds ?? 600,
+      persistent_silence_exempt: cacheNormalized.persistent_silence_exempt ?? true,
+      background_responses_enabled: cacheNormalized.background_responses_enabled ?? false,
+      response_binding_ttl_hours: cacheNormalized.response_binding_ttl_hours ?? 25,
       codex_telemetry_enabled: cacheNormalized.codex_telemetry_enabled ?? false,
       codex_telemetry_timing_debug: cacheNormalized.codex_telemetry_timing_debug ?? false,
       billing_tier_policy: normalizeBillingTierPolicyValue(cacheNormalized.billing_tier_policy),
@@ -1921,6 +2870,7 @@ export default function Settings() {
       auto_clean_full_usage: false,
     }
   }, [])
+  const { channels: visibleChannels } = useVisibleChannels()
   const [settingsForm, setSettingsForm] = useState<SystemSettings>({
     site_name: 'CodexProxy',
     site_logo: '',
@@ -1942,6 +2892,7 @@ export default function Settings() {
 	    recovery_probe_interval_minutes: 30,
     lazy_mode: false,
     codex_oauth_keepalive_enabled: false,
+    claude_oauth_keepalive_enabled: false,
     pg_max_conns: 50,
     redis_pool_size: 30,
     auto_clean_unauthorized: false,
@@ -1955,6 +2906,7 @@ export default function Settings() {
     fast_scheduler_enabled: false,
     scheduler_engine: 'legacy',
     auto_reset_credits_on_exhaustion_enabled: false,
+    auto_reset_credits_on_5h_exhaustion_enabled: false,
     auto_reset_credits_enabled: false,
     auto_reset_credits_before_expiry_min: 60,
     auto_activate_5h_window_enabled: false,
@@ -1984,6 +2936,7 @@ export default function Settings() {
     codex_overload_window_minutes: 5,
     codex_continue_thinking_enabled: false,
     overflow_auto_compact_enabled: false,
+    disable_chat_completions: false,
     compact_via_responses_enabled: false,
     codex_preflight_sse_passthrough_enabled: false,
     codex_continue_max_rounds: 8,
@@ -2031,6 +2984,7 @@ export default function Settings() {
     model_mapping: '{}',
     codex_model_mapping: '{}',
     payload_rules: '{}',
+    upstream_header_overrides: {},
     reasoning_effort_models: '[]',
     resin_url: '',
     resin_platform_name: '',
@@ -2066,6 +3020,10 @@ export default function Settings() {
     stream_flush_interval_ms: 20,
     first_token_mode: 'loose',
     first_token_timeout_seconds: 0,
+    persistent_first_token_timeout_seconds: 600,
+    persistent_silence_exempt: true,
+    background_responses_enabled: false,
+    response_binding_ttl_hours: 25,
     first_token_excludes_ws_acquire: false,
     billing_tier_policy: 'actual',
     models_list_read_max_bytes: DEFAULT_MODELS_LIST_READ_MAX_BYTES,
@@ -2103,6 +3061,17 @@ export default function Settings() {
   // 服务端已确认的设置快照，用来算"手动保存字段还有几项没存"。自动保存路径按 key 局部合并，
   // 不能整份覆盖，否则一次开关自动保存会把其他还没点保存的文本改动一起标成已保存。
   const [persistedSettings, setPersistedSettings] = useState<SystemSettings | null>(null)
+  const [headerDraft, setHeaderDraft] = useState<HeaderRow[] | null>(null)
+  const headerRows = useMemo(
+    () => headerDraft ?? Object.entries(settingsForm.upstream_header_overrides ?? {}),
+    [headerDraft, settingsForm.upstream_header_overrides],
+  )
+  const headerUpdate = useMemo(
+    () => prepareUpstreamHeaders(headerRows, settingsForm.upstream_header_overrides ?? {}),
+    [headerRows, settingsForm.upstream_header_overrides],
+  )
+  const headerError = headerUpdate.error ? t(`settings.headers.${headerUpdate.error}`) : undefined
+  const headersDirty = Boolean(headerUpdate.error || headerUpdate.overrides)
   const markPersisted = useCallback((patch: Partial<SystemSettings>) => {
     setPersistedSettings((current) => (current ? { ...current, ...patch } : current))
   }, [])
@@ -2116,12 +3085,13 @@ export default function Settings() {
       output_guard_max_tool_argument_deltas: settingsForm.output_guard_max_tool_argument_deltas,
       output_guard_max_channel_bytes: settingsForm.output_guard_max_channel_bytes,
       output_guard_max_request_bytes: settingsForm.output_guard_max_request_bytes,
-    }) ?? validateOutputGuardHierarchy({
+    }, t) ?? validateOutputGuardHierarchy({
       output_guard_max_tool_argument_bytes: settingsForm.output_guard_max_tool_argument_bytes,
       output_guard_max_channel_bytes: settingsForm.output_guard_max_channel_bytes,
       output_guard_max_request_bytes: settingsForm.output_guard_max_request_bytes,
-    }),
+    }, t),
     [
+      t,
       settingsForm.output_guard_max_tool_argument_bytes,
       settingsForm.output_guard_max_tool_argument_deltas,
       settingsForm.output_guard_max_channel_bytes,
@@ -2468,6 +3438,10 @@ export default function Settings() {
   })
 
   const handleSaveSettings = async () => {
+    if (headerError) {
+      showToast(`${t('settings.headers.title')} · ${headerError}`, 'error')
+      return
+    }
     const normalized = normalizeLazySettingsForm(settingsForm)
     const validationError = validateResponseCacheBudget(responseCacheBudgetFromSettings(normalized))
     setResponseCacheValidationError(validationError)
@@ -2478,12 +3452,16 @@ export default function Settings() {
     setSavingSettings(true)
     try {
       const adminSecretChanged = settingsForm.admin_auth_source !== 'env' && settingsForm.admin_secret !== loadedAdminSecret
-	      const payload: Partial<SystemSettings> = omitOutputGuardFields(buildWritableSettingsPayload(normalized))
-      // 自定义 Prompt 规则由规则页单独保存，避免普通设置提交覆盖并发发布结果。
-      delete payload.prompt_filter_custom_patterns
+      const payload: Partial<SystemSettings> = omitOutputGuardFields(buildWritableSettingsPayload(normalized))
+      // Prompt inspection and its rules are edited on their own page, never by a full-form snapshot.
+      for (const key of Object.keys(payload)) {
+        if (key.startsWith('prompt_filter_') || key.startsWith('prompt_request_recording_')) Reflect.deleteProperty(payload, key)
+      }
       // Plan rules have their own Save button. A full-form save must not replay a stale rule map.
       delete payload.codex_plan_model_allowlists
       delete payload.codex_model_auto_sync_mode
+      if (headerUpdate.overrides) payload.upstream_header_overrides = headerUpdate.overrides
+      else delete payload.upstream_header_overrides
       // 失控防护字段只走自动保存：整表单提交会把手动打开页面时读到的陈旧快照
       // 连同新 generation 一起上送，可能覆盖其他管理员刚改过、甚至刚关闭的 guard。
       const updated = await api.updateSettings(payload)
@@ -2491,6 +3469,7 @@ export default function Settings() {
       // 防止保存期间或之前通过 autosave 生效的新 guard 值被手动响应里的旧 guard 字段冲回。
       const safeMerged = preserveOutputGuardFields(updated, settingsFormRef.current)
       setPersistedSettings(commitSettingsForm(safeMerged))
+      setHeaderDraft(null)
       // 手动保存同样刷新"最后一次服务器确认"快照，后续自动保存失败时不会
       // 回滚到这次手动保存之前的旧值。这里只把非 guard 字段从表单复制到确认快照；
       // 若响应中的 generation 大于确认快照，则同步采纳服务器 guard 字段与 generation，
@@ -2695,7 +3674,7 @@ export default function Settings() {
   const resinActive = Boolean(codexEgress?.resin_enabled)
   const canConfigureRemoteMigration = settingsForm.admin_auth_source === 'env' || settingsForm.admin_secret.trim() !== ''
   const saveButtonLabel = savingSettings ? t('common.saving') : t('settings.saveSettings')
-  const siteLogoPreview = sanitizeBrandingLogo(settingsForm.site_logo) || DEFAULT_SITE_LOGO
+  const siteLogoPreview = sanitizeBrandingLogo(settingsForm.site_logo) || defaultLogo
   const backgroundImagePreview = sanitizeBrandingImage(settingsForm.background_image)
   const backgroundIsVideo = isBrandingVideo(backgroundImagePreview)
   const visibleModelItems = useMemo(() => {
@@ -2939,26 +3918,95 @@ export default function Settings() {
     const current = normalizeLazySettingsForm(settingsForm) as unknown as Record<string, unknown>
     const base = persistedSettings as unknown as Record<string, unknown>
     const keys = new Set([...Object.keys(current), ...Object.keys(base)])
-    const changed: string[] = []
+    const changed: string[] = headersDirty ? ['upstream_header_overrides'] : []
     for (const key of keys) {
       if (SETTINGS_DIRTY_IGNORED_KEYS.has(key)) continue
       if (!settingsValueEquals(current[key], base[key])) changed.push(key)
     }
     return changed
-  }, [normalizeLazySettingsForm, persistedSettings, settingsForm])
+  }, [headersDirty, normalizeLazySettingsForm, persistedSettings, settingsForm])
   const dirtyCount = dirtyKeys.length
   const discardChanges = useCallback(() => {
     if (!persistedSettings) return
     commitSettingsForm(persistedSettings)
+    setHeaderDraft(null)
     setResponseCacheValidationError(null)
   }, [commitSettingsForm, persistedSettings])
   const dirtyKeySet = useMemo(() => new Set(dirtyKeys), [dirtyKeys])
+  const dirtyTabSet = useMemo(() => new Set(dirtyKeys.map(resolveDirtyTab)), [dirtyKeys])
+  const reducedMotion = useReducedMotion()
+  const [copiedEndpoint, setCopiedEndpoint] = useState<string | null>(null)
+  const copiedEndpointTimerRef = useRef<number | null>(null)
+  const [showBackToTop, setShowBackToTop] = useState(false)
+  const saveShortcutLabel = useMemo(
+    () => (typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent) ? '⌘S' : 'Ctrl+S'),
+    [],
+  )
+  const saveShortcutStateRef = useRef({
+    dirtyCount: 0,
+    saving: false,
+    save: () => {},
+    notifySaved: () => {},
+  })
+  saveShortcutStateRef.current = {
+    dirtyCount,
+    saving: savingSettings || autoSaveStatus === 'saving',
+    save: () => {
+      void handleSaveSettings()
+    },
+    notifySaved: () => {
+      showToast(t('settings.saveStatusSaved'), 'info', 1400)
+    },
+  }
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 's') {
+        event.preventDefault()
+        const state = saveShortcutStateRef.current
+        if (state.saving) return
+        if (state.dirtyCount > 0) {
+          state.save()
+        } else {
+          state.notifySaved()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  useEffect(() => {
+    if (dirtyCount === 0) return
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [dirtyCount])
+
+  useEffect(() => {
+    const onScroll = () => {
+      setShowBackToTop(window.scrollY > 420)
+    }
+    onScroll()
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => window.removeEventListener('scroll', onScroll)
+  }, [])
+
+  useEffect(() => () => {
+    if (copiedEndpointTimerRef.current !== null) {
+      window.clearTimeout(copiedEndpointTimerRef.current)
+    }
+  }, [])
+
   const discardSettingsField = useCallback((field: keyof SystemSettings) => {
     if (!persistedSettings) return
     setSettingsForm((form) => ({ ...form, [field]: persistedSettings[field] }))
   }, [persistedSettings])
   // 有未保存改动时保存按钮才是主色；没改动也保留可点，脏检查漏判时用户仍能强制保存。
-  const renderSaveButton = (className?: string) => (
+  const renderSaveButton = (className?: string, showShortcutHint = false) => (
     <Button
       className={className}
       variant={dirtyCount > 0 ? 'default' : 'outline'}
@@ -2967,6 +4015,11 @@ export default function Settings() {
     >
       <Save className="size-4" />
       {saveButtonLabel}
+      {showShortcutHint ? (
+        <kbd className="ml-1 hidden rounded border border-current/25 bg-current/10 px-1 py-0.2 font-mono text-[10px] font-medium opacity-80 sm:inline-block">
+          {saveShortcutLabel}
+        </kbd>
+      ) : null}
     </Button>
   )
 
@@ -2974,6 +4027,11 @@ export default function Settings() {
     () =>
       [
         { id: 'codex', label: t('settings.nav.codex'), icon: <ChannelLogo channel="codex" size={16} /> },
+        { id: 'claude', label: t('settings.nav.claude'), icon: <ChannelLogo channel="claude" size={16} /> },
+        { id: 'antigravity', label: t('settings.nav.antigravity'), icon: <ChannelLogo channel="antigravity" size={16} /> },
+        { id: 'grok', label: t('settings.nav.grok'), icon: <ChannelLogo channel="grok" size={16} /> },
+        { id: 'kiro', label: t('settings.nav.kiro'), icon: <ChannelLogo channel="kiro" size={16} /> },
+        { id: 'opencode', label: t('settings.nav.opencode', { defaultValue: 'OpenCode' }), icon: <ChannelLogo channel="opencode" size={16} /> },
         { id: 'appearance', label: t('settings.nav.appearance'), icon: <Palette className="size-4" /> },
         { id: 'general', label: t('settings.nav.general'), icon: <SlidersHorizontal className="size-4" /> },
       ] as const satisfies ReadonlyArray<{ id: SettingsTabKey; label: string; icon: ReactNode }>,
@@ -3018,13 +4076,6 @@ export default function Settings() {
     },
     [setSearchParams],
   )
-  useEffect(() => {
-    const sectionId = pendingSectionRef.current
-    if (!sectionId) return
-    pendingSectionRef.current = null
-    document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  }, [activeTab])
-
   // 兼容旧的 #settings-xxx 锚点深链：首次进入时把锚点映射到对应 Tab。
   useEffect(() => {
     if (tabParam) return
@@ -3047,13 +4098,124 @@ export default function Settings() {
   const sectionIds = useMemo(() => SETTINGS_TAB_SECTION_INDEX[activeTab].map((item) => item.id), [activeTab])
   const { activeId: activeSectionId, pinSection } = useActiveSettingsSection(sectionIds)
   const hasSectionIndex = sectionIndexItems.length > 1
-  const jumpToSection = useCallback((sectionId: string) => {
+  const highlightSection = useCallback((sectionId: string) => {
     pinSection(sectionId)
-    document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    const el = document.getElementById(sectionId)
+    el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    if (el) {
+      el.classList.add('ring-2', 'ring-primary/35', 'ring-offset-4', 'ring-offset-background')
+      window.setTimeout(() => {
+        el.classList.remove('ring-2', 'ring-primary/35', 'ring-offset-4', 'ring-offset-background')
+      }, 1400)
+    }
   }, [pinSection])
+  const jumpToSection = highlightSection
+
+  useEffect(() => {
+    const sectionId = pendingSectionRef.current
+    if (!sectionId) return
+    pendingSectionRef.current = null
+    const timer = window.setTimeout(() => {
+      highlightSection(sectionId)
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [activeTab, highlightSection])
+
+  const quickSearchEntries = useMemo<ReadonlyArray<SettingsQuickJumpEntry<SettingsTabKey>>>(() => [
+    { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-codex-quota', title: t('settings.probeScheduling'), keywords: 'codex quota probe lazy 惰性 巡检 暂停 探针 测活 连通性 额度' },
+    { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-codex-transport', title: t('settings.codexWebsocket'), keywords: 'codex websocket ws 传输 响应缓存 response cache 过载 压缩 compact 续写' },
+    { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-codex-transport', title: t('settings.persistent.title'), keywords: 'persistent reasoning background responses clock ttl 持久推理 后台任务 首字超时 静默' },
+    { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-codex-client', title: t('settings.codexClientTitle'), keywords: 'codex client ua user-agent 指纹 版本 同步 fingerprint' },
+    { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-codex-images', title: t('settings.nav.codexImages'), keywords: 'codex image 生图 图片 驱动 模型' },
+    { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-models', title: t('settings.nav.models'), keywords: 'models 模型 映射 mapping 思考强度 reasoning effort' },
+    { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-models', title: t('settings.planModelRules.title'), keywords: 'codex plan_type allowed models allowlist 套餐 免费 白名单 free plus pro team' },
+    { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-models', title: t('settings.codexModelSync.title'), keywords: 'codex models automatic upstream sync free 白名单 模型 自动同步' },
+    { tab: 'claude', tabLabel: t('settings.nav.claude'), sectionId: 'settings-claude', title: t('settings.nav.claude'), keywords: 'claude anthropic cli oauth 指纹 时区 连通性' },
+    { tab: 'antigravity', tabLabel: t('settings.nav.antigravity'), sectionId: 'settings-antigravity', title: t('settings.nav.antigravity'), keywords: 'antigravity oauth redirect 重定向 配额 thinking 思考' },
+    { tab: 'grok', tabLabel: t('settings.nav.grok'), sectionId: 'settings-grok', title: t('settings.nav.grok'), keywords: 'grok xai sso 代理 视频 生图' },
+    { tab: 'kiro', tabLabel: t('settings.nav.kiro'), sectionId: 'settings-kiro', title: t('settings.nav.kiro'), keywords: 'kiro aws 连通性' },
+    { tab: 'opencode', tabLabel: t('settings.nav.opencode', { defaultValue: 'OpenCode' }), sectionId: 'settings-opencode', title: t('settings.nav.opencode', { defaultValue: 'OpenCode' }), keywords: 'opencode go zen 连通性' },
+    { tab: 'appearance', tabLabel: t('settings.nav.appearance'), sectionId: 'settings-appearance', title: t('settings.nav.appearance'), keywords: 'appearance 外观 主题 logo 标题 背景 玻璃 模糊 时区' },
+    { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-overview', title: t('settings.systemStatus'), keywords: 'status overview 系统状态 供应商 显示 visible channels' },
+    { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-traffic', title: t('settings.trafficProtection'), keywords: 'traffic 流量 并发 rpm 重试 retry 429 冷却 cooldown 调度 scheduler 引擎' },
+    { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-headers', title: t('settings.headers.title'), keywords: 'upstream header overrides request headers 全局 上游 请求头 添加 覆盖 user-agent' },
+    { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-runtime', title: t('settings.runtimeOptimization'), keywords: 'runtime 运行时 日志 usage log 输出护栏 output guard github' },
+    { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-storage', title: t('settings.imageStorage'), keywords: 'storage 存储 图片 清理 cleanup s3 r2' },
+    { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-security', title: t('settings.security'), keywords: 'security 安全 密钥 admin secret prompt 过滤' },
+    { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-reference', title: t('settings.apiEndpoints'), keywords: 'api endpoints 端点 文档 /v1/responses /v1/messages' },
+  ], [t])
+
+  const handleQuickJump = useCallback((tab: SettingsTabKey, sectionId: string) => {
+    if (tab === activeTab) {
+      jumpToSection(sectionId)
+    } else {
+      selectTab(tab, sectionId)
+    }
+  }, [activeTab, jumpToSection, selectTab])
 
   if (showInitialSkeleton) {
     return <SettingsSkeleton />
+  }
+
+  const activeTabMeta = settingsTabs.find((tab) => tab.id === activeTab) ?? settingsTabs[0]
+  const activeTabDesc = (() => {
+    switch (activeTab) {
+      case 'codex': return t('settings.nav.codexDesc')
+      case 'claude': return t('settings.nav.claudeDesc', { defaultValue: t('settings.nav.codexDesc') })
+      case 'antigravity': return t('settings.nav.antigravityDesc', { defaultValue: t('settings.description') })
+      case 'grok': return t('settings.nav.grokDesc', { defaultValue: t('settings.description') })
+      case 'kiro': return t('settings.nav.kiroDesc')
+      case 'opencode': return t('settings.nav.opencodeDesc', { defaultValue: t('settings.description') })
+      case 'appearance': return t('settings.nav.appearanceDesc', { defaultValue: t('settings.description') })
+      case 'general': return t('settings.nav.generalDesc')
+    }
+  })()
+
+  const heroPills: Array<{
+    label: string
+    value: string
+    tone?: 'emerald' | 'primary' | 'amber' | 'neutral'
+    external?: boolean
+    onClick: () => void
+  }> = (() => {
+    if (activeTab === 'codex') {
+      return [
+        { label: t('settings.backgroundRefreshInterval'), value: `${settingsForm.background_refresh_interval_minutes}m`, tone: 'neutral', onClick: () => jumpToSection('settings-codex-quota') },
+        { label: t('settings.usageProbeConcurrency'), value: String(settingsForm.usage_probe_concurrency), tone: 'neutral', onClick: () => jumpToSection('settings-codex-quota') },
+        { label: 'WebSocket', value: settingsForm.codex_force_websocket ? t('common.enabled') : t('common.disabled'), tone: settingsForm.codex_force_websocket ? 'emerald' : 'neutral', onClick: () => jumpToSection('settings-codex-transport') },
+        { label: t('settings.lazyMode'), value: settingsForm.lazy_mode ? t('common.enabled') : t('common.disabled'), tone: settingsForm.lazy_mode ? 'amber' : 'neutral', onClick: () => jumpToSection('settings-codex-quota') },
+      ]
+    }
+    if (activeTab === 'general') {
+      return [
+        { label: t('settings.service'), value: health?.status === 'ok' ? t('common.running') : t('common.error'), tone: health?.status === 'ok' ? 'emerald' : 'amber', onClick: () => jumpToSection('settings-overview') },
+        { label: t('settings.accountsLabel'), value: `${health?.available ?? 0} / ${health?.total ?? 0}`, tone: 'primary', external: true, onClick: () => navigate('/accounts') },
+        { label: t('settings.maxConcurrency'), value: String(settingsForm.max_concurrency), tone: 'neutral', onClick: () => jumpToSection('settings-traffic') },
+        { label: t('settings.globalRpm'), value: settingsForm.global_rpm > 0 ? `${settingsForm.global_rpm}/m` : '∞', tone: 'neutral', onClick: () => jumpToSection('settings-traffic') },
+      ]
+    }
+    if (activeTab === 'appearance') {
+      return [
+        { label: t('settings.siteName', { defaultValue: 'Site' }), value: settingsForm.site_name || 'CodexProxy', tone: 'primary', onClick: () => jumpToSection('settings-appearance') },
+        { label: t('settings.visibleChannelsTitle'), value: `${visibleChannels.length} / ${ALL_UPSTREAM_CHANNELS.length}`, tone: 'emerald', onClick: () => selectTab('general', 'settings-overview') },
+      ]
+    }
+    return []
+  })()
+
+  const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % settingsTabs.length
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + settingsTabs.length) % settingsTabs.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = settingsTabs.length - 1
+    if (nextIndex === null) return
+    event.preventDefault()
+    const targetTab = settingsTabs[nextIndex]
+    selectTab(targetTab.id)
+    window.requestAnimationFrame(() => {
+      settingsNavRef.current?.querySelector<HTMLButtonElement>(`[data-tab-id="${targetTab.id}"]`)?.focus()
+    })
   }
 
   return (
@@ -3071,55 +4233,89 @@ export default function Settings() {
           title={t('settings.title')}
           description={t('settings.description')}
           actions={
-            <>
+            <div className="flex flex-wrap items-center gap-2">
               <SaveStatusPill autoSaveStatus={autoSaveStatus} dirtyCount={dirtyCount} />
-              {renderSaveButton('shrink-0')}
-            </>
+              {renderSaveButton('h-8.5 shrink-0 rounded-xl')}
+            </div>
           }
         />
 
-        {/* Tab 栏 + 分区目录一起跟随页面流、滚动时粘在顶部，不再用 fixed 悬浮盖住内容 */}
-        <div className="sticky top-2 z-30 mb-5 space-y-2.5 lg:top-3">
-          <nav
-            ref={settingsNavRef}
-            role="tablist"
-            aria-label={t('settings.navLabel')}
-            className={cn(
-              'flex min-w-0 items-center gap-1 overflow-x-auto rounded-full border border-border/70 bg-card/95 p-1 shadow-sm backdrop-blur-xl',
-              '[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
-            )}
-          >
-            {settingsTabs.map((tab) => {
-              const active = activeTab === tab.id
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  data-tab-id={tab.id}
-                  aria-selected={active}
-                  aria-current={active ? 'true' : undefined}
-                  onClick={() => selectTab(tab.id)}
-                  className={cn(
-                    'inline-flex shrink-0 items-center justify-center gap-2 rounded-full px-3.5 py-1.5 text-[13px] font-semibold tracking-tight transition-colors duration-200 sm:flex-1 sm:basis-0 sm:px-4 sm:py-1.5 sm:text-xs',
-                    active
-                      ? 'bg-primary text-primary-foreground shadow-2xs'
-                      : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground',
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'shrink-0 [&_svg]:size-4 sm:[&_svg]:size-[1.05rem]',
-                      active ? 'opacity-100' : 'opacity-75',
-                    )}
-                  >
-                    {tab.icon}
-                  </span>
-                  <span className="whitespace-nowrap">{tab.label}</span>
-                </button>
-              )
-            })}
-          </nav>
+        {/* 顶部一体化 Studio 浮动导航坞：主渠道/系统导航 + 快速搜索 + 下层分区目录 */}
+        <div className="sticky top-2 z-30 mb-6 rounded-2xl border border-border/75 bg-card/90 shadow-[0_8px_28px_-14px_rgba(15,23,42,0.14)] backdrop-blur-xl dark:bg-card/88 dark:shadow-[0_12px_32px_-12px_rgba(0,0,0,0.45)]">
+          <div className="flex flex-col gap-2 p-2 xl:flex-row xl:items-center xl:justify-between xl:gap-3">
+            <nav
+              ref={settingsNavRef}
+              role="tablist"
+              aria-label={t('settings.navLabel')}
+              className={cn(
+                'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-1 -mx-1 -my-1',
+                '[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+              )}
+            >
+              {settingsTabs.map((tab, tabIndex) => {
+                const active = activeTab === tab.id
+                const tabHasDirty = dirtyTabSet.has(tab.id)
+                return (
+                  <div key={tab.id} className="flex shrink-0 items-center">
+                    {tab.id === 'appearance' ? (
+                      <span
+                        aria-hidden="true"
+                        className="mx-1.5 h-5 w-px shrink-0 bg-border/80"
+                      />
+                    ) : null}
+                    <button
+                      type="button"
+                      role="tab"
+                      data-tab-id={tab.id}
+                      aria-selected={active}
+                      aria-current={active ? 'true' : undefined}
+                      onClick={() => selectTab(tab.id)}
+                      onKeyDown={(e) => handleTabKeyDown(e, tabIndex)}
+                      className={cn(
+                        'group relative inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl px-3 py-2 text-[13px] font-medium tracking-tight transition-colors duration-150',
+                        active
+                          ? 'font-semibold text-primary'
+                          : 'text-muted-foreground hover:bg-muted/65 hover:text-foreground',
+                      )}
+                    >
+                      {active ? (
+                        <motion.span
+                          layoutId="settings-active-tab-pill"
+                          transition={reducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 460, damping: 36 }}
+                          className="pointer-events-none absolute inset-0 rounded-xl bg-primary/[0.11] shadow-2xs ring-1 ring-inset ring-primary/25 dark:bg-primary/18 dark:ring-primary/35"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                      <span
+                        className={cn(
+                          'relative z-10 inline-flex shrink-0 items-center transition-transform duration-150 [&_svg]:size-4',
+                          active ? 'scale-[1.03] opacity-100' : 'opacity-80 group-hover:opacity-100',
+                        )}
+                      >
+                        {tab.icon}
+                      </span>
+                      <span className="relative z-10">{tab.label}</span>
+                      {tabHasDirty ? (
+                        <span
+                          title={t('settings.unsavedTabHint')}
+                          aria-label={t('settings.unsavedTabHint')}
+                          className="relative z-10 size-1.5 shrink-0 rounded-full bg-amber-500 ring-2 ring-card"
+                        />
+                      ) : null}
+                    </button>
+                  </div>
+                )
+              })}
+            </nav>
+
+            <SettingsQuickSearch
+              entries={quickSearchEntries}
+              onSelect={handleQuickJump}
+              align="right"
+              className="w-full shrink-0 xl:w-56 2xl:w-64"
+            />
+          </div>
+
           {hasSectionIndex ? (
             <SettingsSectionIndex
               items={sectionIndexItems}
@@ -3130,15 +4326,102 @@ export default function Settings() {
           ) : null}
         </div>
 
-        <div key={activeTab} className="pb-4">
+        <motion.div
+          key={activeTab}
+          initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={reducedMotion ? { duration: 0 } : { duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+          className="min-w-0 space-y-6 pb-4"
+        >
+          {/* 全宽上下文 Studio Tab Hero 概览横幅 */}
+          <div className="relative overflow-hidden rounded-2xl border border-border/75 bg-card px-5 py-4.5 shadow-2xs sm:px-6">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-primary/35 to-transparent"
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,color-mix(in_oklab,var(--color-primary)_11%,transparent),transparent_62%)]"
+            />
+            <div className="relative z-10 flex flex-col gap-3.5 lg:flex-row lg:items-center lg:justify-between">
+              <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-border/70 bg-background/95 shadow-xs [&_svg]:size-5.5">
+                  {activeTabMeta.icon}
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-[18px] font-semibold tracking-tight text-foreground">
+                    {activeTabMeta.label}
+                  </h2>
+                  <p className="mt-0.5 line-clamp-2 max-w-2xl text-[13px] leading-relaxed text-muted-foreground">
+                    {activeTabDesc}
+                  </p>
+                </div>
+              </div>
+
+              {heroPills.length > 0 ? (
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {heroPills.map((pill) => (
+                    <button
+                      key={pill.label}
+                      type="button"
+                      onClick={pill.onClick}
+                      title={t('settings.jumpToSection')}
+                      className="group rounded-xl border border-border/65 bg-background/85 px-3 py-1.5 text-left shadow-2xs backdrop-blur-xs transition-all duration-150 hover:-translate-y-px hover:border-primary/40 hover:bg-background hover:shadow-xs active:translate-y-0"
+                    >
+                      <span className="flex items-center justify-between gap-2 whitespace-nowrap text-[10.5px] text-muted-foreground">
+                        <span>{pill.label}</span>
+                        {pill.external ? (
+                          <ArrowUpRight className="size-2.5 text-muted-foreground/50 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="size-2.5 text-muted-foreground/40 opacity-0 transition-all group-hover:translate-x-0.5 group-hover:text-primary group-hover:opacity-100" aria-hidden="true" />
+                        )}
+                      </span>
+                      <span
+                        className={cn(
+                          'mt-0.5 flex items-center gap-1.5 whitespace-nowrap font-sans text-[13px] font-semibold tracking-[-0.01em] tabular-nums',
+                          pill.tone === 'emerald'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : pill.tone === 'amber'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : pill.tone === 'primary'
+                                ? 'text-primary'
+                                : 'text-foreground',
+                        )}
+                      >
+                        {pill.tone === 'emerald' || pill.tone === 'amber' ? (
+                          <span
+                            className={cn(
+                              'size-1.5 shrink-0 rounded-full',
+                              pill.tone === 'emerald' ? 'bg-emerald-500' : 'bg-amber-500',
+                            )}
+                            aria-hidden="true"
+                          />
+                        ) : null}
+                        {pill.value}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <Link
+                  to={activeTab === 'codex' ? '/accounts' : `/accounts/${activeTab}`}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-border/75 bg-background/90 px-3.5 py-2 text-xs font-medium text-foreground shadow-2xs transition-colors hover:border-primary/35 hover:text-primary"
+                >
+                  <Users className="size-3.5 text-muted-foreground" />
+                  {t('settings.quickManageAccounts')}
+                  <ArrowUpRight className="size-3.5 text-muted-foreground" />
+                </Link>
+              )}
+            </div>
+          </div>
+
           <div className="min-w-0 space-y-7">
           {activeTab === 'codex' ? (
             <>
               <SettingsSection id="settings-codex-quota" title={t('settings.nav.codexQuota')} description={t('settings.nav.codexQuotaDesc')} icon={<Gauge className="size-4" />}>
-              <div className={SETTINGS_CARD_GRID_2}>
                 <SettingsCard title={t('settings.probeScheduling')} icon={<RefreshCw className="size-4" />}>
                   <div className="space-y-4">
-                    <div className={SETTINGS_FIELD_GRID}>
+                    <div className="grid grid-cols-1 gap-x-4 gap-y-4 sm:grid-cols-2 xl:grid-cols-4">
                       <SettingField label={t('settings.backgroundRefreshInterval')} description={t('settings.backgroundRefreshIntervalDesc')} suffix={t('settings.unit.min')}>
                         <DraftNumberInput
                           min={1}
@@ -3163,7 +4446,7 @@ export default function Settings() {
                           onValueChange={(value) => setSettingsForm(f => ({ ...f, usage_probe_concurrency: value }))}
                         />
                       </SettingField>
-                      <SettingField label={t('settings.recoveryProbeInterval')} description={t('settings.recoveryProbeIntervalDesc')}>
+                      <SettingField label={t('settings.recoveryProbeInterval')} description={t('settings.recoveryProbeIntervalDesc')} suffix={t('settings.unit.min')}>
                         {lazyModeActive ? (
                           <Input value="∞" disabled />
                         ) : (
@@ -3180,6 +4463,11 @@ export default function Settings() {
                       value={settingsForm.background_quiet_hours ?? []}
                       onSave={(periods) => autoSaveSettingsPatch({ background_quiet_hours: periods })}
                     />
+                    {(settingsForm.background_quiet_hours ?? []).length > 0 && (settingsForm.codex_oauth_keepalive_enabled || settingsForm.claude_oauth_keepalive_enabled) && (
+                      <p className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                        {t('settings.quietHoursKeepaliveNotice')}
+                      </p>
+                    )}
                     <div className={SETTINGS_SWITCH_GRID}>
                       <SettingField label={t('settings.usageProbeResponsesFallback')} description={t('settings.usageProbeResponsesFallbackDesc')} layout="switch">
                         <Switch
@@ -3205,6 +4493,13 @@ export default function Settings() {
                           onCheckedChange={(checked) => autoSaveBooleanField('codex_oauth_keepalive_enabled', checked)}
                         />
                       </SettingField>
+                      <SettingField label={t('settings.claudeOAuthKeepalive')} description={t('settings.claudeOAuthKeepaliveDesc')} layout="switch">
+                        <Switch
+                          aria-label={t('settings.claudeOAuthKeepalive')}
+                          checked={settingsForm.claude_oauth_keepalive_enabled}
+                          onCheckedChange={(checked) => autoSaveBooleanField('claude_oauth_keepalive_enabled', checked)}
+                        />
+                      </SettingField>
                       {inviteGuideEnabled !== null && (
                         <SettingField
                           label={t('settings.inviteGuide')}
@@ -3225,11 +4520,9 @@ export default function Settings() {
                 title={t('settings.connectivityTest')}
                 description={t('settings.connectivityTestDesc')}
                 icon={<Wifi className="size-4" />}
-                className="h-full"
-                contentClassName="flex h-full flex-col"
               >
-                <div className="flex flex-1 flex-col gap-4">
-                  <div className={SETTINGS_FIELD_GRID}>
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] lg:items-start">
+                  <div className="space-y-4">
                     <SettingField label={t('settings.testModelLabel')} description={t('settings.testModelHint')}>
                       <Select
                         value={settingsForm.test_model}
@@ -3245,22 +4538,41 @@ export default function Settings() {
                         onValueChange={(value) => setSettingsForm(f => ({ ...f, test_concurrency: value }))}
                       />
                     </SettingField>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {(['hi', 'ping', '1+1=?'] as const).map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            setSettingsForm(f => ({ ...f, test_content: preset }))
+                            void autoSaveStringField('test_content', preset)
+                          }}
+                          className={cn(
+                            'rounded-lg border px-2 py-0.5 font-mono text-[11px] transition-colors',
+                            settingsForm.test_content === preset
+                              ? 'border-primary/35 bg-primary/10 text-primary'
+                              : 'border-border/65 bg-muted/35 text-muted-foreground hover:bg-muted hover:text-foreground',
+                          )}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <SettingField label={t('settings.testContent')} description={t('settings.testContentDesc')} stretch>
+                  <SettingField label={t('settings.testContent')} description={t('settings.testContentDesc')}>
                     <textarea
-                      rows={3}
+                      rows={5}
                       value={settingsForm.test_content}
                       placeholder={t('settings.testContentPlaceholder')}
                       onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setSettingsForm(f => ({ ...f, test_content: e.target.value }))}
                       onBlur={(e) => autoSaveStringField('test_content', e.currentTarget.value)}
                       className={cn(
-                        'flex min-h-[88px] w-full resize-y rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+                        'flex min-h-[124px] max-h-[240px] w-full resize-y rounded-xl border border-input bg-background px-3 py-2.5 text-sm text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
                       )}
                     />
                   </SettingField>
                 </div>
               </SettingsCard>
-              </div>
 
               <SettingsCard
                 title={t('settings.autoResetCreditsTitle')}
@@ -3268,6 +4580,17 @@ export default function Settings() {
                 icon={<RefreshCw className="size-4" />}
               >
                 <div className={cn(SETTINGS_SWITCH_GRID, 'items-stretch')}>
+                  <SettingField
+                    label={t('settings.autoResetCreditsOn5hExhaustionEnabled')}
+                    description={t('settings.autoResetCreditsOn5hExhaustionDesc')}
+                    layout="switch"
+                    className="h-full"
+                  >
+                    <Switch
+                      checked={settingsForm.auto_reset_credits_on_5h_exhaustion_enabled}
+                      onCheckedChange={(checked) => autoSaveBooleanField('auto_reset_credits_on_5h_exhaustion_enabled', checked)}
+                    />
+                  </SettingField>
                   <SettingField
                     label={t('settings.autoResetCreditsOnExhaustionEnabled')}
                     description={t('settings.autoResetCreditsOnExhaustionDesc')}
@@ -3740,6 +5063,57 @@ export default function Settings() {
                 </div>
               </SettingsCard>
 
+              <SettingsCard title={t('settings.persistent.title')} description={t('settings.persistent.description')} icon={<Brain className="size-4" />}>
+                <div className={SETTINGS_ROW_LIST}>
+                  <SettingField label={t('settings.persistent.silence')} description={t('settings.persistent.silenceDesc')} layout="row">
+                    <Switch
+                      aria-label={t('settings.persistent.silence')}
+                      checked={settingsForm.persistent_silence_exempt}
+                      onCheckedChange={(checked) => autoSaveBooleanField('persistent_silence_exempt', checked)}
+                    />
+                  </SettingField>
+                  <SettingField label={t('settings.persistent.background')} description={t('settings.persistent.backgroundDesc')} layout="row">
+                    <Switch
+                      aria-label={t('settings.persistent.background')}
+                      checked={settingsForm.background_responses_enabled}
+                      onCheckedChange={(checked) => autoSaveBooleanField('background_responses_enabled', checked)}
+                    />
+                  </SettingField>
+                  <div className={cn(SETTINGS_FIELD_GRID, 'pt-4')}>
+                    <SettingField label={t('settings.persistent.timeout')} description={t('settings.persistent.timeoutDesc')} suffix={t('settings.unit.sec')}>
+                      <DraftNumberInput
+                        aria-label={t('settings.persistent.timeout')}
+                        min={0}
+                        max={86400}
+                        emptyValue={0}
+                        value={settingsForm.persistent_first_token_timeout_seconds}
+                        onValueChange={(value) => setSettingsForm(f => ({ ...f, persistent_first_token_timeout_seconds: value }))}
+                        onValueCommit={(value) => {
+                          if (value !== persistedSettings?.persistent_first_token_timeout_seconds) {
+                            void autoSaveSettingsPatch({ persistent_first_token_timeout_seconds: value })
+                          }
+                        }}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.persistent.binding')} description={t('settings.persistent.bindingDesc')} suffix={t('settings.unit.hour')}>
+                      <DraftNumberInput
+                        aria-label={t('settings.persistent.binding')}
+                        min={25}
+                        max={168}
+                        emptyValue={25}
+                        value={settingsForm.response_binding_ttl_hours}
+                        onValueChange={(value) => setSettingsForm(f => ({ ...f, response_binding_ttl_hours: value }))}
+                        onValueCommit={(value) => {
+                          if (value !== persistedSettings?.response_binding_ttl_hours) {
+                            void autoSaveSettingsPatch({ response_binding_ttl_hours: value })
+                          }
+                        }}
+                      />
+                    </SettingField>
+                  </div>
+                </div>
+              </SettingsCard>
+
               <SettingsCard title={t('settings.codexOverloadPause')} description={t('settings.codexOverloadPauseDesc')} icon={<ShieldAlert className="size-4" />}>
                 <div className="space-y-4">
                   <div className={SETTINGS_SWITCH_ROW}>
@@ -3883,7 +5257,7 @@ export default function Settings() {
                   {/* 可视化预算分配比例条 (Memory Allocation Bar) */}
                   <div className="rounded-xl border border-border/70 bg-muted/20 p-3.5 space-y-2.5">
                     <div className="flex items-center justify-between text-xs font-semibold">
-                      <span className="text-foreground">内存缓存分配预览 (Memory Allocation)</span>
+                      <span className="text-foreground">{t('settings.responseCache.memoryAllocation')}</span>
                       <span className="font-mono text-primary font-bold">{responseCacheBudget.totalMiB} MiB</span>
                     </div>
                     <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted shadow-inner">
@@ -3910,7 +5284,7 @@ export default function Settings() {
                       </div>
                       <div className="flex items-center gap-1.5">
                         <span className="size-2 rounded-full bg-emerald-500/60" />
-                        <span>常驻热点池: <strong className="text-foreground font-mono">{Math.max(0, responseCacheBudget.totalMiB - responseCacheBudget.entryMiB - responseCacheBudget.reconstructMiB)} MiB</strong></span>
+                        <span>{t('settings.responseCache.hotPool')}: <strong className="text-foreground font-mono">{Math.max(0, responseCacheBudget.totalMiB - responseCacheBudget.entryMiB - responseCacheBudget.reconstructMiB)} MiB</strong></span>
                       </div>
                     </div>
                   </div>
@@ -4349,8 +5723,12 @@ export default function Settings() {
                   onOpen={() => setModelPanel('registry')}
                 />
                 <div className="space-y-2.5">
-                  <div className="px-0.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/90">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/90">
                     {t('settings.modelRulesTitle')}
+                    <Button variant="outline" size="sm" onClick={() => selectTab('general', 'settings-headers')}>
+                      {t('settings.headers.title')}
+                      <ArrowUpRight className="size-3.5" />
+                    </Button>
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <ModelRuleCard
@@ -4486,6 +5864,351 @@ export default function Settings() {
             </>
           ) : null}
 
+          {activeTab === 'claude' ? (
+            <>
+              <SettingsSection id="settings-claude" title={t('settings.nav.claude')} description={t('settings.nav.claudeDesc')} icon={<ChannelLogo channel="claude" size={16} />}>
+                <ChannelConnectivityTestCard channel="claude" />
+                <ClaudeCodeSettingsCard />
+              </SettingsSection>
+            </>
+          ) : null}
+
+          {activeTab === 'kiro' ? (
+            <SettingsSection id="settings-kiro" title={t('settings.nav.kiro')} description={t('settings.nav.kiroDesc')} icon={<ChannelLogo channel="kiro" size={16} />}>
+              <ChannelConnectivityTestCard channel="kiro" />
+              <KiroSettingsCard />
+            </SettingsSection>
+          ) : null}
+
+          {activeTab === 'opencode' ? (
+            <SettingsSection id="settings-opencode" title={t('settings.nav.opencode', { defaultValue: 'OpenCode' })} description={t('settings.nav.opencodeDesc')} icon={<ChannelLogo channel="opencode" size={16} />}>
+              <ChannelConnectivityTestCard channel="opencode" />
+            </SettingsSection>
+          ) : null}
+
+          {activeTab === 'antigravity' ? (
+            <>
+              <SettingsSection id="settings-antigravity" title={t('settings.nav.antigravity')} description={t('settings.nav.antigravityDesc')} icon={<ChannelLogo channel="antigravity" size={16} />}>
+              <ChannelConnectivityTestCard channel="antigravity" />
+              <AntigravityModelRedirectCard />
+              <AntigravityThinkingCard />
+              <AntigravityQuotaSettingsCard />
+              <SettingsCard
+                title={t('settings.antigravityOAuth.title')}
+                description={t('settings.antigravityOAuth.description')}
+                icon={<Shield className="size-4" />}
+              >
+                <div className="space-y-4">
+                  {(settingsForm.antigravity_oauth_env_clients?.length ?? 0) > 0 && (
+                    <div className="space-y-1.5 rounded-md border border-dashed border-border/70 p-3 text-xs text-muted-foreground">
+                      <div>{t('settings.antigravityOAuth.envClientsHint')}</div>
+                      {settingsForm.antigravity_oauth_env_clients?.map(client => (
+                        <div key={client.key} className="flex items-center gap-2 font-mono">
+                          <Badge variant="outline" className="text-[11px]">{client.key}</Badge>
+                          <span className="truncate">{client.client_id}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {settingsForm.antigravity_oauth_using_builtin && settingsForm.antigravity_oauth_builtin_client && (
+                    <div className="space-y-1.5 rounded-md border border-dashed border-border/70 p-3 text-xs text-muted-foreground">
+                      <div>{t('settings.antigravityOAuth.builtinHint')}</div>
+                      <div className="flex items-center gap-2 font-mono">
+                        <Badge variant="outline" className="text-[11px]">{settingsForm.antigravity_oauth_builtin_client.key}</Badge>
+                        <span className="truncate">{settingsForm.antigravity_oauth_builtin_client.client_id}</span>
+                      </div>
+                    </div>
+                  )}
+                  {agOAuth.rows.length === 0 ? (
+                    <div className="text-sm text-muted-foreground">{t('settings.antigravityOAuth.empty')}</div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="hidden gap-2 text-xs text-muted-foreground sm:grid sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_minmax(0,2fr)_2rem]">
+                        <span>{t('settings.antigravityOAuth.key')}</span>
+                        <span>{t('settings.antigravityOAuth.clientId')}</span>
+                        <span>{t('settings.antigravityOAuth.clientSecret')}</span>
+                        <span />
+                      </div>
+                      {agOAuth.rows.map((row, index) => (
+                        <div key={index} className="grid items-center gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_minmax(0,2fr)_2rem]">
+                          <Input
+                            value={row.key}
+                            placeholder={t('settings.antigravityOAuth.keyPlaceholder')}
+                            onChange={(e: ChangeEvent<HTMLInputElement>) => updateAgOAuthRow(index, { key: e.target.value })}
+                          />
+                          <Input
+                            value={row.client_id}
+                            placeholder={t('settings.antigravityOAuth.clientIdPlaceholder')}
+                            onChange={(e: ChangeEvent<HTMLInputElement>) => updateAgOAuthRow(index, { client_id: e.target.value })}
+                          />
+                          <Input
+                            type="password"
+                            autoComplete="new-password"
+                            value={row.client_secret ?? ''}
+                            placeholder={row.has_secret ? t('settings.antigravityOAuth.secretKeepPlaceholder') : t('settings.antigravityOAuth.secretRequiredPlaceholder')}
+                            onChange={(e: ChangeEvent<HTMLInputElement>) => updateAgOAuthRow(index, { client_secret: e.target.value })}
+                          />
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={t('common.delete')}
+                            onClick={() => removeAgOAuthRow(index)}
+                          >
+                            <Trash2 className="size-4" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <Button variant="outline" size="sm" onClick={addAgOAuthRow}>
+                    {t('settings.antigravityOAuth.addClient')}
+                  </Button>
+                  <div className={SETTINGS_FIELD_GRID_3}>
+                    <SettingField
+                      label={t('settings.antigravityOAuth.activeKey')}
+                      description={
+                        settingsForm.antigravity_oauth_client_key_env_override
+                          ? t('settings.antigravityOAuth.activeKeyEnvOverride', {
+                              value: settingsForm.antigravity_oauth_active_key_effective || '',
+                            })
+                          : t('settings.antigravityOAuth.activeKeyDesc')
+                      }
+                    >
+                      <Select
+                        value={agOAuth.activeKey}
+                        disabled={settingsForm.antigravity_oauth_client_key_env_override}
+                        onValueChange={(value: string) => setAgOAuthDraft({ ...agOAuth, activeKey: value })}
+                        options={[
+                          { label: t('settings.antigravityOAuth.activeKeyAuto'), value: '' },
+                          ...agOAuth.rows
+                            .map(row => row.key.trim().toLowerCase())
+                            .filter(key => key !== '')
+                            .map(key => ({ label: key, value: key })),
+                        ]}
+                      />
+                    </SettingField>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" onClick={() => void saveAgOAuth()} disabled={!agOAuthDirty || agOAuthSaving}>
+                      {agOAuthSaving ? t('common.saving') : t('common.save')}
+                    </Button>
+                    {agOAuthDirty && !agOAuthSaving && (
+                      <Button variant="ghost" size="sm" onClick={() => setAgOAuthDraft(null)}>
+                        {t('common.cancel')}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </SettingsCard>
+              </SettingsSection>
+            </>
+          ) : null}
+
+          {activeTab === 'grok' ? (
+            <>
+              <SettingsSection id="settings-grok" title={t('settings.nav.grok')} description={t('settings.nav.grokDesc')} icon={<ChannelLogo channel="grok" size={16} />}>
+              <SettingsCard title={t('settings.grokSettingsTitle')} description={t('settings.grokSettingsDesc')} icon={<ChannelLogo channel="grok" size={16} />}>
+                {/* 与「探测调度」一致：表单控件同宽网格，开关单独一行，避免 switch 卡片与 input 混排导致高低宽不一致。 */}
+                <div className="space-y-4">
+                  <div className={SETTINGS_FIELD_GRID_3}>
+                    <SettingField label={t('settings.grokAffinityMode')} description={t('settings.grokAffinityModeDesc')}>
+                      <Select
+                        value={settingsForm.grok_affinity_mode || 'strict'}
+                        onValueChange={(value) => autoSaveStringField('grok_affinity_mode', value)}
+                        options={grokAffinityModeOptions}
+                      />
+                    </SettingField>
+                    <SettingField
+                      label={t('settings.grokProbeInterval')}
+                      description={t('settings.grokProbeIntervalDesc')}
+                      suffix={t('settings.unit.min')}
+                    >
+                      <DraftNumberInput
+                        min={5}
+                        max={1440}
+                        step={5}
+                        integer
+                        emptyValue={30}
+                        disabled={!settingsForm.grok_probe_enabled}
+                        value={settingsForm.grok_probe_interval_minutes ?? 30}
+                        onValueChange={(value) => {
+                          setSettingsForm(f => ({ ...f, grok_probe_interval_minutes: value }))
+                        }}
+                        onValueCommit={(value) => {
+                          const v = value < 5 ? 5 : value
+                          void autoSaveSettingsPatch({ grok_probe_interval_minutes: v })
+                        }}
+                      />
+                    </SettingField>
+                    <SettingField
+                      label={t('settings.grokMaxRateLimitRetries')}
+                      description={t('settings.grokMaxRateLimitRetriesDesc')}
+                      suffix={t('settings.unit.times')}
+                    >
+                      <DraftNumberInput
+                        min={0}
+                        max={20}
+                        step={1}
+                        integer
+                        emptyValue={0}
+                        value={settingsForm.grok_max_rate_limit_retries ?? 0}
+                        onValueChange={(value) => {
+                          setSettingsForm(f => ({ ...f, grok_max_rate_limit_retries: value }))
+                        }}
+                        onValueCommit={(value) => {
+                          const v = value < 0 ? 0 : value
+                          void autoSaveSettingsPatch({ grok_max_rate_limit_retries: v })
+                        }}
+                      />
+                    </SettingField>
+                  </div>
+                  <div className={SETTINGS_SWITCH_GRID}>
+                    <SettingField label={t('settings.grokProbeEnabled')} description={t('settings.grokProbeEnabledDesc')} layout="switch">
+                      <Switch
+                        checked={settingsForm.grok_probe_enabled}
+                        onCheckedChange={(checked) => autoSaveBooleanField('grok_probe_enabled', checked)}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.grokFollowUpEffortEnabled')} description={t('settings.grokFollowUpEffortEnabledDesc')} layout="switch">
+                      <Switch
+                        checked={settingsForm.grok_follow_up_effort_enabled}
+                        onCheckedChange={(checked) => autoSaveBooleanField('grok_follow_up_effort_enabled', checked)}
+                      />
+                    </SettingField>
+                  </div>
+                  <div className={SETTINGS_FIELD_GRID_3}>
+                    <SettingField label={t('settings.grokFollowUpToolEffort')} description={t('settings.grokFollowUpToolEffortDesc')}>
+                      <Select
+                        value={settingsForm.grok_follow_up_tool_effort || 'medium'}
+                        disabled={!settingsForm.grok_follow_up_effort_enabled}
+                        onValueChange={(value) => autoSaveStringField('grok_follow_up_tool_effort', value)}
+                        options={grokFollowUpEffortOptions}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.grokFollowUpSmallEffort')} description={t('settings.grokFollowUpSmallEffortDesc')}>
+                      <Select
+                        value={settingsForm.grok_follow_up_small_effort || 'low'}
+                        disabled={!settingsForm.grok_follow_up_effort_enabled}
+                        onValueChange={(value) => autoSaveStringField('grok_follow_up_small_effort', value)}
+                        options={grokFollowUpEffortOptions}
+                      />
+                    </SettingField>
+                  </div>
+                  <div className={SETTINGS_SWITCH_ROW}>
+                    <SettingField label={t('settings.grokQualityGuardEnabled')} description={t('settings.grokQualityGuardEnabledDesc')} layout="switch">
+                      <Switch
+                        checked={settingsForm.grok_quality_guard_enabled}
+                        onCheckedChange={(checked) => autoSaveBooleanField('grok_quality_guard_enabled', checked)}
+                      />
+                    </SettingField>
+                  </div>
+                  <div className={SETTINGS_FIELD_GRID_3}>
+                    <SettingField
+                      label={t('settings.grokQualityGuardMaxAttempts')}
+                      description={t('settings.grokQualityGuardMaxAttemptsDesc')}
+                      suffix={t('settings.unit.times')}
+                    >
+                      <DraftNumberInput
+                        min={1}
+                        max={20}
+                        step={1}
+                        integer
+                        emptyValue={6}
+                        disabled={!settingsForm.grok_quality_guard_enabled}
+                        value={settingsForm.grok_quality_guard_max_attempts ?? 6}
+                        onValueChange={(value) => {
+                          setSettingsForm(f => ({ ...f, grok_quality_guard_max_attempts: value }))
+                        }}
+                        onValueCommit={(value) => {
+                          const v = value < 1 ? 1 : value
+                          void autoSaveSettingsPatch({ grok_quality_guard_max_attempts: v })
+                        }}
+                      />
+                    </SettingField>
+                    <SettingField
+                      label={t('settings.grokQualityGuardHoldTimeout')}
+                      description={t('settings.grokQualityGuardHoldTimeoutDesc')}
+                      suffix={t('settings.unit.sec')}
+                    >
+                      <DraftNumberInput
+                        min={5}
+                        max={300}
+                        step={5}
+                        integer
+                        emptyValue={30}
+                        disabled={!settingsForm.grok_quality_guard_enabled}
+                        value={settingsForm.grok_quality_guard_hold_timeout_sec ?? 30}
+                        onValueChange={(value) => {
+                          setSettingsForm(f => ({ ...f, grok_quality_guard_hold_timeout_sec: value }))
+                        }}
+                        onValueCommit={(value) => {
+                          const v = value < 5 ? 5 : value
+                          void autoSaveSettingsPatch({ grok_quality_guard_hold_timeout_sec: v })
+                        }}
+                      />
+                    </SettingField>
+                    <SettingField
+                      label={t('settings.grokQualityGuardCooldownHours')}
+                      description={t('settings.grokQualityGuardCooldownHoursDesc')}
+                      suffix={t('settings.unit.hour')}
+                    >
+                      <DraftNumberInput
+                        min={1}
+                        max={168}
+                        step={1}
+                        integer
+                        emptyValue={12}
+                        disabled={!settingsForm.grok_quality_guard_enabled}
+                        value={settingsForm.grok_quality_guard_account_cooldown_hours ?? 12}
+                        onValueChange={(value) => {
+                          setSettingsForm(f => ({ ...f, grok_quality_guard_account_cooldown_hours: value }))
+                        }}
+                        onValueCommit={(value) => {
+                          const v = value < 1 ? 1 : value
+                          void autoSaveSettingsPatch({ grok_quality_guard_account_cooldown_hours: v })
+                        }}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.grokQualityGuardOnExhausted')} description={t('settings.grokQualityGuardOnExhaustedDesc')}>
+                      <Select
+                        value={settingsForm.grok_quality_guard_on_exhausted || 'fail_closed'}
+                        disabled={!settingsForm.grok_quality_guard_enabled}
+                        onValueChange={(value) => autoSaveStringField('grok_quality_guard_on_exhausted', value)}
+                        options={grokQualityGuardOnExhaustedOptions}
+                      />
+                    </SettingField>
+                  </div>
+                  <div className={SETTINGS_FIELD_GRID_3}>
+                    {/* client_id 同时可由环境变量 GROK_OAUTH_CLIENT_ID 指定，且环境变量优先级更高；
+                        被覆盖时这里禁用输入并说明当前生效值，避免用户以为改了却不起作用。 */}
+                    <SettingField
+                      className="sm:col-span-2 xl:col-span-3"
+                      label={t('settings.grokOAuthClientId')}
+                      description={
+                        settingsForm.grok_oauth_client_id_env_override
+                          ? t('settings.grokOAuthClientIdEnvOverride', {
+                              value: settingsForm.grok_oauth_client_id_effective || '',
+                            })
+                          : t('settings.grokOAuthClientIdDesc')
+                      }
+                    >
+                      <Input
+                        value={settingsForm.grok_oauth_client_id ?? ''}
+                        disabled={settingsForm.grok_oauth_client_id_env_override}
+                        placeholder={t('settings.grokOAuthClientIdPlaceholder')}
+                        onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                          setSettingsForm(f => ({ ...f, grok_oauth_client_id: e.target.value }))
+                        }
+                        onBlur={(e) => autoSaveStringField('grok_oauth_client_id', e.currentTarget.value.trim())}
+                      />
+                    </SettingField>
+                  </div>
+                </div>
+              </SettingsCard>
+              </SettingsSection>
+            </>
+          ) : null}
+
           {activeTab === 'appearance' ? (
             <>
               <SettingsSection id="settings-appearance" title={t('settings.nav.appearance')} description={t('settings.nav.appearanceDesc')} icon={<Palette className="size-4" />}>
@@ -4604,7 +6327,7 @@ export default function Settings() {
                         )}
                         <div className="space-y-0.5">
                           <div className="text-xs font-bold leading-none text-foreground">{settingsForm.site_name || 'CodexProxy'}</div>
-                          <div className="text-[10px] text-muted-foreground">毛玻璃预览 Glass Effect</div>
+                          <div className="text-[10px] text-muted-foreground">{t('settings.glassPreview')}</div>
                         </div>
                       </div>
                       <Badge variant="outline" className="text-[10px] border-primary/30 bg-primary/10 text-primary font-mono">
@@ -4704,40 +6427,51 @@ export default function Settings() {
                 title={t('settings.systemStatus')}
                 icon={<Activity className="size-4" />}
                 badge={
-                  <Badge variant="secondary" className="text-[11px]">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300">
+                    <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
                     {t('settings.nav.live')}
-                  </Badge>
+                  </span>
                 }
               >
                 <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 xl:grid-cols-4">
                   <StatusTile label={t('settings.service')} icon={<Activity className="size-4" />}>
-                    <Badge variant={health?.status === 'ok' ? 'default' : 'destructive'} className="gap-1.5">
-                      <span className={`size-1.5 rounded-full ${health?.status === 'ok' ? 'bg-emerald-500' : 'bg-red-400'}`} />
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-sans text-xs font-medium ring-1 ring-inset',
+                        health?.status === 'ok'
+                          ? 'bg-emerald-500/10 text-emerald-700 ring-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300'
+                          : 'bg-rose-500/10 text-rose-700 ring-rose-500/20 dark:bg-rose-500/15 dark:text-rose-300',
+                      )}
+                    >
+                      <span className={cn('size-1.5 rounded-full', health?.status === 'ok' ? 'bg-emerald-500' : 'bg-rose-500')} />
                       {health?.status === 'ok' ? t('common.running') : t('common.error')}
-                    </Badge>
+                    </span>
                   </StatusTile>
                   <StatusTile label={t('settings.accountsLabel')} icon={<Users className="size-4" />}>
-                    {health?.available ?? 0} / {health?.total ?? 0}
+                    <span>
+                      {health?.available ?? 0}
+                      <span className="font-normal text-muted-foreground/75"> / {health?.total ?? 0}</span>
+                    </span>
                   </StatusTile>
                   <StatusTile label={settingsForm.database_label} icon={<Database className="size-4" />}>
-                    <Badge variant="default" className="gap-1.5">
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 font-sans text-xs font-medium text-emerald-700 ring-1 ring-inset ring-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300">
                       <span className="size-1.5 rounded-full bg-emerald-500" />
                       {isExternalDatabase ? t('common.connected') : t('common.running')}
-                    </Badge>
+                    </span>
                   </StatusTile>
                   <StatusTile label={settingsForm.cache_label} icon={<Layers className="size-4" />}>
-                    <Badge variant="default" className="gap-1.5">
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 font-sans text-xs font-medium text-emerald-700 ring-1 ring-inset ring-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300">
                       <span className="size-1.5 rounded-full bg-emerald-500" />
                       {isExternalCache ? t('common.connected') : t('common.running')}
-                    </Badge>
+                    </span>
                   </StatusTile>
                 </div>
               </SettingsCard>
               </SettingsSection>
 
               <SettingsSection id="settings-traffic" title={t('settings.nav.traffic')} description={t('settings.nav.trafficDesc')} icon={<Gauge className="size-4" />}>
-                <SettingsCard title={t('settings.trafficProtection')} icon={<Gauge className="size-4" />}>
-                  <div className={SETTINGS_FIELD_GRID}>
+                <SettingsCard title={t('settings.trafficProtection')} icon={<Gauge className="size-4" />} channels={ALL_UPSTREAM_CHANNELS}>
+                  <div className={SETTINGS_FIELD_GRID_3}>
                     <SettingField label={t('settings.maxConcurrency')} description={t('settings.maxConcurrencyRange')} suffix={t('settings.unit.concurrency')}>
                       <DraftNumberInput
                         min={1}
@@ -5097,6 +6831,23 @@ export default function Settings() {
               </SettingsCard>
               </SettingsSection>
 
+              <SettingsSection id="settings-headers" title={t('settings.headers.title')} icon={<ArrowUpRight />}>
+                <SettingsCard
+                  title={t('settings.headers.scope')}
+                  description={t('settings.headers.description')}
+                  channels={ALL_UPSTREAM_CHANNELS}
+                  badge={headersDirty ? <UnsavedDot label={t('settings.modelRuleUnsaved')} /> : null}
+                >
+                  <UpstreamHeadersEditor
+                    rows={headerRows}
+                    onChange={setHeaderDraft}
+                    disabled={!persistedSettings || savingSettings}
+                    errorIndex={headerUpdate.index}
+                    errorMessage={headerError}
+                  />
+                </SettingsCard>
+              </SettingsSection>
+
               <SettingsSection id="settings-runtime" title={t('settings.nav.runtime')} description={t('settings.nav.runtimeDesc')} icon={<Wrench className="size-4" />}>
               <SettingsCard title={t('settings.runtimeOptimization')} description={t('settings.runtimeOptimizationDesc')} icon={<Wrench className="size-4" />}>
                 <div className="space-y-4">
@@ -5183,6 +6934,14 @@ export default function Settings() {
                       <Switch
                         checked={settingsForm.first_token_excludes_ws_acquire}
                         onCheckedChange={(checked) => autoSaveBooleanField('first_token_excludes_ws_acquire', checked)}
+                      />
+                    </SettingField>
+                  </div>
+                  <div className={SETTINGS_SWITCH_ROW}>
+                    <SettingField label={t('settings.disableChatCompletions')} description={t('settings.disableChatCompletionsDesc')} layout="switch" channels={ALL_UPSTREAM_CHANNELS}>
+                      <Switch
+                        checked={settingsForm.disable_chat_completions}
+                        onCheckedChange={(checked) => autoSaveBooleanField('disable_chat_completions', checked)}
                       />
                     </SettingField>
                   </div>
@@ -5330,7 +7089,7 @@ export default function Settings() {
                     <div className="rounded-xl border border-primary/20 bg-primary/5 p-4 space-y-4">
                       <div className="flex items-center gap-2 font-semibold text-foreground text-sm border-b border-primary/10 pb-2.5">
                         <Cloud className="size-4 text-primary" />
-                        <span>对象存储凭证 (S3 Compatible Storage)</span>
+                        <span>{t('settings.imageS3CredentialsTitle')}</span>
                       </div>
                       <div className={SETTINGS_FIELD_GRID_3}>
                         <SettingField label={t('settings.imageS3Endpoint')} description={t('settings.imageS3EndpointDesc')}>
@@ -5400,7 +7159,11 @@ export default function Settings() {
                 ) : null}
               </SettingsCard>
 
-              <SettingsCard title={t('settings.autoCleanup')} icon={<Trash2 className="size-4" />} tone="danger">
+              <SettingsCard title={t('settings.ipGeo.title')} description={t('settings.ipGeo.desc')} icon={<Globe className="size-4" />}>
+                <IPGeoDatabasePanel />
+              </SettingsCard>
+
+              <SettingsCard title={t('settings.autoCleanup')} icon={<Trash2 className="size-4" />} tone="danger" channels={ALL_UPSTREAM_CHANNELS}>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
                   <SettingField label={t('settings.autoCleanUnauthorized')} description={t('settings.autoCleanUnauthorizedDesc')} layout="switch">
                     <Switch
@@ -5452,17 +7215,11 @@ export default function Settings() {
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-3.5 text-xs">
                       <div className="flex items-center gap-2 font-medium text-foreground">
                         <ShieldAlert className="size-4 text-destructive" />
-                        <span>系统防护与审计 (Security Guard)</span>
+                        <span>{t('promptFilter.inspection.title')}</span>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <Badge variant={settingsForm.prompt_filter_enabled ? 'default' : 'outline'} className="text-[11px] gap-1">
-                          <span className={`size-1.5 rounded-full ${settingsForm.prompt_filter_enabled ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-                          Prompt 风控: {settingsForm.prompt_filter_enabled ? '已开启' : '未开启'}
-                        </Badge>
-                        <Badge variant="secondary" className="text-[11px] uppercase font-mono">
-                          模式: {settingsForm.prompt_filter_mode}
-                        </Badge>
-                      </div>
+                      <Button variant="outline" size="sm" asChild>
+                        <Link to="/prompt-filter/overview?advanced=1">{t('promptFilter.manageProtection')}</Link>
+                      </Button>
                     </div>
 
                     <div className={SETTINGS_FIELD_GRID}>
@@ -5486,19 +7243,8 @@ export default function Settings() {
                           })}
                         />
                       </SettingField>
-                      <SettingField label={t('settings.promptFilterMode')} description={t('settings.promptFilterModeDesc')}>
-                        <Select
-                          value={settingsForm.prompt_filter_mode}
-                          onValueChange={(value) => autoSaveStringField('prompt_filter_mode', value)}
-                          options={[
-                            { label: t('promptFilter.modeMonitor'), value: 'monitor' },
-                            { label: t('promptFilter.modeWarn'), value: 'warn' },
-                            { label: t('promptFilter.modeBlock'), value: 'block' },
-                          ]}
-                        />
-                      </SettingField>
                     </div>
-                    <div className={SETTINGS_SWITCH_GRID}>
+                    <div className={SETTINGS_SWITCH_ROW}>
                       <SettingField
                         label={t('settings.allowRemoteMigration')}
                         description={t('settings.allowRemoteMigrationDesc')}
@@ -5515,25 +7261,19 @@ export default function Settings() {
                           onCheckedChange={(checked) => autoSaveBooleanField('allow_remote_migration', checked)}
                         />
                       </SettingField>
-                      <SettingField label={t('settings.promptFilterEnabled')} description={t('settings.promptFilterEnabledDesc')} layout="switch">
-                        <Switch
-                          checked={settingsForm.prompt_filter_enabled}
-                          onCheckedChange={(checked) => autoSaveBooleanField('prompt_filter_enabled', checked)}
-                        />
-                      </SettingField>
                     </div>
                   </div>
                 </SettingsCard>
 
                 <SettingsCard
-                  title="模型输出失控防护"
-                  description="全局实时监控工具参数持续重复、细碎 delta 泛洪与通道/请求级字节预算超限"
+                  title={t('settings.outputGuard.title')}
+                  description={t('settings.outputGuard.description')}
                   icon={<ShieldAlert className="size-4" />}
                   tone={settingsForm.output_guard_enabled ? 'default' : 'danger'}
                   badge={
                     <Badge variant={settingsForm.output_guard_enabled ? 'outline' : 'destructive'} className="text-[11px] gap-1">
                       <span className={`size-1.5 rounded-full ${settingsForm.output_guard_enabled ? 'bg-emerald-400' : 'bg-red-500'}`} />
-                      {settingsForm.output_guard_enabled ? '已启用全局防护' : '已关闭 (高风险)'}
+                      {settingsForm.output_guard_enabled ? t('settings.outputGuard.badgeEnabled') : t('settings.outputGuard.badgeDisabled')}
                     </Badge>
                   }
                   footer={
@@ -5549,7 +7289,7 @@ export default function Settings() {
                         }}
                       >
                         <RotateCcw className="size-3" />
-                        恢复默认防护
+                        {t('settings.outputGuard.restoreDefaults')}
                       </Button>
                     </div>
                   }
@@ -5559,21 +7299,21 @@ export default function Settings() {
                       <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-3.5 text-xs text-destructive flex items-start gap-2">
                         <ShieldAlert className="size-4 shrink-0 mt-0.5" />
                         <div>
-                          <p className="font-semibold">高风险操作警告：失控防护已全局关闭</p>
-                          <p className="opacity-90">关闭后模型失控生成死循环、重复代码或细碎 arguments delta 时，将直接击穿代理并在下游引发 O(n²) 全量重解析雪崩。仅用于临时诊断，请尽快重新开启！</p>
+                          <p className="font-semibold">{t('settings.outputGuard.disabledWarningTitle')}</p>
+                          <p className="opacity-90">{t('settings.outputGuard.disabledWarningDesc')}</p>
                         </div>
                       </div>
                     )}
 
                     <div className="rounded-xl border bg-muted/20 p-3.5 text-xs text-muted-foreground space-y-1.5">
-                      <p className="font-medium text-foreground">开启前请注意</p>
+                      <p className="font-medium text-foreground">{t('settings.outputGuard.notesTitle')}</p>
                       <ul className="list-disc pl-4 space-y-1">
-                        <li><span className="font-medium text-foreground">CPU 开销</span>：开启后需对每条模型输出流做重复扫描与预算记账，会带来额外 CPU 占用（1 MiB 单流实测约 1%–2%，40 并发下的净增已落入测量噪声）。高吞吐部署建议开启后持续观察 CPU 与吞吐。</li>
-                        <li><span className="font-medium text-foreground">命中行为</span>：触发即终止本次上游生成并返回 502（错误码 <code className="font-mono">model_output_guard_triggered</code>），已下发内容不回滚；Guard 命中<b>不会自动重试</b>（确定性失控，重试只会重复消耗）。</li>
-                        <li><span className="font-medium text-foreground">与断流区分</span>：上游断流（<code className="font-mono">upstream_stream_break</code>）属瞬态故障，消息带 <code className="font-mono">status 502</code> 标记，客户端会自动重试；Guard 命中则不同。</li>
-                        <li><span className="font-medium text-foreground">生效范围</span>：全局生效（所有账号与模型），默认关闭；关闭 Guard 不会关闭 framing 硬上限（单行/事件 8 MiB、WS 48 MB）。</li>
-                        <li><span className="font-medium text-foreground">误伤处理</span>：正常超长输出被拦截时，可调高「工具参数增量上限」（≤65536）或「通道字节上限」；保存后约 5 秒内热生效，无需重启。</li>
-                        <li><span className="font-medium text-foreground">数据安全</span>：拦截原因仅记录在服务端，下游只收到稳定公开错误码与通用文案（不含模型原文、工具路径、prompt 或密钥）。</li>
+                        <li><span className="font-medium text-foreground">{t('settings.outputGuard.notes.cpuLabel')}</span>{t('settings.outputGuard.colon')}<Trans i18nKey="settings.outputGuard.notes.cpu" components={{ code: <code className="font-mono" />, b: <b /> }} /></li>
+                        <li><span className="font-medium text-foreground">{t('settings.outputGuard.notes.hitLabel')}</span>{t('settings.outputGuard.colon')}<Trans i18nKey="settings.outputGuard.notes.hit" components={{ code: <code className="font-mono" />, b: <b /> }} /></li>
+                        <li><span className="font-medium text-foreground">{t('settings.outputGuard.notes.streamBreakLabel')}</span>{t('settings.outputGuard.colon')}<Trans i18nKey="settings.outputGuard.notes.streamBreak" components={{ code: <code className="font-mono" />, b: <b /> }} /></li>
+                        <li><span className="font-medium text-foreground">{t('settings.outputGuard.notes.scopeLabel')}</span>{t('settings.outputGuard.colon')}<Trans i18nKey="settings.outputGuard.notes.scope" components={{ code: <code className="font-mono" />, b: <b /> }} /></li>
+                        <li><span className="font-medium text-foreground">{t('settings.outputGuard.notes.falsePositiveLabel')}</span>{t('settings.outputGuard.colon')}<Trans i18nKey="settings.outputGuard.notes.falsePositive" components={{ code: <code className="font-mono" />, b: <b /> }} /></li>
+                        <li><span className="font-medium text-foreground">{t('settings.outputGuard.notes.privacyLabel')}</span>{t('settings.outputGuard.colon')}<Trans i18nKey="settings.outputGuard.notes.privacy" components={{ code: <code className="font-mono" />, b: <b /> }} /></li>
                       </ul>
                     </div>
 
@@ -5585,8 +7325,8 @@ export default function Settings() {
 
                     <div className="flex items-center justify-between p-3 rounded-lg border bg-muted/20">
                       <div>
-                        <div className="text-sm font-medium">启用失控输出防护</div>
-                        <div className="text-xs text-muted-foreground">全局实时检测持续短周期重复、细碎 arguments 泛洪与字节预算超额并前置切断</div>
+                        <div className="text-sm font-medium">{t('settings.outputGuard.enable')}</div>
+                        <div className="text-xs text-muted-foreground">{t('settings.outputGuard.enableDesc')}</div>
                       </div>
                       <Switch
                         checked={settingsForm.output_guard_enabled}
@@ -5599,8 +7339,8 @@ export default function Settings() {
 
                     <div className={SETTINGS_FIELD_GRID}>
                       <SettingField
-                        label="工具参数字节上限 (KiB)"
-                        description="单次工具调用完整参数序列化字节硬上限（默认 256 KiB，范围 16 KiB..4096 KiB）"
+                        label={t('settings.outputGuard.toolBytes')}
+                        description={t('settings.outputGuard.toolBytesDesc')}
                       >
                         <DraftNumberInput
                           min={16}
@@ -5616,8 +7356,8 @@ export default function Settings() {
                       </SettingField>
 
                       <SettingField
-                        label="工具非空 Delta 数量上限"
-                        description="限制细碎 arguments delta 触发下游高频重解析事件的次数（默认 4096，范围 256..65536）"
+                        label={t('settings.outputGuard.toolDeltas')}
+                        description={t('settings.outputGuard.toolDeltasDesc')}
                       >
                         <DraftNumberInput
                           min={256}
@@ -5633,8 +7373,8 @@ export default function Settings() {
                       </SettingField>
 
                       <SettingField
-                        label="单 Channel 字节上限 (KiB)"
-                        description="单 text/thinking 生成通道累计字节上限（默认 2048 KiB，范围 128 KiB..16384 KiB）"
+                        label={t('settings.outputGuard.channelBytes')}
+                        description={t('settings.outputGuard.channelBytesDesc')}
                       >
                         <DraftNumberInput
                           min={128}
@@ -5650,8 +7390,8 @@ export default function Settings() {
                       </SettingField>
 
                       <SettingField
-                        label="单请求语义预算 (KiB)"
-                        description={`一次请求内所有 channel 消耗的总语义字节硬上限（默认 ${bytesToMiB(DEFAULT_OUTPUT_GUARD_SETTINGS.output_guard_max_request_bytes)} MiB，范围 256 KiB..65536 KiB）`}
+                        label={t('settings.outputGuard.requestBytes')}
+                        description={t('settings.outputGuard.requestBytesDesc', { mib: bytesToMiB(DEFAULT_OUTPUT_GUARD_SETTINGS.output_guard_max_request_bytes) })}
                       >
                         <DraftNumberInput
                           min={256}
@@ -5712,41 +7452,78 @@ export default function Settings() {
                           </div>
                         ))}
                       </div>
-                      <div className="data-table-shell hidden sm:block">
+                      <div className="data-table-shell hidden overflow-hidden rounded-xl border border-border/70 sm:block">
                         <Table>
                           <TableHeader>
-                            <TableRow>
-                              <TableHead className="text-[12px] font-semibold">{t('settings.method')}</TableHead>
-                              <TableHead className="text-[12px] font-semibold">{t('settings.path')}</TableHead>
-                              <TableHead className="text-[12px] font-semibold">{t('settings.endpointDesc')}</TableHead>
+                            <TableRow className="bg-muted/35 hover:bg-muted/35">
+                              <TableHead className="h-9 text-[11.5px] font-medium text-muted-foreground">{t('settings.method')}</TableHead>
+                              <TableHead className="h-9 text-[11.5px] font-medium text-muted-foreground">{t('settings.path')}</TableHead>
+                              <TableHead className="h-9 text-[11.5px] font-medium text-muted-foreground">{t('settings.endpointDesc')}</TableHead>
+                              <TableHead className="h-9 w-16 text-right text-[11.5px] font-medium text-muted-foreground" />
                             </TableRow>
                           </TableHeader>
                           <TableBody>
-                            <TableRow>
-                              <TableCell><Badge variant="default" className="text-[12px]">POST</Badge></TableCell>
-                              <TableCell className="font-mono text-[13px]">/v1/chat/completions</TableCell>
-                              <TableCell className="text-[13px] text-muted-foreground">{t('settings.openaiCompat')}</TableCell>
-                            </TableRow>
-                            <TableRow>
-                              <TableCell><Badge variant="outline" className="text-[12px]">POST</Badge></TableCell>
-                              <TableCell className="font-mono text-[13px]">/v1/responses</TableCell>
-                              <TableCell className="text-[13px] text-muted-foreground">{t('settings.responsesApi')}</TableCell>
-                            </TableRow>
-                            <TableRow>
-                              <TableCell><Badge variant="outline" className="text-[12px]">POST</Badge></TableCell>
-                              <TableCell className="font-mono text-[13px]">/v1/images/generations</TableCell>
-                              <TableCell className="text-[13px] text-muted-foreground">{t('settings.imageGenerationApi')}</TableCell>
-                            </TableRow>
-                            <TableRow>
-                              <TableCell><Badge variant="outline" className="text-[12px]">POST</Badge></TableCell>
-                              <TableCell className="font-mono text-[13px]">/v1/images/edits</TableCell>
-                              <TableCell className="text-[13px] text-muted-foreground">{t('settings.imageEditApi')}</TableCell>
-                            </TableRow>
-                            <TableRow>
-                              <TableCell><Badge variant="secondary" className="text-[12px]">GET</Badge></TableCell>
-                              <TableCell className="font-mono text-[13px]">/v1/models</TableCell>
-                              <TableCell className="text-[13px] text-muted-foreground">{t('settings.modelList')}</TableCell>
-                            </TableRow>
+                            {([
+                              { method: 'POST', prefix: '/v1/', tail: 'chat/completions', desc: t('settings.openaiCompat') },
+                              { method: 'POST', prefix: '/v1/', tail: 'responses', desc: t('settings.responsesApi') },
+                              { method: 'POST', prefix: '/v1/', tail: 'messages', desc: t('settings2.messagesEndpoint') },
+                              { method: 'POST', prefix: '/v1/', tail: 'images/generations', desc: t('settings.imageGenerationApi') },
+                              { method: 'POST', prefix: '/v1/', tail: 'images/edits', desc: t('settings.imageEditApi') },
+                              { method: 'GET', prefix: '/v1/', tail: 'models', desc: t('settings.modelList') },
+                            ] as const).map((ep) => {
+                              const fullPath = `${ep.prefix}${ep.tail}`
+                              return (
+                                <TableRow key={fullPath} className="border-border/45 transition-colors hover:bg-muted/30">
+                                  <TableCell className="py-2.5">
+                                    <span
+                                      className={cn(
+                                        'inline-flex h-5 items-center rounded-md px-1.5 font-mono text-[10.5px] font-semibold ring-1 ring-inset',
+                                        ep.method === 'GET'
+                                          ? 'bg-emerald-500/10 text-emerald-700 ring-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300'
+                                          : 'bg-sky-500/10 text-sky-700 ring-sky-500/20 dark:bg-sky-500/15 dark:text-sky-300',
+                                      )}
+                                    >
+                                      {ep.method}
+                                    </span>
+                                  </TableCell>
+                                  <TableCell className="py-2.5 font-mono text-[12.5px]">
+                                    <span className="text-muted-foreground/55">{ep.prefix}</span>
+                                    <span className="font-medium text-foreground">{ep.tail}</span>
+                                  </TableCell>
+                                  <TableCell className="py-2.5 text-xs text-muted-foreground">{ep.desc}</TableCell>
+                                  <TableCell className="py-2.5 text-right">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void navigator.clipboard?.writeText(fullPath).catch(() => {})
+                                        setCopiedEndpoint(fullPath)
+                                        if (copiedEndpointTimerRef.current !== null) {
+                                          window.clearTimeout(copiedEndpointTimerRef.current)
+                                        }
+                                        copiedEndpointTimerRef.current = window.setTimeout(() => {
+                                          setCopiedEndpoint(null)
+                                        }, 1600)
+                                        showToast(`${t('settings.copiedEndpoint')}: ${fullPath}`, 'success', 1500)
+                                      }}
+                                      title={copiedEndpoint === fullPath ? t('settings.copiedEndpoint') : t('settings.copyEndpoint')}
+                                      aria-label={`${t('settings.copyEndpoint')} ${fullPath}`}
+                                      className={cn(
+                                        'inline-flex size-7 items-center justify-center rounded-lg transition-all duration-150',
+                                        copiedEndpoint === fullPath
+                                          ? 'bg-emerald-500/12 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400'
+                                          : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                                      )}
+                                    >
+                                      {copiedEndpoint === fullPath ? (
+                                        <Check className="size-3.5" />
+                                      ) : (
+                                        <Copy className="size-3.5" />
+                                      )}
+                                    </button>
+                                  </TableCell>
+                                </TableRow>
+                              )
+                            })}
                           </TableBody>
                         </Table>
                       </div>
@@ -5756,30 +7533,63 @@ export default function Settings() {
             </>
           ) : null}
           </div>
-        </div>
+        </motion.div>
 
         {/* 只有手动保存字段有改动时才出现的底部操作条；开关/下拉类已自动保存，不需要它。 */}
-        {dirtyCount > 0 ? (
-          <div
-            role="status"
-            className="sticky bottom-3 z-30 mt-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-card/95 px-4 py-2.5 shadow-lg backdrop-blur-md max-lg:bottom-[calc(5.5rem+env(safe-area-inset-bottom,0px))]"
-          >
-            <div className="flex min-w-0 items-center gap-2.5">
-              <span className="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-foreground">{t('settings.saveStatusUnsaved', { n: dirtyCount })}</div>
-                <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">{t('settings.saveStatusUnsavedHint')}</p>
+        <AnimatePresence>
+          {dirtyCount > 0 ? (
+            <motion.div
+              key="settings-unsaved-bar"
+              role="status"
+              initial={reducedMotion ? false : { opacity: 0, y: 18, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.98 }}
+              transition={reducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 32 }}
+              className="sticky bottom-3 z-30 mx-auto mt-3 flex max-w-3xl flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-popover/95 px-4 py-2.5 shadow-[0_18px_46px_rgba(15,23,42,0.16)] backdrop-blur-xl dark:shadow-[0_20px_50px_rgba(0,0,0,0.45)] max-lg:bottom-[calc(5.5rem+env(safe-area-inset-bottom,0px))]"
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="relative flex size-2 shrink-0" aria-hidden="true">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
+                  <span className="relative inline-flex size-2 rounded-full bg-amber-500" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-semibold text-foreground">{t('settings.saveStatusUnsaved', { n: dirtyCount })}</div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">{t('settings.saveStatusUnsavedHint')}</p>
+                </div>
               </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-2 max-sm:w-full">
-              <Button variant="ghost" size="sm" onClick={discardChanges} disabled={savingSettings} className="max-sm:flex-1">
-                <RotateCcw className="size-3.5" />
-                {t('settings.discardChanges')}
-              </Button>
-              {renderSaveButton('max-sm:flex-1')}
-            </div>
-          </div>
-        ) : null}
+              <div className="flex shrink-0 items-center gap-2 max-sm:w-full">
+                <Button variant="ghost" size="sm" onClick={discardChanges} disabled={savingSettings} className="h-8 rounded-xl max-sm:flex-1">
+                  <RotateCcw className="size-3.5" />
+                  {t('settings.discardChanges')}
+                </Button>
+                {renderSaveButton('h-8 rounded-xl max-sm:flex-1', true)}
+              </div>
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
+
+        {/* 长页面滚动时浮现的快捷返回顶部按钮 */}
+        <AnimatePresence>
+          {showBackToTop ? (
+            <motion.button
+              key="settings-back-to-top"
+              type="button"
+              initial={reducedMotion ? false : { opacity: 0, y: 12, scale: 0.92 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.92 }}
+              transition={reducedMotion ? { duration: 0 } : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              onClick={() => window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' })}
+              title={t('settings.backToTop')}
+              aria-label={t('settings.backToTop')}
+              className={cn(
+                'fixed right-6 z-25 hidden size-10 items-center justify-center rounded-full border border-border/75 bg-card/90 text-muted-foreground shadow-lg backdrop-blur-xl transition-colors hover:border-primary/40 hover:text-primary md:inline-flex',
+                dirtyCount > 0 ? 'bottom-20' : 'bottom-6',
+              )}
+            >
+              <ArrowUp className="size-4" />
+            </motion.button>
+          ) : null}
+        </AnimatePresence>
       </>
     </StateShell>
   )

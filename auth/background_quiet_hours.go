@@ -7,6 +7,8 @@ import (
 	"github.com/codex2api/database"
 )
 
+var backgroundBeijing = time.FixedZone("Asia/Shanghai", 8*60*60)
+
 type backgroundQuietSchedule struct {
 	raw     string
 	minutes [1440]bool
@@ -47,9 +49,7 @@ func (s *Store) GetBackgroundQuietHours() string {
 	return "[]"
 }
 
-// BackgroundInspectionPaused evaluates the daily quiet periods in UTC. Upstream evaluates
-// them in Beijing time (UTC+8); this fork stores times in UTC, and the admin page converts
-// to and from the browser's time zone. It never depends on the host/container timezone.
+// BackgroundInspectionPaused never depends on the host/container timezone.
 func (s *Store) BackgroundInspectionPaused(now time.Time) bool {
 	if s == nil {
 		return false
@@ -58,7 +58,7 @@ func (s *Store) BackgroundInspectionPaused(now time.Time) bool {
 	if schedule == nil {
 		return false
 	}
-	local := now.UTC()
+	local := now.In(backgroundBeijing)
 	return schedule.minutes[local.Hour()*60+local.Minute()]
 }
 
@@ -71,7 +71,7 @@ func (s *Store) NextBackgroundInspectionTime(now time.Time) time.Time {
 	if schedule == nil {
 		return now
 	}
-	local := now.UTC()
+	local := now.In(backgroundBeijing)
 	minute := local.Hour()*60 + local.Minute()
 	if !schedule.minutes[minute] {
 		return now

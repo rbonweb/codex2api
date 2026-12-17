@@ -14,6 +14,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -34,12 +35,12 @@ func (h *Handler) keyUsagePermissions(ctx context.Context, keyID int64) (databas
 func (h *Handler) keyUsagePermissionID(c *gin.Context) (int64, bool) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id < 0 {
-		writeError(c, http.StatusBadRequest, "invalid API key ID")
+		writeError(c, http.StatusBadRequest, "无效的 API Key ID")
 		return 0, false
 	}
 	if id != 0 {
 		if _, err := h.db.GetAPIKeyByID(c.Request.Context(), id); errors.Is(err, sql.ErrNoRows) {
-			writeError(c, http.StatusNotFound, "API key not found")
+			writeError(c, http.StatusNotFound, "API Key 不存在")
 			return 0, false
 		} else if err != nil {
 			writeInternalError(c, err)
@@ -72,7 +73,7 @@ func (h *Handler) SetKeyUsageAccountPermissions(c *gin.Context) {
 		ResetEnabled *bool `json:"reset_enabled"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.ViewEnabled == nil || req.ResetEnabled == nil {
-		writeError(c, http.StatusBadRequest, "view_enabled and reset_enabled are required")
+		writeError(c, http.StatusBadRequest, "需要 view_enabled 和 reset_enabled")
 		return
 	}
 	p := database.KeyUsageAccountPermissions{ViewEnabled: *req.ViewEnabled, ResetEnabled: *req.ResetEnabled}
@@ -147,11 +148,28 @@ func keyUsageUnloadedAccountAllowed(row *database.APIKeyRow, account database.Ke
 	if !keyUsageAccountScopeAllowed(row, groups, account.AllowedAPIKeyIDs) {
 		return false
 	}
-	// This fork only serves Codex accounts, so there is no channel or upstream type to exclude.
+	upstream := strings.ToLower(strings.TrimSpace(account.UpstreamType))
+	switch row.Limits.ResolveUpstreamChannel() {
+	case database.UpstreamChannelCodex:
+		if upstream == "grok" || upstream == "antigravity" || upstream == "claude" || upstream == "kiro" || upstream == "opencode" {
+			return false
+		}
+	case database.UpstreamChannelGrok, database.UpstreamChannelAntigravity, database.UpstreamChannelClaude, database.UpstreamChannelKiro, database.UpstreamChannelOpenCode:
+		if upstream != row.Limits.ResolveUpstreamChannel() {
+			return false
+		}
+	}
 	if len(row.Limits.PlanAllow) > 0 {
+		if upstream == "grok" || upstream == "antigravity" {
+			return false
+		}
 		matched := false
+		accountPlan := account.PlanType
+		if upstream == "kiro" {
+			accountPlan = auth.KiroPlanKey(account.PlanType)
+		}
 		for _, plan := range row.Limits.PlanAllow {
-			if strings.EqualFold(strings.TrimSpace(plan), strings.TrimSpace(account.PlanType)) && strings.TrimSpace(plan) != "" {
+			if strings.EqualFold(strings.TrimSpace(plan), strings.TrimSpace(accountPlan)) && strings.TrimSpace(plan) != "" {
 				matched = true
 				break
 			}
@@ -176,11 +194,11 @@ func (h *Handler) GetPublicKeyUsageAccounts(c *gin.Context) {
 		return
 	}
 	if !p.ViewEnabled {
-		writeError(c, http.StatusNotFound, "account usage lookup is not enabled")
+		writeError(c, http.StatusNotFound, "账号用量查询未启用")
 		return
 	}
 	if h.store == nil {
-		writeError(c, http.StatusServiceUnavailable, "account pool is not ready")
+		writeError(c, http.StatusServiceUnavailable, "账号池未就绪")
 		return
 	}
 	rowsByID, err := h.db.ListKeyUsageAccountAccess(ctx)
@@ -417,7 +435,7 @@ func publicAccountLimit(u auth.AccountLiveUsageSnapshot, now time.Time) (string,
 }
 
 func isKeyUsageResetEligible(account *auth.Account) bool {
-	return account != nil && account.GetAccessToken() != ""
+	return account != nil && !account.IsGrokAPI() && !account.IsAntigravityAPI() && !account.IsClaudeOAuth() && !account.IsKiro() && !account.IsOpenAIResponsesAPI() && account.GetAccessToken() != ""
 }
 
 func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
@@ -428,7 +446,7 @@ func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
 		return
 	}
 	if row.IsExpired(time.Now()) {
-		writeError(c, http.StatusForbidden, "API key has expired")
+		writeError(c, http.StatusForbidden, "API Key 已过期")
 		return
 	}
 	p, err := h.keyUsagePermissions(ctx, row.ID)
@@ -437,21 +455,21 @@ func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
 		return
 	}
 	if !p.ResetEnabled {
-		writeError(c, http.StatusForbidden, "reset cards are not enabled")
+		writeError(c, http.StatusForbidden, "使用重置卡未启用")
 		return
 	}
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
-		writeError(c, http.StatusBadRequest, "invalid account ID")
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
 		return
 	}
 	if h.store == nil {
-		writeError(c, http.StatusServiceUnavailable, "account pool is not ready")
+		writeError(c, http.StatusServiceUnavailable, "账号池未就绪")
 		return
 	}
 	account := h.store.FindByID(id)
 	if account == nil {
-		writeError(c, http.StatusNotFound, "account not found or access denied")
+		writeError(c, http.StatusNotFound, "账号不存在或无权访问")
 		return
 	}
 	lock := h.resetCreditLock(account)
@@ -464,17 +482,17 @@ func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
 		return
 	}
 	if !pageEnabled {
-		writeError(c, http.StatusForbidden, "API key self-service usage page is not enabled")
+		writeError(c, http.StatusForbidden, "API Key 自助用量页未启用")
 		return
 	}
 	row, err = h.db.GetAPIKeyByID(ctx, row.ID)
 	if err != nil || !row.Enabled || row.IsExpired(time.Now()) {
-		writeError(c, http.StatusForbidden, "account authorization has changed")
+		writeError(c, http.StatusForbidden, "账号授权已变更")
 		return
 	}
 	accountRow, err := h.db.GetAccountByID(ctx, id)
 	if err != nil {
-		writeError(c, http.StatusNotFound, "account not found or access denied")
+		writeError(c, http.StatusNotFound, "账号不存在或无权访问")
 		return
 	}
 	groups, err := h.db.GetAccountGroupIDs(ctx, id)
@@ -483,11 +501,11 @@ func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
 		return
 	}
 	if !h.keyUsageAccountAllowed(row, account, groups, accountRow.GetCredentialInt64Slice("allowed_api_key_ids")) {
-		writeError(c, http.StatusNotFound, "account not found or access denied")
+		writeError(c, http.StatusNotFound, "账号不存在或无权访问")
 		return
 	}
 	if !isKeyUsageResetEligible(account) {
-		writeError(c, http.StatusConflict, "this account does not support reset cards")
+		writeError(c, http.StatusConflict, "该账号不支持使用重置卡")
 		return
 	}
 	p, err = h.keyUsagePermissions(ctx, row.ID)
@@ -496,16 +514,16 @@ func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
 		return
 	}
 	if !p.ResetEnabled {
-		writeError(c, http.StatusForbidden, "reset cards are not enabled")
+		writeError(c, http.StatusForbidden, "使用重置卡未启用")
 		return
 	}
 	if count, ok := account.GetRateLimitResetCredits(); ok && count <= 0 {
-		writeError(c, http.StatusConflict, "this account has no active reset credits available")
+		writeError(c, http.StatusConflict, "该账号没有可用的主动重置次数")
 		return
 	}
 	requestID, err := uuid.Parse(c.GetHeader("Idempotency-Key"))
 	if err != nil || requestID == uuid.Nil {
-		writeError(c, http.StatusBadRequest, "a valid Idempotency-Key UUID is required")
+		writeError(c, http.StatusBadRequest, "需要有效的 Idempotency-Key UUID")
 		return
 	}
 	consumeCtx, stop := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 30*time.Second)
@@ -514,17 +532,17 @@ func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
 	outcome, failure := h.consumeResetCreditLocked(consumeCtx, account, requestID.String(), fmt.Sprintf("key_usage:key_id=%d", row.ID))
 	if failure != nil {
 		log.Printf("[key-usage] reset failed: key_id=%d account_id=%d upstream_status=%d request_error_type=%T refresh_error_type=%T", row.ID, id, failure.Status, failure.RequestErr, failure.RefreshErr)
-		writeError(c, http.StatusBadGateway, "failed to use the reset card; try again later or contact an administrator")
+		writeError(c, http.StatusBadGateway, "使用重置卡失败，请稍后重试或联系管理员")
 		return
 	}
 	if outcome.InProgress {
-		writeError(c, http.StatusConflict, "a quota reset is already running for this workspace; try again later")
+		writeError(c, http.StatusConflict, "该工作区正在执行额度重置，请稍后重试")
 		return
 	}
 	if outcome.AlreadyHandled {
-		writeError(c, http.StatusConflict, "this workspace cannot accept a repeated submission right now; try again later")
+		writeError(c, http.StatusConflict, "该工作区暂时不能重复提交，请稍后重试")
 		return
 	}
 	refreshed := waitUsageRefreshAfterReset(outcome.UsageRefreshed)
-	c.JSON(http.StatusOK, gin.H{"message": "quota reset", "usage_refreshed": refreshed, "remaining": outcome.Remaining, "windows_reset": outcome.WindowsReset})
+	c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, "已重置额度"), "usage_refreshed": refreshed, "remaining": outcome.Remaining, "windows_reset": outcome.WindowsReset})
 }

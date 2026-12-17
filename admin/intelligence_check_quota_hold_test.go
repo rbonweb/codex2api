@@ -2,21 +2,9 @@ package admin
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"fmt"
-	"io"
-	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -25,27 +13,7 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
 	ic "github.com/codex2api/internal/intelligencecheck"
-	"github.com/codex2api/proxy"
 )
-
-const intelligenceHoldChildEnv = "CODEX_INTELLIGENCE_HOLD_LOCAL_TLS"
-
-// runIntelligenceHoldInChild re-runs the calling test in a child process and
-// reports true in the parent. The native Codex target is fixed to chatgpt.com,
-// so the fixture trusts a local certificate; keeping that in a child process
-// stops the extra TLS roots from affecting other tests.
-func runIntelligenceHoldInChild(t *testing.T) bool {
-	t.Helper()
-	if os.Getenv(intelligenceHoldChildEnv) == "1" {
-		return false
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1", "-test.timeout=60s")
-	cmd.Env = append(os.Environ(), intelligenceHoldChildEnv+"=1", "GODEBUG="+os.Getenv("GODEBUG")+",x509usefallbackroots=1")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("local TLS fixture: %v\n%s", err, output)
-	}
-	return true
-}
 
 type intelligenceHoldFixture struct {
 	t        *testing.T
@@ -65,35 +33,7 @@ func newIntelligenceHoldFixture(t *testing.T) *intelligenceHoldFixture {
 	f := &intelligenceHoldFixture{t: t, db: newTestAdminDB(t)}
 	f.id = insertTestAccount(t, f.db)
 	f.status.Store(http.StatusOK)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certificate := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "chatgpt.com", Organization: []string{"local test"}}, DNSNames: []string{"chatgpt.com"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(root)
-	x509.SetFallbackRoots(roots)
-	t.Setenv("CODEX_TRANSPORT_MODE", "standard")
-	previous := proxy.CurrentRuntimeSettings()
-	t.Cleanup(func() { proxy.ApplyRuntimeSettings(previous) })
-	runtime := previous
-	runtime.CodexRequestCompression = false
-	runtime.CodexTelemetryEnabled = false
-	runtime.CodexForceWebsocket = false
-	proxy.ApplyRuntimeSettings(runtime)
-
-	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.requests.Add(1)
 		if status := int(f.status.Load()); status != http.StatusOK {
 			w.Header().Set("Content-Type", "application/json")
@@ -104,38 +44,9 @@ func newIntelligenceHoldFixture(t *testing.T) *intelligenceHoldFixture {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintf(w, "data: %s\n\n", intelligenceSuccess)
 	}))
-	upstream.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
-	upstream.StartTLS()
 	t.Cleanup(upstream.Close)
-	// The account's bound proxy tunnels chatgpt.com:443 to the local server.
-	boundProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect || r.Host != "chatgpt.com:443" {
-			t.Errorf("unexpected proxy target: %s %s", r.Method, r.Host)
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		target, err := net.Dial("tcp", upstream.Listener.Addr().String())
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer target.Close()
-		downstream, _, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer downstream.Close()
-		io.WriteString(downstream, "HTTP/1.1 200 Connection Established\r\n\r\n")
-		go io.Copy(target, downstream)
-		io.Copy(downstream, target)
-	}))
-	t.Cleanup(boundProxy.Close)
 	ctx := context.Background()
-	if err := f.db.UpdateCredentials(ctx, f.id, map[string]interface{}{"access_token": "local-fixture-only", "models": []string{"gpt-5.4"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.UpdateAccountProxyURL(ctx, f.id, boundProxy.URL); err != nil {
+	if err := f.db.UpdateCredentials(ctx, f.id, map[string]interface{}{"upstream_type": auth.UpstreamOpenAIResponses, "base_url": upstream.URL, "api_key": "fixture-key", "models": []string{"gpt-5.4"}}); err != nil {
 		t.Fatal(err)
 	}
 	f.store = auth.NewStore(f.db, nil, nil)
@@ -189,9 +100,6 @@ func (f *intelligenceHoldFixture) state() database.IntelligenceCheckAccount {
 
 // Automatic checks leave a rate-limited account alone and resume once it recovers.
 func TestIntelligenceRunnerWaitsForRateLimitedAccount(t *testing.T) {
-	if runIntelligenceHoldInChild(t) {
-		return
-	}
 	f := newIntelligenceHoldFixture(t)
 	f.store.MarkCooldown(f.account, time.Hour, "usage_limit")
 	for i := 0; i < 3; i++ {
@@ -220,9 +128,6 @@ func TestIntelligenceRunnerWaitsForRateLimitedAccount(t *testing.T) {
 
 // A check queued before the limit was known is withdrawn instead of sent.
 func TestIntelligenceRunnerDoesNotSendQueuedCheckToRateLimitedAccount(t *testing.T) {
-	if runIntelligenceHoldInChild(t) {
-		return
-	}
 	f := newIntelligenceHoldFixture(t)
 	ctx := context.Background()
 	if n, err := f.db.EnqueueDueIntelligenceChecks(ctx, time.Now(), 1); err != nil || n != 1 {
@@ -234,7 +139,7 @@ func TestIntelligenceRunnerDoesNotSendQueuedCheckToRateLimitedAccount(t *testing
 	}
 	f.h.WaitIntelligenceChecks()
 	runs := f.runs()
-	if len(runs) != 1 || runs[0].Status != "interrupted" || !strings.Contains(runs[0].Error, "was skipped") || f.requests.Load() != 0 {
+	if len(runs) != 1 || runs[0].Status != "interrupted" || !strings.Contains(runs[0].Error, "已跳过") || f.requests.Load() != 0 {
 		t.Fatalf("queued check was not withdrawn: runs=%+v requests=%d", runs, f.requests.Load())
 	}
 	// Later passes wait rather than queue again.
@@ -247,9 +152,6 @@ func TestIntelligenceRunnerDoesNotSendQueuedCheckToRateLimitedAccount(t *testing
 // A probe that is itself rejected for quota is neutral, and is not repeated
 // until the quota recovers.
 func TestIntelligenceRunnerTreatsQuotaRejectionAsNeutral(t *testing.T) {
-	if runIntelligenceHoldInChild(t) {
-		return
-	}
 	f := newIntelligenceHoldFixture(t)
 	f.status.Store(http.StatusTooManyRequests)
 	f.tick()
@@ -257,7 +159,7 @@ func TestIntelligenceRunnerTreatsQuotaRejectionAsNeutral(t *testing.T) {
 	if len(runs) != 1 || runs[0].Status != "interrupted" || f.requests.Load() != 1 {
 		t.Fatalf("quota rejection misclassified: runs=%+v requests=%d", runs, f.requests.Load())
 	}
-	if !strings.Contains(runs[0].Error, "is not counted") || !strings.Contains(runs[0].Error, "429") {
+	if !strings.Contains(runs[0].Error, "不计入结果") || !strings.Contains(runs[0].Error, "429") {
 		t.Fatalf("upstream detail lost: %q", runs[0].Error)
 	}
 	if state := f.state(); state.Status != "interrupted" || state.DegradeStreak != 0 || state.RecoverStreak != 0 {
@@ -273,9 +175,6 @@ func TestIntelligenceRunnerTreatsQuotaRejectionAsNeutral(t *testing.T) {
 
 // Failures unrelated to quota keep their meaning.
 func TestIntelligenceRunnerKeepsOtherUpstreamErrors(t *testing.T) {
-	if runIntelligenceHoldInChild(t) {
-		return
-	}
 	f := newIntelligenceHoldFixture(t)
 	f.status.Store(http.StatusInternalServerError)
 	f.tick()
@@ -287,9 +186,6 @@ func TestIntelligenceRunnerKeepsOtherUpstreamErrors(t *testing.T) {
 
 // An explicit manual check is still sent to a rate-limited account.
 func TestIntelligenceRunnerSendsManualCheckToRateLimitedAccount(t *testing.T) {
-	if runIntelligenceHoldInChild(t) {
-		return
-	}
 	f := newIntelligenceHoldFixture(t)
 	ctx := context.Background()
 	f.store.MarkCooldown(f.account, time.Hour, "usage_limit")

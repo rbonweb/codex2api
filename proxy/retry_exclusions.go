@@ -549,10 +549,10 @@ func selectionFilterWithContext(ctx context.Context, filter auth.AccountFilter) 
 }
 
 // Only skip the capacity wait when every account in this key's scope has a
-// static Codex text-model mismatch. An authorized but busy account may still
-// wake the queue.
+// static Codex text-model mismatch. A relay might map the requested name, and
+// an authorized but busy account may still wake the queue.
 func (h *Handler) codexPlanExcludesPool(apiKeyID int64, opts auth.SelectionOptions) bool {
-	if !h.store.HasCodexPlanModelRules() || opts.Model == "" || isImageModelInfo(ModelInfo{ID: opts.Model}) {
+	if !h.store.HasCodexPlanModelRules() || opts.Model == "" || (opts.Provider != "" && opts.Provider != database.UpstreamChannelCodex) || isImageModelInfo(ModelInfo{ID: opts.Model}) {
 		return false
 	}
 	excluded := false
@@ -560,7 +560,7 @@ func (h *Handler) codexPlanExcludesPool(apiKeyID int64, opts auth.SelectionOptio
 		if account == nil || !account.AllowsAPIKey(apiKeyID) || !h.store.APIKeyAllowsAccount(apiKeyID, account) {
 			continue
 		}
-		if account.SupportsCodexModel(opts.Model) {
+		if account.IsRelayStyle() || account.SupportsCodexModel(opts.Model) {
 			return false
 		}
 		excluded = true
@@ -606,6 +606,9 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 		}
 		if ctx.Err() != nil {
 			return nil, "", auth.SessionAffinityGuard{}, ctx.Err()
+		}
+		if h.codexPlanExcludesPool(apiKeyID, opts) {
+			return nil, "", auth.SessionAffinityGuard{}, nil
 		}
 		if h.codexPlanExcludesPool(apiKeyID, opts) {
 			return nil, "", auth.SessionAffinityGuard{}, nil

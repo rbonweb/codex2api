@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/proxy"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
@@ -31,7 +32,7 @@ func (h *Handler) RegisterExternalImageRoutes(r *gin.Engine, imageProxy *proxy.H
 	h.imageProxy = imageProxy
 	v1 := r.Group("/v1")
 	v1.Use(imageProxy.APIKeyAuthMiddleware())
-	v1.POST("/images/jobs", h.CreateExternalImageJob)
+	v1.POST("/images/jobs", imageProxy.RecordModelRequest, h.CreateExternalImageJob)
 	v1.GET("/images/jobs/:id", h.GetExternalImageJob)
 	v1.POST("/images/jobs/result", h.GetExternalImageJobResults)
 	v1.POST("/images/jobs/results", h.GetExternalImageJobResults)
@@ -484,7 +485,7 @@ func writeExternalImageError(c *gin.Context, status int, message string) {
 	}
 	c.JSON(status, gin.H{
 		"error": gin.H{
-			"message": security.SanitizeInput(message),
+			"message": i18n.ForRequest(c.Request, security.SanitizeInput(message)),
 			"type":    "invalid_request_error",
 		},
 	})

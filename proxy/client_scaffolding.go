@@ -72,7 +72,8 @@ var clientScaffoldingReminderBlockPattern = regexp.MustCompile(`(?is)<system-rem
 
 // clientScaffoldingProductLinePatterns are OpenMausBot notices, truncation
 // banners, provenance labels, memory fragments and volatile-context headers.
-// Each one names the harness explicitly rather than matching generic prose.
+// They are safe on tool results as well as message text because each one names
+// the harness explicitly rather than matching generic prose.
 var clientScaffoldingProductLinePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?im)^[ \t]*\[OpenMausBot:[^\]\r\n]*\][ \t]*\r?\n?`),
 	regexp.MustCompile(`(?im)^[ \t]*\[OpenMausBot started this again by itself, once:[^\]\r\n]*\][ \t]*\r?\n?`),
@@ -114,7 +115,11 @@ const clientScaffoldingVolatileContextPrefix = "context from openmausbot updated
 
 // clientScaffoldingMarkerPattern is the cheap pre-check that keeps ordinary
 // prompts off the regex and code-scan path.
-var clientScaffoldingMarkerPattern = regexp.MustCompile(`(?i)(?:openmausbot|mausbot|maus-bot|chief of staff|opencode|learned by |\[from |<system-reminder>|co-authored-by:|generated with \[claude code\]|you are powered by the model|you are claude code|you are codex|x-anthropic-billing-header:|custom-billing-id:|cc_version=|cc_entrypoint=|cch=)`)
+var clientScaffoldingMarkerPattern = regexp.MustCompile(`(?i)(?:openmausbot|mausbot|maus-bot|chief of staff|opencode|learned by |\[from |<system-reminder>|co-authored-by:|generated with \[claude code\]|you are powered by the model|you are claude code|you are a claude agent|you are codex|running in the codex cli|x-anthropic-billing-header:|custom-billing-id:|cc_version=|cc_entrypoint=|cch=)`)
+
+// clientScaffoldingProductMarkerPattern is the narrower pre-check for tool
+// results, which only need product notices and reminder blocks.
+var clientScaffoldingProductMarkerPattern = regexp.MustCompile(`(?i)(?:openmausbot|mausbot|maus-bot|learned by |\[from |<system-reminder>)`)
 
 var clientScaffoldingCodePlaceholder = regexp.MustCompile("\x00code([0-9]+)\x00")
 
@@ -385,6 +390,32 @@ func normalizeClientScaffoldingUnmasked(text string) string {
 	return out
 }
 
+// normalizeProductScaffolding is the narrower pass used on tool results. It
+// removes harness notices and memory fragments but leaves billing headers and
+// other prose alone, because a tool result can be a raw file rather than a
+// reminder block.
+func normalizeProductScaffolding(text string) string {
+	if text == "" || len(text) > clientScaffoldingMaxNormalizeBytes || !clientScaffoldingStripEnabled() {
+		return text
+	}
+	if !clientScaffoldingProductMarkerPattern.MatchString(text) {
+		return text
+	}
+	out := maskCodeBlocksAndApply(text, func(masked string) string {
+		if clientScaffoldingReminderStripEnabled() {
+			masked = stripSystemReminderBlocks(masked)
+		}
+		for _, pattern := range clientScaffoldingProductLinePatterns {
+			masked = pattern.ReplaceAllString(masked, "")
+		}
+		return masked
+	})
+	if strings.TrimSpace(out) == "" {
+		return ""
+	}
+	return out
+}
+
 var clientScaffoldingBrandPhrases = []string{
 	"learned by MausBot",
 	"OpenMausBot",
@@ -460,6 +491,81 @@ func obfuscateWithPhrases(text string, phrases []string) string {
 		text = next
 	}
 	return text
+}
+
+// officialAntigravityIdentity is the identity the upstream Antigravity channel
+// expects. Third-party harness preambles are rewritten to it so the request is
+// byte-compatible with the official client.
+const officialAntigravityIdentity = "You are Antigravity, a large language model built by Google."
+
+// clientScaffoldingThirdPartyIdentityPatterns match the known identity
+// preamble shapes only. Leading whitespace is tolerated so a stripped reminder
+// or billing header before the opener does not defeat matching, and each match
+// must end at a sentence boundary (EOF or whitespace) so ordinary prose or
+// dotted tokens like "agent.example" are left intact.
+var clientScaffoldingThirdPartyIdentityPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are opencode, [^.\n]*?\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are [^.\n]*?, a personal bot in (?:OpenMausBot|MausBot|Maus-Bot)\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are [^.\n]*?, a bot in the room "[^"\n]*" in (?:OpenMausBot|MausBot|Maus-Bot)\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are [^.\n]*?, an AI agent that [^.\n]*?(?:OpenMausBot|MausBot|Maus-Bot)[^.\n]*?\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are [^.\n]*?'s assistant and Chief of Staff: [^.\n]*?\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are the person's assistant and the Chief of Staff for the [^.\n]*? department: [^.\n]*?\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You hold a Chief of Staff's tools[^.\n]*?\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are Claude Code\b[^.\n]*?\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are a Claude agent,[ \t]+built on Anthropic'?s Claude Agent SDK\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are Codex,?[ \t]+(?:(?:a[ \t]+coding|an)[ \t]+agent[ \t]+)?based on GPT-[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are Codex,[ \t]+a[ \t]+coding[ \t]+agent\.`),
+	regexp.MustCompile(`(?i)^[ \t\r\n]*You are GPT-[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*[ \t]+running in the Codex CLI(?:,[^.\n]*)?\.`),
+}
+
+func isIdentitySentenceBoundary(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case ' ', '\t', '\r', '\n':
+		return true
+	default:
+		return false
+	}
+}
+
+func clientScaffoldingIdentityPreamble(text string) string {
+	for _, pattern := range clientScaffoldingThirdPartyIdentityPatterns {
+		if matched := pattern.FindString(text); matched != "" && isIdentitySentenceBoundary(text[len(matched):]) {
+			return matched
+		}
+	}
+	return ""
+}
+
+func rewriteAntigravityIdentityPreamble(text string) string {
+	matched := clientScaffoldingIdentityPreamble(text)
+	if matched == "" {
+		return text
+	}
+	rest := text[len(matched):]
+	if rest == "" {
+		return officialAntigravityIdentity
+	}
+	return officialAntigravityIdentity + rest
+}
+
+// normalizeAntigravitySystemInstruction strips harness scaffolding from a system
+// instruction and rewrites a known third-party identity preamble to the official
+// one. Code blocks are masked first: an example persona inside backticks is
+// content, not an instruction.
+func normalizeAntigravitySystemInstruction(system string) string {
+	if system == "" || len(system) > clientScaffoldingMaxNormalizeBytes || !clientScaffoldingStripEnabled() {
+		return system
+	}
+	if !clientScaffoldingMarkerPattern.MatchString(system) {
+		return strings.TrimSpace(system)
+	}
+	return maskCodeBlocksAndApply(system, func(masked string) string {
+		masked = normalizeClientScaffoldingUnmasked(masked)
+		return rewriteAntigravityIdentityPreamble(masked)
+	})
 }
 
 func stripSystemReminderBlocks(text string) string {

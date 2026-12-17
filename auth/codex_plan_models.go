@@ -84,7 +84,7 @@ func (a *Account) effectiveCodexModelsLocked() []string {
 		return a.Models
 	}
 	models := a.codexPlanModels.rules()[lowerTrimPlan(a.PlanType)]
-	if len(models) == 0 {
+	if len(models) == 0 || a.isRelayStyleLocked() {
 		return nil
 	}
 	return models

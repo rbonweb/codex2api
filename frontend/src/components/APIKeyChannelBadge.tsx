@@ -6,6 +6,11 @@ import { Badge } from './ui/badge'
 
 const CHANNEL_NAMES: Record<string, string> = {
   codex: 'Codex',
+  grok: 'Grok',
+  antigravity: 'Antigravity',
+  claude: 'Claude',
+  kiro: 'Kiro',
+  opencode: 'OpenCode',
 }
 
 export default function APIKeyChannelBadge({ channel }: { channel?: UpstreamChannel }) {

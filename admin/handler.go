@@ -31,6 +31,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/codex2api/internal/i18n"
 	"golang.org/x/net/idna"
 
 	"github.com/codex2api/auth"
@@ -47,8 +48,8 @@ import (
 
 // Handler 管理后台 API 处理器
 type Handler struct {
-	reauth                    scopedReauthStore
 	readCodexAccountModelList func(context.Context, *auth.Account) ([]string, error)
+	reauth                    scopedReauthStore
 	reauthExchange            scopedCodeExchange
 	accountImportFolders      accountImportFolderStore
 	intelligenceDeviceConfig  *proxy.DeviceProfileConfig
@@ -70,6 +71,8 @@ type Handler struct {
 	systemUpdateOnce          sync.Once
 	refreshAccount            func(context.Context, int64) error
 	probeUsage                func(context.Context, *auth.Account) error
+
+	promptTraceExporter *promptTraceExporter
 
 	codexUsageRefreshRunning atomic.Bool
 
@@ -131,7 +134,10 @@ type Handler struct {
 	chartCacheMu   sync.RWMutex
 	chartCacheData map[string]*chartCacheEntry
 
-	// 账号请求统计缓存,按渠道分键(各渠道各自刷新互不牵连;旧全量路径
+	// Serialize the DB-to-runtime reload shared by OpenCode edits and catalog syncs.
+	openCodeRuntimeReloadMu sync.Mutex
+
+	// 账号请求统计缓存,按渠道分键(codex/grok 各自刷新互不牵连;旧全量路径
 	// 用 "all" 键)。分页路径 stale-while-revalidate,TTL 见 requestCountCacheTTL。
 	reqCountMu         sync.RWMutex
 	reqCountCache      map[string]*requestCountCacheEntry
@@ -272,7 +278,8 @@ type chartCacheEntry struct {
 }
 
 const (
-	adminUsageStatsCacheNamespace = "admin:usage-stats"
+	// v2 增加 today_input_tokens，避免复用旧缓存把缺失字段当作零输入。
+	adminUsageStatsCacheNamespace = "admin:usage-stats:v2"
 	adminChartCacheNamespace      = "admin:chart-data"
 	// v2:响应结构新增 reconciliation 字段,升版命名空间让 Redis 里
 	// 部署前写入的旧条目失效,避免零值对账在滚动窗口内展示。
@@ -1030,6 +1037,16 @@ func parseUsageChannel(c *gin.Context) string {
 	switch strings.ToLower(strings.TrimSpace(c.Query("channel"))) {
 	case database.UpstreamChannelCodex:
 		return database.UpstreamChannelCodex
+	case database.UpstreamChannelGrok:
+		return database.UpstreamChannelGrok
+	case database.UpstreamChannelAntigravity:
+		return database.UpstreamChannelAntigravity
+	case database.UpstreamChannelClaude:
+		return database.UpstreamChannelClaude
+	case database.UpstreamChannelKiro:
+		return database.UpstreamChannelKiro
+	case database.UpstreamChannelOpenCode:
+		return database.UpstreamChannelOpenCode
 	}
 	return ""
 }
@@ -1160,6 +1177,57 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/accounts/codex/batch-models", h.BatchCodexModels)
 	api.POST("/accounts/codex/agent-identity", h.ImportCodexAgentIdentity)
 	api.POST("/accounts/codex/agent-identity/import", h.BatchImportCodexAgentIdentity)
+	api.POST("/accounts/openai-responses", h.AddOpenAIResponsesAccount)
+	api.POST("/accounts/openai-responses/models", h.FetchOpenAIResponsesModels)
+	api.PATCH("/accounts/:id/openai-responses", h.UpdateOpenAIResponsesAccount)
+	api.GET("/accounts/:id/openai-responses/balance", h.GetOpenAIResponsesBalance)
+	api.GET("/accounts/:id/channel-monitor", h.GetChannelMonitorConfig)
+	api.PUT("/accounts/:id/channel-monitor", h.UpdateChannelMonitorConfig)
+	api.POST("/accounts/grok", h.AddGrokAccount)
+	api.POST("/accounts/grok/models", h.FetchGrokModels)
+	api.POST("/accounts/grok/batch-models", h.BatchUpdateGrokModels)
+	api.GET("/accounts/grok/export", h.ExportGrokAccounts)
+	api.POST("/accounts/grok/oauth/device/start", h.StartGrokDeviceAuth)
+	api.POST("/accounts/grok/oauth/device/poll", h.PollGrokDeviceAuth)
+	api.POST("/accounts/grok/sso/import", h.ImportGrokSSO)
+	api.POST("/accounts/grok/refresh/import", h.ImportGrokRefreshTokens)
+	api.POST("/accounts/grok/import", h.BatchImportGrokAccounts)
+	api.POST("/accounts/grok/oauth/auth-url", h.GenerateGrokAuthURL)        // 兼容旧客户端
+	api.POST("/accounts/grok/oauth/exchange-code", h.ExchangeGrokOAuthCode) // 兼容旧客户端
+	api.POST("/accounts/claude/oauth/auth-url", h.GenerateClaudeAuthURL)
+	api.POST("/accounts/claude/oauth/exchange-code", h.ExchangeClaudeOAuthCode)
+	api.POST("/accounts/claude/oauth/exchange-session-key", h.ExchangeClaudeSessionKey)
+	api.POST("/accounts/claude/import", h.ImportClaudeToken)
+	api.POST("/accounts/claude/import-setup-tokens", h.ImportClaudeSetupTokens) // 兼容旧名:同时接受 oat01/ort01
+	api.POST("/accounts/claude/import-tokens", h.ImportClaudeSetupTokens)
+	api.GET("/accounts/claude/export", h.ExportClaudeAccounts)
+	api.POST("/accounts/:id/claude/models", h.RefreshClaudeModels)
+	api.POST("/accounts/claude/models/refresh", h.RefreshAllClaudeModels)
+	h.registerKiroRoutes(api)
+	h.registerOpenCodeRoutes(api)
+	api.POST("/accounts/antigravity", h.AddAntigravityAccount)
+	api.POST("/accounts/antigravity/models", h.FetchAntigravityModels)
+	api.POST("/accounts/antigravity/batch-models", h.BatchUpdateAntigravityModels)
+	api.GET("/accounts/antigravity/export", h.ExportAntigravityAccounts)
+	api.POST("/accounts/antigravity/import", h.BatchImportAntigravityAccounts)
+	api.POST("/accounts/antigravity/refresh", h.BatchRefreshAntigravityAccounts)
+	// 运维止血：清除配额事实并递增 quota_epoch（Spec §8.2），与批量刷新同为账号级入口。
+	api.POST("/accounts/antigravity/quota/clear", h.ClearAntigravityQuotaHandler)
+	api.POST("/accounts/antigravity/oauth/start", h.StartAntigravityOAuth)
+	api.GET("/accounts/antigravity/oauth/status", h.GetAntigravityOAuthStatus)
+	api.POST("/accounts/antigravity/oauth/complete", h.CompleteAntigravityOAuth)
+	api.DELETE("/accounts/antigravity/oauth/:session_id", h.CancelAntigravityOAuth)
+	api.PATCH("/accounts/:id/antigravity", h.UpdateAntigravityAccount)
+	api.POST("/accounts/:id/antigravity/refresh", h.RefreshAntigravityAccount)
+	api.POST("/accounts/:id/antigravity/quota", h.RefreshAntigravityQuota)
+	api.GET("/accounts/:id/antigravity/state", h.GetAntigravityAccountState)
+	api.POST("/accounts/:id/antigravity/sync", h.SyncAntigravityAccountState)
+	api.POST("/accounts/:id/antigravity/capabilities/probe", h.ProbeAntigravityAccountCapabilities)
+	api.PATCH("/accounts/:id/grok", h.UpdateGrokAccount)
+	api.GET("/accounts/:id/grok/state", h.GetGrokAccountState)
+	api.POST("/accounts/:id/grok/sync", h.SyncGrokAccountState)
+	api.POST("/accounts/:id/grok/capabilities/probe", h.ProbeGrokAccountCapabilities)
+	api.GET("/accounts/:id/grok/auth-json", h.GetGrokAccountAuthJSON)
 	api.POST("/accounts/:id/oauth/exchange-code", h.UpdateOAuthAccountCode)
 	api.POST("/accounts/import", h.ImportAccounts)
 	api.POST(accountImportFolderRoute, h.importAccountFolder)
@@ -1201,6 +1269,9 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/modeltrace/bank", h.GetModelTraceBank)
 	api.POST("/modeltrace/bank/update", h.UpdateModelTraceBank)
 	api.DELETE("/modeltrace/bank", h.ResetModelTraceBank)
+	api.GET("/ip-geo", h.GetIPGeoDatabase)
+	api.POST("/ip-geo/update", h.UpdateIPGeoDatabase)
+	api.DELETE("/ip-geo", h.DeleteIPGeoDatabase)
 	api.GET("/accounts/:id/quality-test/options", h.QualityTestOptions)
 	api.POST("/accounts/:id/quality-test", h.CreateQualityTestJob)
 	h.registerIntelligenceCheckRoutes(api)
@@ -1272,9 +1343,25 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.PUT("/settings/invite-guide", h.UpdateInviteGuideSettings)
 	api.GET("/settings/visible-channels", h.GetVisibleChannelsSettings)
 	api.PUT("/settings/visible-channels", h.UpdateVisibleChannelsSettings)
+	api.GET("/settings/channel-tests", h.GetChannelTestSettings)
+	api.PUT("/settings/channel-tests", h.UpdateChannelTestSettings)
+	api.GET("/settings/antigravity", h.GetAntigravitySettings)
+	api.PUT("/settings/antigravity", h.UpdateAntigravitySettings)
+	api.GET("/settings/kiro", h.GetKiroSettings)
+	api.PUT("/settings/kiro", h.UpdateKiroSettings)
 	api.POST("/settings/background-upload", h.UploadBackgroundAsset)
 	api.POST("/settings/image-storage/test", h.TestImageStorageConnection)
 	api.GET("/prompt-filter/logs", h.ListPromptFilterLogs)
+	api.GET("/prompt-filter/requests", h.ListPromptRequests)
+	api.GET("/prompt-filter/request-conversations", h.ListPromptRequestConversations)
+	api.GET("/prompt-filter/request-conversations/:id", h.ListPromptRequestRounds)
+	api.GET("/prompt-filter/request-conversations/:id/tasks", h.ListPromptRequestTasks)
+	api.GET("/prompt-filter/request-tasks/:id", h.GetPromptRequestTask)
+	api.PUT("/prompt-filter/requests/retention", h.UpdatePromptRequestRetention)
+	api.GET("/prompt-filter/requests/key-exclusions", h.GetPromptRequestKeyExclusions)
+	api.PUT("/prompt-filter/requests/key-exclusions", h.UpdatePromptRequestKeyExclusions)
+	api.GET("/prompt-filter/requests/:id", h.GetPromptRequest)
+	api.GET("/prompt-filter/requests/:id/images/:image", h.GetPromptRequestImage)
 	api.GET("/prompt-filter/logs/match", h.MatchPromptFilterLog)
 	api.DELETE("/prompt-filter/logs", h.ClearPromptFilterLogs)
 	api.GET("/prompt-filter/retention", h.GetPromptLogRetention)
@@ -1384,7 +1471,7 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 			// fail-closed：拒绝并提示用户配置 ADMIN_SECRET
 			security.SecurityAuditLog("ADMIN_BLOCKED_NO_SECRET", fmt.Sprintf("path=%s ip=%s", c.Request.URL.Path, c.ClientIP()))
 			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "管理接口未初始化：ADMIN_SECRET 尚未配置。请在浏览器访问 /admin/ 完成首次初始化，或在 .env 中设置 ADMIN_SECRET 后重启。",
+				"error": i18n.ForRequest(c.Request, "管理接口未初始化：ADMIN_SECRET 尚未配置。请在浏览器访问 /admin/ 完成首次初始化，或在 .env 中设置 ADMIN_SECRET 后重启。"),
 				"code":  "bootstrap_required",
 			})
 			c.Abort()
@@ -1406,7 +1493,16 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 		if retry := h.adminAuthThrottle.retryAfter(clientIP, time.Now()); retry > 0 {
 			c.Header("Retry-After", strconv.Itoa(int((retry+time.Second-1)/time.Second)))
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-				"error": "认证失败次数过多，请稍后再试",
+				"error": i18n.ForRequest(c.Request, "认证失败次数过多，请稍后再试"),
+			})
+			return
+		}
+
+		// 未携带密钥不是一次猜测，不计入失败次数：未登录时每次加载管理页都会
+		// 无密钥探测 /api/admin/health，若计数，连续刷新几次登录页就会把本机 IP 锁死。
+		if strings.TrimSpace(adminKey) == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error": i18n.ForRequest(c.Request, "管理密钥无效或缺失"),
 			})
 			return
 		}
@@ -1431,13 +1527,13 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 			if blocked := h.adminAuthThrottle.recordFailure(clientIP, time.Now()); blocked > 0 {
 				c.Header("Retry-After", strconv.Itoa(int((blocked+time.Second-1)/time.Second)))
 				c.JSON(http.StatusTooManyRequests, gin.H{
-					"error": "认证失败次数过多，请稍后再试",
+					"error": i18n.ForRequest(c.Request, "认证失败次数过多，请稍后再试"),
 				})
 				c.Abort()
 				return
 			}
 			c.JSON(http.StatusUnauthorized, gin.H{
-				"error": "管理密钥无效或缺失",
+				"error": i18n.ForRequest(c.Request, "管理密钥无效或缺失"),
 			})
 			c.Abort()
 			return
@@ -1543,7 +1639,12 @@ func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*
 
 	var counts dashboardAccountCounts
 	channelCounts := map[string]dashboardAccountCounts{
-		database.UpstreamChannelCodex: {},
+		database.UpstreamChannelCodex:       {},
+		database.UpstreamChannelGrok:        {},
+		database.UpstreamChannelAntigravity: {},
+		database.UpstreamChannelClaude:      {},
+		database.UpstreamChannelKiro:        {},
+		database.UpstreamChannelOpenCode:    {},
 	}
 	counts.total = len(rows)
 	for _, row := range rows {
@@ -1553,6 +1654,18 @@ func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*
 		status := strings.ToLower(strings.TrimSpace(row.Status))
 		cooldownReason := strings.ToLower(strings.TrimSpace(row.CooldownReason))
 		channel := database.UpstreamChannelCodex
+		upstreamType := strings.TrimSpace(row.GetCredential("upstream_type"))
+		if strings.EqualFold(upstreamType, auth.UpstreamGrok) {
+			channel = database.UpstreamChannelGrok
+		} else if strings.EqualFold(upstreamType, auth.UpstreamAntigravity) {
+			channel = database.UpstreamChannelAntigravity
+		} else if strings.EqualFold(upstreamType, auth.UpstreamClaude) {
+			channel = database.UpstreamChannelClaude
+		} else if strings.EqualFold(upstreamType, auth.UpstreamKiro) {
+			channel = database.UpstreamChannelKiro
+		} else if strings.EqualFold(upstreamType, auth.UpstreamOpenCode) {
+			channel = database.UpstreamChannelOpenCode
+		}
 		usingCredits := false
 		acc := runtimeByID[row.ID]
 		if acc != nil {
@@ -1560,6 +1673,15 @@ func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*
 			cooldownReason = ""
 			// 积分顶替限流：状态仍报限流（窗口客观打满），但账号照常参与调度，按可用计。
 			usingCredits = acc.UsingCredits()
+			if acc.IsGrokAPI() {
+				channel = database.UpstreamChannelGrok
+			} else if acc.IsClaudeOAuth() {
+				channel = database.UpstreamChannelClaude
+			} else if acc.IsKiro() {
+				channel = database.UpstreamChannelKiro
+			} else if acc.IsOpenCode() {
+				channel = database.UpstreamChannelOpenCode
+			}
 		}
 		perChannel := channelCounts[channel]
 		perChannel.total++
@@ -1592,6 +1714,9 @@ func isDashboardAbnormalAccount(status string) bool {
 
 func isDashboardUnsampledAccount(row *database.AccountRow, acc *auth.Account) bool {
 	if acc != nil {
+		if acc.IsGrokAPI() || acc.IsOpenAIResponsesAPI() || acc.IsAntigravityAPI() || acc.IsKiro() {
+			return false
+		}
 		snapshot := acc.GetAccountListRuntimeSnapshot()
 		status := strings.ToLower(strings.TrimSpace(snapshot.Status))
 		if status == "unauthorized" || status == "error" {
@@ -1600,6 +1725,13 @@ func isDashboardUnsampledAccount(row *database.AccountRow, acc *auth.Account) bo
 		return !snapshot.UsagePercent5hValid && !snapshot.UsagePercent7dValid
 	}
 	if row == nil {
+		return false
+	}
+	upstreamType := strings.TrimSpace(row.GetCredential("upstream_type"))
+	if strings.EqualFold(upstreamType, auth.UpstreamGrok) ||
+		strings.EqualFold(upstreamType, auth.UpstreamOpenAIResponses) ||
+		strings.EqualFold(upstreamType, auth.UpstreamAntigravity) ||
+		strings.EqualFold(upstreamType, auth.UpstreamKiro) {
 		return false
 	}
 	status := strings.ToLower(strings.TrimSpace(row.Status))
@@ -1624,20 +1756,23 @@ func isDashboardRateLimitedAccount(status string, cooldownReason string) bool {
 // ==================== Accounts ====================
 
 type accountResponse struct {
-	CodexLastRefreshAt      string `json:"codex_last_refresh_at,omitempty"`
-	CodexRefreshError       string `json:"codex_refresh_error,omitempty"`
-	UpstreamRequestIDHeader string `json:"upstream_request_id_header"`
-	DetailLoaded            bool   `json:"detail_loaded,omitempty"`
-	ID                      int64  `json:"id"`
-	Name                    string `json:"name"`
-	Email                   string `json:"email"`
-	EmailDomain             string `json:"email_domain,omitempty"`
-	ChatGPTAccountID        string `json:"chatgpt_account_id,omitempty"`
-	TokenWorkspaceID        string `json:"token_workspace_id,omitempty"`
-	WorkspaceIDOverride     string `json:"workspace_id_override,omitempty"`
-	EffectiveWorkspaceID    string `json:"effective_workspace_id,omitempty"`
-	PlanType                string `json:"plan_type"`
-	SubscriptionExpiresAt   string `json:"subscription_expires_at,omitempty"`
+	CodexLastRefreshAt       string `json:"codex_last_refresh_at,omitempty"`
+	CodexRefreshError        string `json:"codex_refresh_error,omitempty"`
+	ClaudeLastRefreshAt      string `json:"claude_last_refresh_at,omitempty"`
+	ClaudeRefreshError       string `json:"claude_refresh_error,omitempty"`
+	ClaudeRefreshNextRetryAt string `json:"claude_refresh_next_retry_at,omitempty"`
+	UpstreamRequestIDHeader  string `json:"upstream_request_id_header"`
+	DetailLoaded             bool   `json:"detail_loaded,omitempty"`
+	ID                       int64  `json:"id"`
+	Name                     string `json:"name"`
+	Email                    string `json:"email"`
+	EmailDomain              string `json:"email_domain,omitempty"`
+	ChatGPTAccountID         string `json:"chatgpt_account_id,omitempty"`
+	TokenWorkspaceID         string `json:"token_workspace_id,omitempty"`
+	WorkspaceIDOverride      string `json:"workspace_id_override,omitempty"`
+	EffectiveWorkspaceID     string `json:"effective_workspace_id,omitempty"`
+	PlanType                 string `json:"plan_type"`
+	SubscriptionExpiresAt    string `json:"subscription_expires_at,omitempty"`
 	// Subscription 服务端计算的订阅状态对象（业务状态 + 同步状态）；不跟踪订阅的
 	// 套餐（api/无到期时间的 free）为空。
 	Subscription          *auth.SubscriptionStatusView `json:"subscription,omitempty"`
@@ -1649,104 +1784,150 @@ type accountResponse struct {
 	CreditSkipUsageWindow bool                         `json:"credit_skip_usage_window"`
 	// UsingCredits 是与 Status 并列的独立信号：用量窗口已打满但积分顶着，
 	// 状态仍是 active（可调度），前端据此在状态徽章旁并列一个「使用积分」徽章。
-	UsingCredits                  bool                       `json:"using_credits,omitempty"`
-	SkipWarmTier                  bool                       `json:"skip_warm_tier"`
-	AccountType                   string                     `json:"account_type,omitempty"`
-	AccessTokenType               string                     `json:"access_token_type,omitempty"`
-	AgentIdentity                 bool                       `json:"agent_identity,omitempty"`
-	AvatarURL                     string                     `json:"avatar_url,omitempty"`
-	VerifiedEmail                 bool                       `json:"verified_email,omitempty"`
-	ProjectID                     string                     `json:"project_id,omitempty"`
-	BaseURL                       string                     `json:"base_url,omitempty"`
-	Models                        []string                   `json:"models,omitempty"`
-	ModelsSource                  string                     `json:"models_source,omitempty"`
-	ModelMapping                  string                     `json:"model_mapping,omitempty"`
-	CodexPassthroughMode          string                     `json:"codex_passthrough_mode,omitempty"`
-	ResponsesUpstreamTransport    string                     `json:"responses_upstream_transport,omitempty"`
-	CodexFingerprintMode          string                     `json:"codex_fingerprint_mode,omitempty"`
-	Timezone                      string                     `json:"timezone,omitempty"`
-	AccountHref                   string                     `json:"account_href,omitempty"`
-	CustomHeaders                 map[string]string          `json:"custom_headers,omitempty"`
-	HealthTier                    string                     `json:"health_tier"`
-	SchedulerScore                float64                    `json:"scheduler_score"`
-	DispatchScore                 float64                    `json:"dispatch_score"`
-	ScoreBiasOverride             *int64                     `json:"score_bias_override"`
-	ScoreBiasEffective            int64                      `json:"score_bias_effective"`
-	BaseConcurrencyOverride       *int64                     `json:"base_concurrency_override"`
-	BaseConcurrencyEffective      int64                      `json:"base_concurrency_effective"`
-	ConcurrencyCap                int64                      `json:"dynamic_concurrency_limit"`
-	ProxyURL                      string                     `json:"proxy_url"`
-	CreatedAt                     string                     `json:"created_at"`
-	UpdatedAt                     string                     `json:"updated_at"`
-	CodexUsageUpdatedAt           string                     `json:"codex_usage_updated_at,omitempty"`
-	Codex5HUsageUpdatedAt         string                     `json:"codex_5h_usage_updated_at,omitempty"`
-	ActiveRequests                int64                      `json:"active_requests"`
-	OccupiedRequests              int64                      `json:"occupied_requests"`
-	SessionSlotBufferEnabled      bool                       `json:"session_slot_buffer_enabled"`
-	TotalRequests                 int64                      `json:"total_requests"`
-	LastUsedAt                    string                     `json:"last_used_at"`
-	SuccessRequests               int64                      `json:"success_requests"`
-	ErrorRequests                 int64                      `json:"error_requests"`
-	RetryErrorRequests            int64                      `json:"retry_error_requests"`
-	RateLimitAttempts             int64                      `json:"rate_limit_attempts"`
-	ErrorStatusCounts             map[string]int64           `json:"error_status_counts,omitempty"`
-	SuccessModelCounts            map[string]int64           `json:"success_model_counts,omitempty"`
-	UsagePercent7d                *float64                   `json:"usage_percent_7d"`
-	UsagePercent5h                *float64                   `json:"usage_percent_5h"`
-	UsagePercentSpark             *float64                   `json:"usage_percent_spark"`
-	RateLimitResetCredits         *int                       `json:"rate_limit_reset_credits"`
-	DaybreakSupported             bool                       `json:"daybreak_supported"`
-	DaybreakModels                map[string][]string        `json:"daybreak_models,omitempty"`
-	DaybreakCheckedAt             int64                      `json:"daybreak_checked_at,omitempty"`
-	ApplicableResetCredits        *int                       `json:"applicable_reset_credits"`
-	CreditsValid                  bool                       `json:"credits_valid"`
-	CreditsBalance                *string                    `json:"credits_balance"`
-	CreditsHasCredits             *bool                      `json:"credits_has_credits"`
-	CreditsUnlimited              *bool                      `json:"credits_unlimited"`
-	CreditsOverageLimitReached    *bool                      `json:"credits_overage_limit_reached"`
-	CreditsSpendControlReached    *bool                      `json:"credits_spend_control_reached,omitempty"`
-	CreditsRateLimitReachedType   string                     `json:"credits_rate_limit_reached_type,omitempty"`
-	AutoPause5hThreshold          *float64                   `json:"auto_pause_5h_threshold"`
-	AutoPause7dThreshold          *float64                   `json:"auto_pause_7d_threshold"`
-	AutoPause5hDisabled           bool                       `json:"auto_pause_5h_disabled"`
-	AutoPause7dDisabled           bool                       `json:"auto_pause_7d_disabled"`
-	KeepConcurrencyOnDegrade      bool                       `json:"keep_concurrency_on_degrade"`
-	UsageLimitOverride            *bool                      `json:"ignore_usage_limit_status_override"`
-	UsageLimitEffective           bool                       `json:"ignore_usage_limit_status_effective"`
-	DispatchCountLimit            *int64                     `json:"dispatch_count_limit"`
-	DispatchCountUsed             int64                      `json:"dispatch_count_used,omitempty"`
-	DispatchCountResetAt          string                     `json:"dispatch_count_reset_at,omitempty"`
-	DispatchCountLimited          bool                       `json:"dispatch_count_limited,omitempty"`
-	SchedulerPriority             *int64                     `json:"scheduler_priority"`
-	Usage5hDetail                 *accountUsageWindow        `json:"usage_5h_detail,omitempty"`
-	Usage7dDetail                 *accountUsageWindow        `json:"usage_7d_detail,omitempty"`
-	Reset5hAt                     string                     `json:"reset_5h_at,omitempty"`
-	Reset7dAt                     string                     `json:"reset_7d_at,omitempty"`
-	ResetSparkAt                  string                     `json:"reset_spark_at,omitempty"`
-	Window7dKind                  string                     `json:"usage_window_7d_kind,omitempty"`    // "monthly"(team 月窗)/"weekly"/""；供前端标「30天」而非误标「7天」
-	Window7dSeconds               *int64                     `json:"usage_window_7d_seconds,omitempty"` // 长窗口真实周期秒数
-	Billed5h                      *float64                   `json:"billed_5h"`
-	Billed7d                      *float64                   `json:"billed_7d"`
-	ScoreBreakdown                schedulerBreakdownResponse `json:"scheduler_breakdown"`
-	LastUnauthorizedAt            string                     `json:"last_unauthorized_at,omitempty"`
-	LastRateLimitedAt             string                     `json:"last_rate_limited_at,omitempty"`
-	LastTimeoutAt                 string                     `json:"last_timeout_at,omitempty"`
-	LastServerErrorAt             string                     `json:"last_server_error_at,omitempty"`
-	CooldownReason                string                     `json:"cooldown_reason,omitempty"`
-	CooldownUntil                 string                     `json:"cooldown_until,omitempty"`
-	ModelCooldowns                []modelCooldownResponse    `json:"model_cooldowns,omitempty"`
-	ModelCooldownModeOverride     *string                    `json:"model_cooldown_mode_override"`
-	ModelCooldownSecondsOverride  *int                       `json:"model_cooldown_seconds_override"`
-	ModelCooldownBackoffOverride  *bool                      `json:"model_cooldown_backoff_override"`
-	ModelCooldownModeEffective    string                     `json:"model_cooldown_mode_effective"`
-	ModelCooldownSecondsEffective int                        `json:"model_cooldown_seconds_effective"`
-	ModelCooldownBackoffEffective bool                       `json:"model_cooldown_backoff_effective"`
-	Enabled                       bool                       `json:"enabled"`
-	Locked                        bool                       `json:"locked"`
-	AllowedAPIKeyIDs              []int64                    `json:"allowed_api_key_ids"`
-	Tags                          []string                   `json:"tags"`
-	GroupIDs                      []int64                    `json:"group_ids"`
-	Note                          string                     `json:"note"`
+	UsingCredits                  bool                        `json:"using_credits,omitempty"`
+	SkipWarmTier                  bool                        `json:"skip_warm_tier"`
+	AccountType                   string                      `json:"account_type,omitempty"`
+	AccessTokenType               string                      `json:"access_token_type,omitempty"`
+	OpenAIResponsesAPI            bool                        `json:"openai_responses_api,omitempty"`
+	GrokAPI                       bool                        `json:"grok_api,omitempty"`
+	AntigravityAPI                bool                        `json:"antigravity_api,omitempty"`
+	ClaudeAPI                     bool                        `json:"claude_api,omitempty"`
+	ClaudeAuthKind                string                      `json:"claude_auth_kind,omitempty"`
+	KiroAPI                       bool                        `json:"kiro_api,omitempty"`
+	KiroAuthKind                  string                      `json:"kiro_auth_kind,omitempty"`
+	KiroLoginSource               string                      `json:"kiro_login_source,omitempty"`
+	KiroUsage                     json.RawMessage             `json:"kiro_usage,omitempty"`
+	KiroPlan                      string                      `json:"kiro_plan,omitempty"`
+	OpenCodeAPI                   bool                        `json:"opencode_api,omitempty"`
+	OpenCodeMode                  string                      `json:"opencode_mode,omitempty"`
+	OpenCodeAnthropicBaseURL      string                      `json:"opencode_anthropic_base_url,omitempty"`
+	OpenCodeProtocolRules         []auth.OpenCodeProtocolRule `json:"opencode_protocol_rules,omitempty"`
+	OpenCodeCatalogModels         []string                    `json:"opencode_catalog_models,omitempty"`
+	OpenCodeUsage                 json.RawMessage             `json:"opencode_usage,omitempty"`
+	ClaudeBaseURL                 string                      `json:"claude_base_url,omitempty"`
+	AntigravityAuthKind           string                      `json:"antigravity_auth_kind,omitempty"`
+	AntigravityDeclaredModels     []string                    `json:"antigravity_declared_models,omitempty"`
+	AgentIdentity                 bool                        `json:"agent_identity,omitempty"`
+	GrokAuthKind                  string                      `json:"grok_auth_kind,omitempty"`
+	GrokPlan                      *auth.GrokPlan              `json:"grok_plan,omitempty"`
+	GrokPlanDisplay               *database.GrokPlanDisplay   `json:"grok_plan_display,omitempty"`
+	GrokModels                    *database.GrokModelSummary  `json:"grok_models,omitempty"`
+	GrokBilling                   json.RawMessage             `json:"grok_billing,omitempty"`
+	GrokRateLimit                 *auth.GrokRateLimitSnapshot `json:"grok_rate_limit,omitempty"`
+	GrokFreeQuota                 *auth.GrokFreeQuotaSnapshot `json:"grok_free_quota,omitempty"`
+	AvatarURL                     string                      `json:"avatar_url,omitempty"`
+	VerifiedEmail                 bool                        `json:"verified_email,omitempty"`
+	ProjectID                     string                      `json:"project_id,omitempty"`
+	AntigravityUserProjectID      string                      `json:"antigravity_user_project_id,omitempty"`
+	AntigravityQuota              json.RawMessage             `json:"antigravity_quota,omitempty"`
+	AntigravityPermissions        json.RawMessage             `json:"antigravity_permissions,omitempty"`
+	AntigravitySyncWarning        string                      `json:"antigravity_sync_warning,omitempty"`
+	BaseURL                       string                      `json:"base_url,omitempty"`
+	BalanceQueryURL               string                      `json:"balance_query_url,omitempty"`
+	Models                        []string                    `json:"models,omitempty"`
+	ModelsSource                  string                      `json:"models_source,omitempty"`
+	ModelMapping                  string                      `json:"model_mapping,omitempty"`
+	IgnoreDefaultTier             bool                        `json:"ignore_default_tier_downgrade,omitempty"`
+	ResponsesIdentityMode         string                      `json:"responses_identity_mode,omitempty"`
+	CodexClientMetadataMode       string                      `json:"codex_client_metadata_mode,omitempty"`
+	CodexPassthroughMode          string                      `json:"codex_passthrough_mode,omitempty"`
+	ResponsesUpstreamTransport    string                      `json:"responses_upstream_transport,omitempty"`
+	CodexFingerprintMode          string                      `json:"codex_fingerprint_mode,omitempty"`
+	ClaudeFingerprintMode         string                      `json:"claude_fingerprint_mode,omitempty"`
+	ClaudeUserAgent               string                      `json:"claude_user_agent,omitempty"`
+	ClaudeClientPlatform          string                      `json:"claude_client_platform,omitempty"`
+	ClaudeVersionPolicy           string                      `json:"claude_version_policy,omitempty"`
+	ClaudeClientVersion           string                      `json:"claude_client_version,omitempty"`
+	ClaudeClientPlatformOverride  string                      `json:"claude_client_platform_override,omitempty"`
+	ClaudeVersionPolicyOverride   string                      `json:"claude_version_policy_override,omitempty"`
+	ClaudeClientVersionOverride   string                      `json:"claude_client_version_override,omitempty"`
+	Timezone                      string                      `json:"timezone,omitempty"`
+	AccountHref                   string                      `json:"account_href,omitempty"`
+	CustomHeaders                 map[string]string           `json:"custom_headers,omitempty"`
+	HealthTier                    string                      `json:"health_tier"`
+	SchedulerScore                float64                     `json:"scheduler_score"`
+	DispatchScore                 float64                     `json:"dispatch_score"`
+	ScoreBiasOverride             *int64                      `json:"score_bias_override"`
+	ScoreBiasEffective            int64                       `json:"score_bias_effective"`
+	BaseConcurrencyOverride       *int64                      `json:"base_concurrency_override"`
+	BaseConcurrencyEffective      int64                       `json:"base_concurrency_effective"`
+	ConcurrencyCap                int64                       `json:"dynamic_concurrency_limit"`
+	ProxyURL                      string                      `json:"proxy_url"`
+	CreatedAt                     string                      `json:"created_at"`
+	UpdatedAt                     string                      `json:"updated_at"`
+	CodexUsageUpdatedAt           string                      `json:"codex_usage_updated_at,omitempty"`
+	Codex5HUsageUpdatedAt         string                      `json:"codex_5h_usage_updated_at,omitempty"`
+	ClaudeUsageProbeAt            string                      `json:"claude_usage_probe_at,omitempty"`
+	ClaudeUsageProbeError         string                      `json:"claude_usage_probe_error,omitempty"`
+	ClaudeUsageWindows            []auth.ClaudeUsageWindow    `json:"claude_usage_windows,omitempty"`
+	ClaudeUsageWindowsProbed      bool                        `json:"claude_usage_windows_probed,omitempty"` // 已跑过 OAuth usage 采样(前端据此只回填从未采样的旧行)
+	ActiveRequests                int64                       `json:"active_requests"`
+	OccupiedRequests              int64                       `json:"occupied_requests"`
+	SessionSlotBufferEnabled      bool                        `json:"session_slot_buffer_enabled"`
+	TotalRequests                 int64                       `json:"total_requests"`
+	LastUsedAt                    string                      `json:"last_used_at"`
+	SuccessRequests               int64                       `json:"success_requests"`
+	ErrorRequests                 int64                       `json:"error_requests"`
+	RetryErrorRequests            int64                       `json:"retry_error_requests"`
+	RateLimitAttempts             int64                       `json:"rate_limit_attempts"`
+	ErrorStatusCounts             map[string]int64            `json:"error_status_counts,omitempty"`
+	SuccessModelCounts            map[string]int64            `json:"success_model_counts,omitempty"`
+	UsagePercent7d                *float64                    `json:"usage_percent_7d"`
+	UsagePercent5h                *float64                    `json:"usage_percent_5h"`
+	UsagePercentSpark             *float64                    `json:"usage_percent_spark"`
+	RateLimitResetCredits         *int                        `json:"rate_limit_reset_credits"`
+	DaybreakSupported             bool                        `json:"daybreak_supported"`
+	DaybreakModels                map[string][]string         `json:"daybreak_models,omitempty"`
+	DaybreakCheckedAt             int64                       `json:"daybreak_checked_at,omitempty"`
+	ApplicableResetCredits        *int                        `json:"applicable_reset_credits"`
+	CreditsValid                  bool                        `json:"credits_valid"`
+	CreditsBalance                *string                     `json:"credits_balance"`
+	CreditsHasCredits             *bool                       `json:"credits_has_credits"`
+	CreditsUnlimited              *bool                       `json:"credits_unlimited"`
+	CreditsOverageLimitReached    *bool                       `json:"credits_overage_limit_reached"`
+	CreditsSpendControlReached    *bool                       `json:"credits_spend_control_reached,omitempty"`
+	CreditsRateLimitReachedType   string                      `json:"credits_rate_limit_reached_type,omitempty"`
+	AutoPause5hThreshold          *float64                    `json:"auto_pause_5h_threshold"`
+	AutoPause7dThreshold          *float64                    `json:"auto_pause_7d_threshold"`
+	AutoPause5hDisabled           bool                        `json:"auto_pause_5h_disabled"`
+	AutoPause7dDisabled           bool                        `json:"auto_pause_7d_disabled"`
+	KeepConcurrencyOnDegrade      bool                        `json:"keep_concurrency_on_degrade"`
+	UsageLimitOverride            *bool                       `json:"ignore_usage_limit_status_override"`
+	UsageLimitEffective           bool                        `json:"ignore_usage_limit_status_effective"`
+	DispatchCountLimit            *int64                      `json:"dispatch_count_limit"`
+	DispatchCountUsed             int64                       `json:"dispatch_count_used,omitempty"`
+	DispatchCountResetAt          string                      `json:"dispatch_count_reset_at,omitempty"`
+	DispatchCountLimited          bool                        `json:"dispatch_count_limited,omitempty"`
+	SchedulerPriority             *int64                      `json:"scheduler_priority"`
+	Usage5hDetail                 *accountUsageWindow         `json:"usage_5h_detail,omitempty"`
+	Usage7dDetail                 *accountUsageWindow         `json:"usage_7d_detail,omitempty"`
+	Reset5hAt                     string                      `json:"reset_5h_at,omitempty"`
+	Reset7dAt                     string                      `json:"reset_7d_at,omitempty"`
+	ResetSparkAt                  string                      `json:"reset_spark_at,omitempty"`
+	Window7dKind                  string                      `json:"usage_window_7d_kind,omitempty"`    // "monthly"(team 月窗)/"weekly"/""；供前端标「30天」而非误标「7天」
+	Window7dSeconds               *int64                      `json:"usage_window_7d_seconds,omitempty"` // 长窗口真实周期秒数
+	Billed5h                      *float64                    `json:"billed_5h"`
+	Billed7d                      *float64                    `json:"billed_7d"`
+	ScoreBreakdown                schedulerBreakdownResponse  `json:"scheduler_breakdown"`
+	LastUnauthorizedAt            string                      `json:"last_unauthorized_at,omitempty"`
+	LastRateLimitedAt             string                      `json:"last_rate_limited_at,omitempty"`
+	LastTimeoutAt                 string                      `json:"last_timeout_at,omitempty"`
+	LastServerErrorAt             string                      `json:"last_server_error_at,omitempty"`
+	CooldownReason                string                      `json:"cooldown_reason,omitempty"`
+	CooldownUntil                 string                      `json:"cooldown_until,omitempty"`
+	ModelCooldowns                []modelCooldownResponse     `json:"model_cooldowns,omitempty"`
+	ModelCooldownModeOverride     *string                     `json:"model_cooldown_mode_override"`
+	ModelCooldownSecondsOverride  *int                        `json:"model_cooldown_seconds_override"`
+	ModelCooldownBackoffOverride  *bool                       `json:"model_cooldown_backoff_override"`
+	ModelCooldownModeEffective    string                      `json:"model_cooldown_mode_effective"`
+	ModelCooldownSecondsEffective int                         `json:"model_cooldown_seconds_effective"`
+	ModelCooldownBackoffEffective bool                        `json:"model_cooldown_backoff_effective"`
+	Enabled                       bool                        `json:"enabled"`
+	Locked                        bool                        `json:"locked"`
+	AllowedAPIKeyIDs              []int64                     `json:"allowed_api_key_ids"`
+	Tags                          []string                    `json:"tags"`
+	GroupIDs                      []int64                     `json:"group_ids"`
+	Note                          string                      `json:"note"`
 	// 图片配额信息
 	ImageQuotaRemaining *int   `json:"image_quota_remaining,omitempty"`
 	ImageQuotaTotal     *int   `json:"image_quota_total,omitempty"`
@@ -2392,14 +2573,14 @@ func (h *Handler) UpdateAccountCredit(c *gin.Context) {
 		// 而「发现限流了才去开开关」正是最常见的用法。
 		released := h.store.ReleaseUsageWindowCooldownForCredits(acc)
 		c.JSON(http.StatusOK, gin.H{
-			"message":                  "信用设置已更新",
+			"message":                  i18n.ForRequest(c.Request, "信用设置已更新"),
 			"credit_enabled":           acc.CreditEnabled,
 			"credit_skip_usage_window": acc.CreditSkipUsageWindow,
 			"using_credits":            acc.UsingCredits(),
 			"cooldown_released":        released,
 		})
 	} else {
-		c.JSON(http.StatusOK, gin.H{"message": "信用设置已更新"})
+		writeMessage(c, http.StatusOK, "信用设置已更新")
 	}
 }
 
@@ -3453,7 +3634,7 @@ func (h *Handler) AddAccount(c *gin.Context) {
 	h.scheduleInviteGuideProbes(ctx, newAccountIDs)
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":      msg,
+		"message":      i18n.ForRequest(c.Request, msg),
 		"success":      successCount,
 		"updated":      revivedCount,
 		"duplicate":    duplicateCount,
@@ -3753,7 +3934,7 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":      msg,
+		"message":      i18n.ForRequest(c.Request, msg),
 		"success":      successCount,
 		"updated":      updatedCount,
 		"duplicate":    duplicateCount,
@@ -3878,13 +4059,524 @@ func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, token
 	})
 }
 
+type addOpenAIResponsesAccountReq struct {
+	Name                       string            `json:"name"`
+	BaseURL                    string            `json:"base_url"`
+	APIKey                     string            `json:"api_key"`
+	BalanceQueryURL            string            `json:"balance_query_url"`
+	Models                     []string          `json:"models"`
+	ModelMapping               string            `json:"model_mapping"`
+	IgnoreDefaultTier          *bool             `json:"ignore_default_tier_downgrade"`
+	ResponsesIdentityMode      *string           `json:"responses_identity_mode"`
+	CodexClientMetadataMode    *string           `json:"codex_client_metadata_mode"`
+	CodexPassthroughMode       *string           `json:"codex_passthrough_mode"`
+	ResponsesUpstreamTransport *string           `json:"responses_upstream_transport"`
+	ProxyURL                   string            `json:"proxy_url"`
+	CustomHeaders              map[string]string `json:"custom_headers"`
+}
+
+type fetchOpenAIResponsesModelsReq struct {
+	ResponsesIdentityMode *string           `json:"responses_identity_mode"`
+	AccountID             int64             `json:"account_id"`
+	BaseURL               string            `json:"base_url"`
+	APIKey                string            `json:"api_key"`
+	ProxyURL              string            `json:"proxy_url"`
+	CustomHeaders         map[string]string `json:"custom_headers"`
+}
+
+func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
+	var req addOpenAIResponsesAccountReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	req.Name = security.SanitizeInput(req.Name)
+	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
+	req.APIKey = strings.TrimSpace(req.APIKey)
+	baseURL, err := auth.NormalizeOpenAIResponsesBaseURL(req.BaseURL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	balanceQueryURL, err := normalizeOpenAIResponsesBalanceQueryURL(req.BalanceQueryURL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	models := auth.NormalizeOpenAIResponsesModels(req.Models)
+
+	if req.APIKey == "" {
+		writeError(c, http.StatusBadRequest, "API Key 是必填字段")
+		return
+	}
+	if len(models) == 0 {
+		writeError(c, http.StatusBadRequest, "至少需要添加一个模型")
+		return
+	}
+	if security.ContainsXSS(req.Name) || security.ContainsSQLInjection(req.Name) {
+		writeError(c, http.StatusBadRequest, "名称包含非法字符")
+		return
+	}
+	if utf8.RuneCountInString(req.Name) > 100 {
+		writeError(c, http.StatusBadRequest, "名称长度不能超过100字符")
+		return
+	}
+	if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
+		writeError(c, http.StatusBadRequest, "代理URL无效")
+		return
+	}
+	customHeaders, err := normalizeCustomHeaders(req.CustomHeaders)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	modelMapping, err := normalizeAccountModelMapping(req.ModelMapping)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	ignoreDefaultTier := req.IgnoreDefaultTier != nil && *req.IgnoreDefaultTier && auth.CustomResponsesRelay(baseURL)
+	responsesIdentityMode := auth.ResponsesIdentityModeCodex
+	if req.ResponsesIdentityMode != nil {
+		if !auth.IsValidResponsesIdentityMode(*req.ResponsesIdentityMode) {
+			writeError(c, http.StatusBadRequest, "responses_identity_mode 必须是 codex 或 api")
+			return
+		}
+		responsesIdentityMode = auth.NormalizeResponsesIdentityMode(*req.ResponsesIdentityMode)
+	}
+	codexClientMetadataMode := auth.CodexClientMetadataModeAuto
+	if req.CodexClientMetadataMode != nil {
+		if !auth.IsValidCodexClientMetadataMode(*req.CodexClientMetadataMode) {
+			writeError(c, http.StatusBadRequest, "codex_client_metadata_mode 必须是 auto、always 或 off")
+			return
+		}
+		codexClientMetadataMode = auth.NormalizeCodexClientMetadataMode(*req.CodexClientMetadataMode)
+	}
+	codexPassthroughMode := auth.CodexPassthroughModeOff
+	if req.CodexPassthroughMode != nil {
+		if !auth.IsValidCodexPassthroughMode(*req.CodexPassthroughMode) {
+			writeError(c, http.StatusBadRequest, "codex_passthrough_mode 必须是 off、auto 或 always")
+			return
+		}
+		codexPassthroughMode = auth.NormalizeCodexPassthroughMode(*req.CodexPassthroughMode)
+	}
+	responsesUpstreamTransport := auth.OpenAIResponsesTransportHTTP
+	if req.ResponsesUpstreamTransport != nil {
+		if !auth.IsValidOpenAIResponsesUpstreamTransport(*req.ResponsesUpstreamTransport) {
+			writeError(c, http.StatusBadRequest, "responses_upstream_transport 必须是 http 或 websocket")
+			return
+		}
+		responsesUpstreamTransport = auth.NormalizeOpenAIResponsesUpstreamTransport(*req.ResponsesUpstreamTransport)
+	}
+	for _, model := range models {
+		if err := security.ValidateModelName(model); err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("模型名称无效: %s", model))
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	existing, err := h.db.GetAllOpenAIAPIKeys(ctx)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	if existing[req.APIKey] {
+		writeError(c, http.StatusConflict, "该 API Key 已存在")
+		return
+	}
+
+	name := req.Name
+	if name == "" {
+		name = "openai-responses"
+	}
+	credentials := map[string]interface{}{
+		"upstream_type":                          auth.UpstreamOpenAIResponses,
+		"base_url":                               baseURL,
+		"api_key":                                req.APIKey,
+		openAIResponsesBalanceQueryURLCredential: balanceQueryURL,
+		"models":                                 models,
+		"model_mapping":                          modelMapping,
+		auth.ResponsesIdentityModeCredentialKey:  responsesIdentityMode,
+		auth.IgnoreDefaultTierKey:                ignoreDefaultTier,
+		"codex_client_metadata_mode":             codexClientMetadataMode,
+		"codex_passthrough_mode":                 codexPassthroughMode,
+		"responses_upstream_transport":           responsesUpstreamTransport,
+		"plan_type":                              "api",
+		"email":                                  baseURL,
+	}
+	if len(customHeaders) > 0 {
+		credentials["custom_headers"] = cloneCustomHeaders(customHeaders)
+	}
+	id, err := h.db.InsertOpenAIResponsesAccount(ctx, name, credentials, req.ProxyURL)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	h.db.InsertAccountEventAsync(id, "added", "manual_openai_responses")
+
+	h.store.AddAccount(&auth.Account{
+		DBID:                       id,
+		ProxyURL:                   req.ProxyURL,
+		HealthTier:                 auth.HealthTierHealthy,
+		UpstreamType:               auth.UpstreamOpenAIResponses,
+		BaseURL:                    baseURL,
+		APIKey:                     req.APIKey,
+		Models:                     models,
+		ModelMapping:               modelMapping,
+		ResponsesIdentityMode:      responsesIdentityMode,
+		IgnoreDefaultTier:          ignoreDefaultTier,
+		CodexClientMetadataMode:    codexClientMetadataMode,
+		CodexPassthroughMode:       codexPassthroughMode,
+		ResponsesUpstreamTransport: responsesUpstreamTransport,
+		CustomHeaders:              customHeaders,
+		Email:                      baseURL,
+		PlanType:                   "api",
+	})
+
+	security.SecurityAuditLog("OPENAI_RESPONSES_ACCOUNT_ADDED", fmt.Sprintf("account_id=%d models=%d ip=%s", id, len(models), c.ClientIP()))
+	c.JSON(http.StatusOK, gin.H{
+		"message": i18n.ForRequest(c.Request, "成功添加 OpenAI Responses API 账号"),
+		"id":      id,
+	})
+}
+
+func (h *Handler) FetchOpenAIResponsesModels(c *gin.Context) {
+	var req fetchOpenAIResponsesModelsReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	req.APIKey = strings.TrimSpace(req.APIKey)
+	hasExplicitAPIKey := req.APIKey != ""
+	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
+	responsesIdentityMode := auth.ResponsesIdentityModeCodex
+	if req.ResponsesIdentityMode != nil && !auth.IsValidResponsesIdentityMode(*req.ResponsesIdentityMode) {
+		writeError(c, http.StatusBadRequest, "responses_identity_mode 必须是 codex 或 api")
+		return
+	}
+	if req.AccountID > 0 {
+		row, err := h.db.GetAccountByID(c.Request.Context(), req.AccountID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(c, http.StatusNotFound, "账号不存在")
+				return
+			}
+			writeInternalError(c, err)
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamOpenAIResponses) {
+			writeError(c, http.StatusBadRequest, "仅 OpenAI Responses API 账号支持使用已保存的 API Key 获取模型")
+			return
+		}
+		responsesIdentityMode = auth.NormalizeResponsesIdentityMode(row.GetCredential(auth.ResponsesIdentityModeCredentialKey))
+		if req.APIKey == "" {
+			req.APIKey = row.GetCredential("api_key")
+			if strings.TrimSpace(req.BaseURL) == "" {
+				req.BaseURL = row.GetCredential("base_url")
+			}
+			if strings.TrimSpace(req.ProxyURL) == "" {
+				req.ProxyURL = row.ProxyURL
+			}
+			if len(req.CustomHeaders) == 0 {
+				req.CustomHeaders = row.GetCredentialStringMap("custom_headers")
+			}
+		}
+	}
+	if req.ResponsesIdentityMode != nil {
+		responsesIdentityMode = auth.NormalizeResponsesIdentityMode(*req.ResponsesIdentityMode)
+	}
+	baseURL, err := auth.NormalizeOpenAIResponsesBaseURL(req.BaseURL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.APIKey == "" {
+		writeError(c, http.StatusBadRequest, "API Key 是必填字段")
+		return
+	}
+	if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
+		writeError(c, http.StatusBadRequest, "代理URL无效")
+		return
+	}
+	customHeaders, err := normalizeCustomHeaders(req.CustomHeaders)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	defer cancel()
+	// A replacement key must not inherit saved credentials or custom headers,
+	// especially when previewing a different endpoint. Saved-key previews retain
+	// the live identity settings, but use the request-owned mode selected above.
+	var account *auth.Account
+	if !hasExplicitAPIKey && req.AccountID > 0 && h.store != nil {
+		account = h.store.FindByID(req.AccountID)
+	}
+	if account == nil && responsesIdentityMode == auth.ResponsesIdentityModeAPI {
+		account = &auth.Account{
+			DBID:                  req.AccountID,
+			UpstreamType:          auth.UpstreamOpenAIResponses,
+			BaseURL:               baseURL,
+			APIKey:                req.APIKey,
+			ResponsesIdentityMode: responsesIdentityMode,
+		}
+	}
+	models, err := fetchOpenAIResponsesModelIDsWithIdentityMode(ctx, account, baseURL, req.APIKey, req.ProxyURL, customHeaders, responsesIdentityMode)
+	if err != nil {
+		writeError(c, http.StatusBadGateway, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"models":   models,
+		"base_url": baseURL,
+	})
+}
+
+func (h *Handler) UpdateOpenAIResponsesAccount(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	var req addOpenAIResponsesAccountReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	req.Name = security.SanitizeInput(req.Name)
+	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
+	req.APIKey = strings.TrimSpace(req.APIKey)
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+	row, err := h.db.GetAccountByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		writeInternalError(c, err)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamOpenAIResponses) {
+		writeError(c, http.StatusBadRequest, "仅 OpenAI Responses API 账号支持账号设置")
+		return
+	}
+
+	baseURL, err := auth.NormalizeOpenAIResponsesBaseURL(req.BaseURL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	balanceQueryURL, err := normalizeOpenAIResponsesBalanceQueryURL(req.BalanceQueryURL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	models := auth.NormalizeOpenAIResponsesModels(req.Models)
+	if len(models) == 0 {
+		writeError(c, http.StatusBadRequest, "至少需要添加一个模型")
+		return
+	}
+	if security.ContainsXSS(req.Name) || security.ContainsSQLInjection(req.Name) {
+		writeError(c, http.StatusBadRequest, "名称包含非法字符")
+		return
+	}
+	if utf8.RuneCountInString(req.Name) > 100 {
+		writeError(c, http.StatusBadRequest, "名称长度不能超过100字符")
+		return
+	}
+	if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
+		writeError(c, http.StatusBadRequest, "代理URL无效")
+		return
+	}
+	customHeaders, err := normalizeCustomHeaders(req.CustomHeaders)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	modelMapping, err := normalizeAccountModelMapping(req.ModelMapping)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.ResponsesIdentityMode != nil && !auth.IsValidResponsesIdentityMode(*req.ResponsesIdentityMode) {
+		writeError(c, http.StatusBadRequest, "responses_identity_mode 必须是 codex 或 api")
+		return
+	}
+	codexClientMetadataMode := auth.NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
+	if req.CodexClientMetadataMode != nil {
+		if !auth.IsValidCodexClientMetadataMode(*req.CodexClientMetadataMode) {
+			writeError(c, http.StatusBadRequest, "codex_client_metadata_mode 必须是 auto、always 或 off")
+			return
+		}
+		codexClientMetadataMode = auth.NormalizeCodexClientMetadataMode(*req.CodexClientMetadataMode)
+	}
+	codexPassthroughMode := auth.NormalizeCodexPassthroughMode(row.GetCredential("codex_passthrough_mode"))
+	if req.CodexPassthroughMode != nil {
+		if !auth.IsValidCodexPassthroughMode(*req.CodexPassthroughMode) {
+			writeError(c, http.StatusBadRequest, "codex_passthrough_mode 必须是 off、auto 或 always")
+			return
+		}
+		codexPassthroughMode = auth.NormalizeCodexPassthroughMode(*req.CodexPassthroughMode)
+	}
+	responsesUpstreamTransport := auth.NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(auth.OpenAIResponsesUpstreamTransportCredentialKey))
+	if req.ResponsesUpstreamTransport != nil {
+		if !auth.IsValidOpenAIResponsesUpstreamTransport(*req.ResponsesUpstreamTransport) {
+			writeError(c, http.StatusBadRequest, "responses_upstream_transport 必须是 http 或 websocket")
+			return
+		}
+		responsesUpstreamTransport = auth.NormalizeOpenAIResponsesUpstreamTransport(*req.ResponsesUpstreamTransport)
+	}
+	for _, model := range models {
+		if err := security.ValidateModelName(model); err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("模型名称无效: %s", model))
+			return
+		}
+	}
+
+	name := req.Name
+	if name == "" {
+		name = row.Name
+	}
+	if name == "" {
+		name = "openai-responses"
+	}
+
+	credentials := map[string]interface{}{
+		"upstream_type":                          auth.UpstreamOpenAIResponses,
+		"base_url":                               baseURL,
+		openAIResponsesBalanceQueryURLCredential: balanceQueryURL,
+		"models":                                 models,
+		"model_mapping":                          modelMapping,
+		"codex_client_metadata_mode":             codexClientMetadataMode,
+		"codex_passthrough_mode":                 codexPassthroughMode,
+		"responses_upstream_transport":           responsesUpstreamTransport,
+		"plan_type":                              "api",
+		"email":                                  baseURL,
+		"custom_headers":                         cloneCustomHeaders(customHeaders),
+	}
+	// An omitted option preserves the choice only on the same relay.
+	if !auth.CustomResponsesRelay(baseURL) {
+		credentials[auth.IgnoreDefaultTierKey] = false
+	} else if req.IgnoreDefaultTier != nil {
+		credentials[auth.IgnoreDefaultTierKey] = *req.IgnoreDefaultTier
+	}
+	if req.ResponsesIdentityMode != nil {
+		credentials[auth.ResponsesIdentityModeCredentialKey] = auth.NormalizeResponsesIdentityMode(*req.ResponsesIdentityMode)
+	}
+	if req.APIKey != "" {
+		credentials["api_key"] = req.APIKey
+	}
+	if req.APIKey == "" && strings.TrimSpace(row.GetCredential("api_key")) == "" {
+		writeError(c, http.StatusBadRequest, "API Key 是必填字段")
+		return
+	}
+
+	if err := h.db.UpdateOpenAIResponsesAccount(ctx, id, name, credentials, req.ProxyURL); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		writeInternalError(c, err)
+		return
+	}
+	if h.store != nil {
+		h.store.ApplyOpenAIResponsesConfig(id, baseURL, req.APIKey, models, modelMapping, codexClientMetadataMode, codexPassthroughMode, req.ProxyURL)
+		h.store.ApplyAccountCustomHeaders(id, customHeaders)
+	}
+	h.db.InsertAccountEventAsync(id, "updated", "manual_openai_responses")
+
+	writeMessage(c, http.StatusOK, "OpenAI Responses API 账号设置已更新")
+}
+
+func fetchOpenAIResponsesModelIDs(ctx context.Context, account *auth.Account, baseURL, apiKey, proxyURL string, customHeaders map[string]string) ([]string, error) {
+	return fetchOpenAIResponsesModelIDsWithIdentityMode(ctx, account, baseURL, apiKey, proxyURL, customHeaders, account.OpenAIResponsesIdentityMode())
+}
+
+func fetchOpenAIResponsesModelIDsWithIdentityMode(ctx context.Context, account *auth.Account, baseURL, apiKey, proxyURL string, customHeaders map[string]string, identityMode string) ([]string, error) {
+	endpoint := auth.OpenAIResponsesEndpoint(baseURL, "/v1/models")
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	baseDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = baseDialer.DialContext
+	if err := auth.ConfigureTransportProxy(transport, proxyURL, baseDialer); err != nil {
+		return nil, fmt.Errorf("代理URL无效: %w", err)
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   20 * time.Second,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("创建模型列表请求失败: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Accept", "application/json")
+	if err := proxy.ApplyOpenAIResponsesModelDiscoveryHeaders(req.Header, account, baseURL, apiKey, identityMode); err != nil {
+		return nil, err
+	}
+	for name, value := range customHeaders {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		req.Header.Set(name, value)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求 /v1/models 失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, readErr := proxy.ReadModelsListBody(resp.Body, proxy.CurrentRuntimeSettings().ModelsListReadMaxBytes)
+	if readErr != nil {
+		return nil, fmt.Errorf("读取 /v1/models 响应失败: %w", readErr)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		message := strings.TrimSpace(gjson.GetBytes(body, "error.message").String())
+		if message == "" {
+			message = strings.TrimSpace(string(body))
+		}
+		if message == "" {
+			message = http.StatusText(resp.StatusCode)
+		}
+		return nil, fmt.Errorf("/v1/models 返回 %d: %s", resp.StatusCode, message)
+	}
+
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("解析 /v1/models 响应失败: %w", err)
+	}
+	models := make([]string, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		models = append(models, item.ID)
+	}
+	models = auth.NormalizeOpenAIResponsesModels(models)
+	if len(models) == 0 {
+		return nil, fmt.Errorf("/v1/models 未返回可用模型")
+	}
+	return models, nil
+}
+
 type updateAccountModelsRequest struct {
 	Models []string `json:"models"`
 }
 
 // UpdateAccountModels 设置 OAuth 账号的支持模型白名单。
-// A non-empty list dispatches only the listed models to the account.
-// An empty array clears the account's own allowlist, after which the account inherits any configured plan rule.
+// 非空时只派发白名单内的模型，Claude 账号仅接受 claude-* 原生模型。
+// 空数组清除单号白名单，Codex 账号随即继承已配置的套餐规则。
 func (h *Handler) UpdateAccountModels(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -3933,7 +4625,7 @@ func (h *Handler) UpdateAccountModels(c *gin.Context) {
 }
 
 // SyncAccountUpstreamModels 用账号自身凭据实时拉取上游模型清单，
-// 返回本次清单的模型 slug。Codex accounts inside the automatic sync scope are saved directly and manual allowlists are kept;
+// 返回本次清单的模型 slug。命中自动同步的 Codex 账号可直接保存，手工白名单保留；
 // 但清单里注册表尚不认识的模型会顺手学习进注册表（只增不改不删，与客户端刷新
 // 选单时的学习同一实现）：否则 Trusted Access for Cyber 这类只有个别账号才有的模型
 // 探测看得见、保存进白名单后 /v1/models 却不列、调用直接报模型不存在（issue #624）。
@@ -3948,6 +4640,42 @@ func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
 		writeError(c, http.StatusNotFound, "账号不在运行时池中")
 		return
 	}
+	if account.IsAntigravityAPI() {
+		writeError(c, http.StatusBadRequest, "Antigravity 账号请使用专用配额刷新")
+		return
+	}
+	if account.IsGrokAPI() {
+		// Grok 账号同步完整富目录到 catalog 表；响应 models 是可见目录，不覆盖账号白名单。
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 110*time.Second)
+		defer cancel()
+		result, err := h.syncGrokAccountState(ctx, id)
+		if err != nil {
+			writeError(c, http.StatusBadGateway, fmt.Sprintf("拉取 Grok 上游模型目录失败: %s", err.Error()))
+			return
+		}
+		if result.capabilityGeneration > 0 {
+			h.triggerGrokCapabilityProbeForGeneration(id, result.capabilityGeneration)
+		}
+		writeLocalizedJSON(c, http.StatusOK, gin.H{"models": result.Models, "state": result.State, "errors": result.Errors})
+		return
+	}
+	if account.IsClaudeOAuth() {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+		defer cancel()
+		models, fetchErr := auth.NewClaudeAuth(h.store.ResolveProxyForAccount(account)).FetchModelsForAccount(ctx, account)
+		if fetchErr != nil {
+			writeError(c, http.StatusBadGateway, fmt.Sprintf("拉取 Claude 上游模型清单失败: %s", fetchErr.Error()))
+			return
+		}
+		models = auth.NormalizeAccountModels(models)
+		c.JSON(http.StatusOK, gin.H{"models": models})
+		return
+	}
+	if account.IsOpenAIResponsesAPI() {
+		writeError(c, http.StatusBadRequest, "OpenAI Responses API 账号请使用账号设置中的模型同步")
+		return
+	}
+
 	models, saved, err := h.syncCodexModels(c.Request.Context(), account, false)
 	if err != nil {
 		if errors.Is(err, database.ErrCodexModelsChanged) {
@@ -4940,6 +5668,7 @@ func sendSSEJSON(c *gin.Context, event any) bool {
 		log.Printf("序列化 SSE 事件失败: %v", err)
 		return false
 	}
+	data = localizeJSON(c.Request, data)
 	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", data); err != nil {
 		log.Printf("写入 SSE 事件失败: %v", err)
 		return false
@@ -5198,7 +5927,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 			log.Printf("导入: Agent Identity 账号分组绑定失败: %v", err)
 		}
 		response := gin.H{
-			"message":   fmt.Sprintf("导入完成：新增 %d 个，跳过 %d 个，失败 %d 个", agentSuccess, duplicateCount, agentFailed),
+			"message":   i18n.ForRequest(c.Request, fmt.Sprintf("导入完成：新增 %d 个，跳过 %d 个，失败 %d 个", agentSuccess, duplicateCount, agentFailed)),
 			"success":   agentSuccess,
 			"duplicate": duplicateCount,
 			"failed":    agentFailed,
@@ -5211,7 +5940,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 				response["warning"] = warning
 			}
 		}
-		c.JSON(http.StatusOK, response)
+		writeLocalizedJSON(c, http.StatusOK, response)
 		return
 	}
 
@@ -5570,7 +6299,7 @@ type batchUpdateAccountsReq struct {
 
 func (h *Handler) accountOperationIdentity(id int64) (string, string) {
 	h.accountListCacheMu.RLock()
-	for _, channel := range []string{database.UpstreamChannelCodex} {
+	for _, channel := range []string{database.UpstreamChannelCodex, database.UpstreamChannelGrok, database.UpstreamChannelAntigravity, database.UpstreamChannelClaude, database.UpstreamChannelKiro, database.UpstreamChannelOpenCode} {
 		snapshot := h.accountListCache[channel]
 		if snapshot == nil {
 			continue
@@ -5830,7 +6559,7 @@ func (h *Handler) EmptyRecycleBin(c *gin.Context) {
 		return
 	}
 	security.SecurityAuditLog("RECYCLE_BIN_EMPTIED", fmt.Sprintf("purged=%d ip=%s", purged, c.ClientIP()))
-	c.JSON(http.StatusOK, gin.H{"message": "回收站已清空", "purged": purged})
+	c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, "回收站已清空"), "purged": purged})
 }
 
 // BatchDeleteAccounts 批量删除账号；stream=true 时以 SSE 返回实时进度。
@@ -5871,7 +6600,7 @@ func (h *Handler) BatchDeleteAccounts(c *gin.Context) {
 
 	success, fail := h.runBatchDeleteAccounts(c.Request.Context(), ids, nil)
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已删除 %d 个账号，失败 %d 个", success, fail),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已删除 %d 个账号，失败 %d 个", success, fail)),
 		"deleted": success,
 		"success": success,
 		"failed":  fail,
@@ -6106,7 +6835,7 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 	success := int64(len(updatedIDs))
 	failed := int64(len(ids)) - success
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已更新 %d 个账号，失败 %d 个", success, failed),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已更新 %d 个账号，失败 %d 个", success, failed)),
 		"success": success,
 		"failed":  failed,
 	})
@@ -6171,7 +6900,7 @@ func (h *Handler) BatchRefreshAccounts(c *gin.Context) {
 
 	success, fail := h.runBatchRefreshAccounts(c.Request.Context(), ids, nil)
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已刷新 %d 个账号，失败 %d 个", success, fail),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已刷新 %d 个账号，失败 %d 个", success, fail)),
 		"success": success,
 		"failed":  fail,
 	})
@@ -6202,7 +6931,7 @@ func (h *Handler) refreshAccountByIDWithProbe(ctx context.Context, id int64, pro
 			if probe := h.usageProbeFunc(); probe != nil {
 				probeCtx, probeCancel := context.WithTimeout(ctx, 15*time.Second)
 				if err := probe(probeCtx, acc); err != nil {
-					log.Printf("[account %d] usage/subscription expiry probe after refresh failed (ignored): %v", id, err)
+					log.Printf("[账号 %d] 刷新后用量/订阅到期探针失败（忽略）: %v", id, err)
 				}
 				probeCancel()
 			}
@@ -6509,7 +7238,7 @@ func (h *Handler) BatchResetStatus(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已重置 %d 个账号状态", success),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已重置 %d 个账号状态", success)),
 		"success": success,
 		"failed":  fail,
 	})
@@ -6608,7 +7337,7 @@ func (h *Handler) UpdateAccountModelCooldownPolicy(c *gin.Context) {
 	h.store.ApplyAccountModelCooldownPolicyOverride(id, mode, seconds, backoff)
 	effective := h.store.ResolveModelCooldownPolicy(acc)
 	c.JSON(http.StatusOK, gin.H{
-		"message":                   "模型冷却策略已更新",
+		"message":                   i18n.ForRequest(c.Request, "模型冷却策略已更新"),
 		"mode_override":             mode,
 		"seconds_override":          seconds,
 		"backoff_enabled_override":  backoff,
@@ -6650,7 +7379,7 @@ func (h *Handler) ClearAllAccountModelCooldowns(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"message": "账号全部模型冷却已清除",
+		"message": i18n.ForRequest(c.Request, "账号全部模型冷却已清除"),
 		"cleared": h.store.ClearAllModelCooldowns(acc),
 	})
 }
@@ -6968,12 +7697,13 @@ func (h *Handler) GetChartData(c *gin.Context) {
 		bucketMinutes = 5
 	}
 
-	channel := parseUsageChannel(c)
+	dim, ok := parseUsageLogsFilter(c, startTime, endTime)
+	if !ok {
+		return
+	}
 
-	// Canonicalize moving ranges so periodic refreshes reuse the same result.
-	// The bucket width itself is the natural cache window for chart data.
-	cacheWindow := int64(bucketMinutes * 60)
-	cacheKey := fmt.Sprintf("%d|%d|%d|%s", startTime.Unix()/cacheWindow, endTime.Unix()/cacheWindow, bucketMinutes, channel)
+	// 与统计卡片同样按 30 秒归并移动区间，避免按小时或天分桶时不同的自定义区间共用图表。
+	cacheKey := fmt.Sprintf("%d|%d|%d|%s%s", startTime.Unix()/30, endTime.Unix()/30, bucketMinutes, dim.Channel, usageStatsDimensionCacheKey(dim))
 	h.chartCacheMu.RLock()
 	if entry, ok := h.chartCacheData[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
 		h.chartCacheMu.RUnlock()
@@ -6998,7 +7728,7 @@ func (h *Handler) GetChartData(c *gin.Context) {
 		return
 	}
 
-	result, err := h.db.GetChartAggregation(ctx, startTime, endTime, bucketMinutes, channel)
+	result, err := h.db.GetChartAggregationFiltered(ctx, startTime, endTime, bucketMinutes, dim.Channel, dim)
 	if err != nil {
 		writeInternalError(c, err)
 		return
@@ -7638,6 +8368,7 @@ func (h *Handler) GetUsageLogs(c *gin.Context) {
 				writeInternalError(c, err)
 				return
 			}
+			h.enrichUsageLogLocations(ctx, result.Logs)
 			c.JSON(http.StatusOK, result)
 			return
 		}
@@ -7670,6 +8401,7 @@ func (h *Handler) GetUsageLogs(c *gin.Context) {
 	if logs == nil {
 		logs = []*database.UsageLog{}
 	}
+	h.enrichUsageLogLocations(ctx, logs)
 	c.JSON(http.StatusOK, usageLogsResponse{Logs: logs})
 }
 
@@ -7686,7 +8418,7 @@ func (h *Handler) ClearUsageLogs(c *gin.Context) {
 	h.chartCacheMu.Lock()
 	h.chartCacheData = make(map[string]*chartCacheEntry)
 	h.chartCacheMu.Unlock()
-	c.JSON(http.StatusOK, gin.H{"message": "日志已清空"})
+	writeMessage(c, http.StatusOK, "日志已清空")
 }
 
 // ==================== API Keys ====================
@@ -8091,7 +8823,7 @@ func (h *Handler) UpdateAPIKey(c *gin.Context) {
 	if update.LimitsSet {
 		savedLimits = update.Limits
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "API Key 已更新", "limits": savedLimits})
+	c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, "API Key 已更新"), "limits": savedLimits})
 }
 
 // sanitizeAPIKeyLimits 把请求体里来的 limits 归一:负值置 0,空白模型名过滤,字符串小写。
@@ -8135,6 +8867,7 @@ func sanitizeAPIKeyLimits(in database.APIKeyLimits) database.APIKeyLimits {
 		TokenLimitDaily:        maxInt64(in.TokenLimitDaily, 0),
 		DisableImageGeneration: in.DisableImageGeneration,
 		ImageGenerationPolicy:  sanitizeImageGenerationPolicy(in),
+		ChatCompletionsPolicy:  in.ResolveChatCompletionsPolicy(),
 		AutoCompactOnOverflow:  in.AutoCompactOnOverflow,
 		AllowLive:              in.AllowLive,
 		ExternalScheduler:      in.ExternalScheduler,
@@ -8235,6 +8968,11 @@ func sanitizeImageGenerationPolicy(in database.APIKeyLimits) string {
 var knownAPIKeyPlanFilters = map[string]struct{}{
 	"free": {}, "plus": {}, "pro": {}, "prolite": {}, "promax": {}, "team": {}, "k12": {}, "go": {},
 	"enterprise": {}, "business": {},
+	// Antigravity keys derived from Google tier ids (g1-ultra-tier → ultra,
+	// standard-tier → standard); free/pro/api are shared with the lists above.
+	"ultra": {}, "standard": {},
+	// Kiro 账号按 auth.KiroPlanKey 从上游订阅标题归一后的标识匹配。
+	"kiro free": {}, "kiro pro": {}, "kiro pro+": {}, "kiro max": {}, "kiro power": {}, "kiro student": {},
 }
 
 // cleanPlanAllow 归一账号套餐白名单:小写去空白、丢弃未知值并去重。
@@ -8392,6 +9130,7 @@ func (h *Handler) DeleteAPIKey(c *gin.Context) {
 // ==================== Settings ====================
 
 type settingsResponse struct {
+	database.PersistentSettings
 	SiteName                            string `json:"site_name"`
 	SiteLogo                            string `json:"site_logo"`
 	BackgroundImage                     string `json:"background_image"`
@@ -8414,6 +9153,7 @@ type settingsResponse struct {
 	RecoveryProbeIntervalMinutes        int    `json:"recovery_probe_interval_minutes"`
 	LazyMode                            bool   `json:"lazy_mode"`
 	CodexOAuthKeepaliveEnabled          bool   `json:"codex_oauth_keepalive_enabled"`
+	ClaudeOAuthKeepaliveEnabled         bool   `json:"claude_oauth_keepalive_enabled"`
 	ProxyURL                            string `json:"proxy_url"`
 	PgMaxConns                          int    `json:"pg_max_conns"`
 	RedisPoolSize                       int    `json:"redis_pool_size"`
@@ -8426,6 +9166,7 @@ type settingsResponse struct {
 	AutoCleanExpired                    bool   `json:"auto_clean_expired"`
 	AutoResetCreditsEnabled             bool   `json:"auto_reset_credits_enabled"`
 	AutoResetCreditsOnExhaustionEnabled bool   `json:"auto_reset_credits_on_exhaustion_enabled"`
+	AutoResetCredits5hExhaustionEnabled bool   `json:"auto_reset_credits_on_5h_exhaustion_enabled"`
 	AutoResetCreditsBeforeExpiryMin     int    `json:"auto_reset_credits_before_expiry_min"`
 	AutoActivate5hWindowEnabled         bool   `json:"auto_activate_5h_window_enabled"`
 	ProxyPoolEnabled                    bool   `json:"proxy_pool_enabled"`
@@ -8452,6 +9193,7 @@ type settingsResponse struct {
 	CodexOverloadPauseMinutes           int    `json:"codex_overload_pause_minutes"`
 	CodexOverloadWindowMinutes          int    `json:"codex_overload_window_minutes"`
 	OverflowAutoCompactEnabled          bool   `json:"overflow_auto_compact_enabled"`
+	DisableChatCompletions              bool   `json:"disable_chat_completions"`
 	CompactViaResponsesEnabled          bool   `json:"compact_via_responses_enabled"`
 	CodexPreflightSSEPassthroughEnabled bool   `json:"codex_preflight_sse_passthrough_enabled"`
 	FirstTokenExcludesWsAcquire         bool   `json:"first_token_excludes_ws_acquire"`
@@ -8509,6 +9251,8 @@ type settingsResponse struct {
 	PromptFilterStrictThreshold        int                              `json:"prompt_filter_strict_threshold"`
 	PromptFilterStrictTerminalEnabled  bool                             `json:"prompt_filter_strict_terminal_enabled"`
 	PromptFilterAdvancedConfig         string                           `json:"prompt_filter_advanced_config"`
+	PromptFilterRecordScope            string                           `json:"prompt_filter_record_scope"`
+	PromptRequestRecordingEnabled      bool                             `json:"prompt_request_recording_enabled"`
 	PromptFilterLogMatches             bool                             `json:"prompt_filter_log_matches"`
 	PromptFilterMaxTextLength          int                              `json:"prompt_filter_max_text_length"`
 	PromptFilterSensitiveWords         string                           `json:"prompt_filter_sensitive_words"`
@@ -8569,6 +9313,9 @@ type settingsResponse struct {
 	OAuthModelCooldownSeconds          int                              `json:"oauth_model_cooldown_seconds"`
 	OAuthModelCooldownBackoffEnabled   bool                             `json:"oauth_model_cooldown_backoff_enabled"`
 	OAuthUnsupportedCooldownSeconds    int                              `json:"oauth_unsupported_model_cooldown_seconds"`
+	UpstreamHeaderOverrides            map[string]string                `json:"upstream_header_overrides"`
+	CodexPlanModelAllowlists           map[string][]string              `json:"codex_plan_model_allowlists"`
+	CodexModelAutoSyncMode             string                           `json:"codex_model_auto_sync_mode"`
 	OutputGuardEnabled                 bool                             `json:"output_guard_enabled"`
 	OutputGuardMaxToolArgumentBytes    int64                            `json:"output_guard_max_tool_argument_bytes"`
 	OutputGuardMaxToolArgumentDeltas   int                              `json:"output_guard_max_tool_argument_deltas"`
@@ -8582,168 +9329,191 @@ type settingsResponse struct {
 type rawJSON = json.RawMessage
 
 type updateSettingsReq struct {
-	SiteName                            *string         `json:"site_name"`
-	SiteLogo                            *string         `json:"site_logo"`
-	BackgroundImage                     *string         `json:"background_image"`
-	BackgroundOpacity                   *int            `json:"background_opacity"`
-	BackgroundBlur                      *int            `json:"background_blur"`
-	BackgroundGlassOpacity              *int            `json:"background_glass_opacity"`
-	BackgroundGlassBlur                 *int            `json:"background_glass_blur"`
-	MaxConcurrency                      *int            `json:"max_concurrency"`
-	GlobalRPM                           *int            `json:"global_rpm"`
-	TestModel                           *string         `json:"test_model"`
-	CodexImagesMainModel                *string         `json:"codex_images_main_model"`
-	CodexImagesNativeEnabled            *bool           `json:"codex_images_native_enabled"`
-	TestContent                         *string         `json:"test_content"`
-	TestConcurrency                     *int            `json:"test_concurrency"`
-	BackgroundRefreshIntervalMinutes    *int            `json:"background_refresh_interval_minutes"`
-	UsageProbeMaxAgeMinutes             *int            `json:"usage_probe_max_age_minutes"`
-	UsageProbeConcurrency               *int            `json:"usage_probe_concurrency"`
-	UsageProbeResponsesFallbackEnabled  *bool           `json:"usage_probe_responses_fallback_enabled"`
-	RecoveryProbeIntervalMinutes        *int            `json:"recovery_probe_interval_minutes"`
-	LazyMode                            *bool           `json:"lazy_mode"`
-	CodexOAuthKeepaliveEnabled          *bool           `json:"codex_oauth_keepalive_enabled"`
-	ProxyURL                            *string         `json:"proxy_url"`
-	PgMaxConns                          *int            `json:"pg_max_conns"`
-	RedisPoolSize                       *int            `json:"redis_pool_size"`
-	AutoCleanUnauthorized               *bool           `json:"auto_clean_unauthorized"`
-	AutoCleanRateLimited                *bool           `json:"auto_clean_rate_limited"`
-	AdminSecret                         *string         `json:"admin_secret"`
-	AutoCleanFullUsage                  *bool           `json:"auto_clean_full_usage"`
-	AutoCleanError                      *bool           `json:"auto_clean_error"`
-	AutoCleanExpired                    *bool           `json:"auto_clean_expired"`
-	AutoResetCreditsEnabled             *bool           `json:"auto_reset_credits_enabled"`
-	AutoResetCreditsOnExhaustionEnabled *bool           `json:"auto_reset_credits_on_exhaustion_enabled"`
-	AutoResetCreditsBeforeExpiryMin     *int            `json:"auto_reset_credits_before_expiry_min"`
-	AutoActivate5hWindowEnabled         *bool           `json:"auto_activate_5h_window_enabled"`
-	ProxyPoolEnabled                    *bool           `json:"proxy_pool_enabled"`
-	FastSchedulerEnabled                *bool           `json:"fast_scheduler_enabled"`
-	SchedulerEngine                     *string         `json:"scheduler_engine"`
-	CodexForceWebsocket                 *bool           `json:"codex_force_websocket"`
-	CodexRequestCompression             *bool           `json:"codex_request_compression"`
-	CodexWSWeakNetworkMode              *bool           `json:"codex_ws_weak_network_mode"`
-	CodexWSKeepaliveEnabled             *bool           `json:"codex_ws_keepalive_enabled"`
-	CodexWSKeepaliveIntervalSec         *int            `json:"codex_ws_keepalive_interval_sec"`
-	CodexWSHideUpstreamErrors           *bool           `json:"codex_ws_hide_upstream_errors"`
-	CodexWSSilentRetryEnabled           *bool           `json:"codex_ws_silent_retry_enabled"`
-	CodexWSSilentMaxRetries             *int            `json:"codex_ws_silent_max_retries"`
-	CodexWSSizeRouterEnabled            *bool           `json:"codex_ws_size_router_enabled"`
-	CodexWSBusyAcquireMaxWaitSec        *int            `json:"codex_ws_busy_acquire_max_wait_sec"`
-	CodexWSBusyOverflowEnabled          *bool           `json:"codex_ws_busy_overflow_enabled"`
-	CodexWSBusyPatienceSec              *int            `json:"codex_ws_busy_patience_sec"`
-	CodexWSStatelessSlots               *int            `json:"codex_ws_stateless_slots"`
-	CodexWSDownstreamKeepaliveSlots     *int            `json:"codex_ws_downstream_keepalive_slots"`
-	GithubToken                         *string         `json:"github_token"`
-	GithubProxyURL                      *string         `json:"github_proxy_url"`
-	CodexOverloadPauseEnabled           *bool           `json:"codex_overload_pause_enabled"`
-	CodexOverloadThresholdPercent       *int            `json:"codex_overload_threshold_percent"`
-	CodexOverloadPauseMinutes           *int            `json:"codex_overload_pause_minutes"`
-	CodexOverloadWindowMinutes          *int            `json:"codex_overload_window_minutes"`
-	OverflowAutoCompactEnabled          *bool           `json:"overflow_auto_compact_enabled"`
-	CompactViaResponsesEnabled          *bool           `json:"compact_via_responses_enabled"`
-	CodexPreflightSSEPassthroughEnabled *bool           `json:"codex_preflight_sse_passthrough_enabled"`
-	FirstTokenExcludesWsAcquire         *bool           `json:"first_token_excludes_ws_acquire"`
-	CodexContinueThinkingEnabled        *bool           `json:"codex_continue_thinking_enabled"`
-	CodexContinueMaxRounds              *int            `json:"codex_continue_max_rounds"`
-	UTLSShutdownTimeoutMinutes          *int            `json:"utls_shutdown_timeout_minutes"`
-	CodexCLIVersionSyncEnabled          *bool           `json:"codex_cli_version_sync_enabled"`
-	CodexCLIVersionSyncIntervalHours    *int            `json:"codex_cli_version_sync_interval_hours"`
-	SchedulerMode                       *string         `json:"scheduler_mode"`
-	AffinityMode                        *string         `json:"affinity_mode"`
-	SessionAffinitySpread               *bool           `json:"session_affinity_spread"`
-	SessionSlotBufferEnabled            *bool           `json:"session_slot_buffer_enabled"`
-	SessionSlotBufferSeconds            *int            `json:"session_slot_buffer_seconds"`
-	MaxRetries                          *int            `json:"max_retries"`
-	MaxRateLimitRetries                 *int            `json:"max_rate_limit_retries"`
-	RetryIntervalMS                     *int            `json:"retry_interval_ms"`
-	TransportRetryPolicy                *string         `json:"transport_retry_policy"`
-	ContinuousRetryEnabled              *bool           `json:"continuous_retry_enabled"`
-	ContinuousRetryCatchAll             *bool           `json:"continuous_retry_catch_all"`
-	ContinuousRetryCategories           *[]string       `json:"continuous_retry_categories"`
-	ContinuousRetryStatusCodes          *[]int          `json:"continuous_retry_status_codes"`
-	ContinuousRetryErrorCodes           *[]string       `json:"continuous_retry_error_codes"`
-	ContinuousRetryMaxDurationSeconds   *int            `json:"continuous_retry_max_duration_seconds"`
-	CodexFingerprintDefaultMode         *string         `json:"codex_fingerprint_default_mode"`
-	AllowRemoteMigration                *bool           `json:"allow_remote_migration"`
-	ModelMapping                        *string         `json:"model_mapping"`
-	CodexModelMapping                   *string         `json:"codex_model_mapping"`
-	CodexPlanModelAllowlists            json.RawMessage `json:"codex_plan_model_allowlists"`
-	CodexModelAutoSyncMode              *string         `json:"codex_model_auto_sync_mode"`
-	PayloadRules                        *string         `json:"payload_rules"`
-	ReasoningEffortModels               *string         `json:"reasoning_effort_models"`
-	ResinURL                            *string         `json:"resin_url"`
-	ResinPlatformName                   *string         `json:"resin_platform_name"`
-	PromptFilterEnabled                 *bool           `json:"prompt_filter_enabled"`
-	PromptFilterMode                    *string         `json:"prompt_filter_mode"`
-	PromptFilterThreshold               *int            `json:"prompt_filter_threshold"`
-	PromptFilterStrictThreshold         *int            `json:"prompt_filter_strict_threshold"`
-	PromptFilterStrictTerminalEnabled   *bool           `json:"prompt_filter_strict_terminal_enabled"`
-	PromptFilterAdvancedConfig          *string         `json:"prompt_filter_advanced_config"`
-	PromptFilterLogMatches              *bool           `json:"prompt_filter_log_matches"`
-	PromptFilterMaxTextLength           *int            `json:"prompt_filter_max_text_length"`
-	PromptFilterSensitiveWords          *string         `json:"prompt_filter_sensitive_words"`
-	PromptFilterCustomPatterns          *string         `json:"prompt_filter_custom_patterns"`
-	PromptFilterCustomPatternsExpected  *string         `json:"prompt_filter_custom_patterns_expected"`
-	PromptFilterDisabledPatterns        *string         `json:"prompt_filter_disabled_patterns"`
-	PromptFilterReviewEnabled           *bool           `json:"prompt_filter_review_enabled"`
-	PromptFilterReviewAPIKey            *string         `json:"prompt_filter_review_api_key"`
-	PromptFilterReviewBaseURL           *string         `json:"prompt_filter_review_base_url"`
-	PromptFilterReviewModel             *string         `json:"prompt_filter_review_model"`
-	PromptFilterReviewTimeoutSeconds    *int            `json:"prompt_filter_review_timeout_seconds"`
-	PromptFilterReviewFailClosed        *bool           `json:"prompt_filter_review_fail_closed"`
-	ClientCompatMode                    *string         `json:"client_compat_mode"`
-	CodexMinCLIVersion                  *string         `json:"codex_min_cli_version"`
-	CodexUserAgentConfig                *string         `json:"codex_user_agent_config"`
-	CodexTelemetryEnabled               *bool           `json:"codex_telemetry_enabled"`
-	CodexTelemetryTimingDebug           *bool           `json:"codex_telemetry_timing_debug"`
-	UsageLogMode                        *string         `json:"usage_log_mode"`
-	UsageLogBatchSize                   *int            `json:"usage_log_batch_size"`
-	UsageLogFlushIntervalSeconds        *int            `json:"usage_log_flush_interval_seconds"`
-	StreamFlushPolicy                   *string         `json:"stream_flush_policy"`
-	StreamFlushIntervalMS               *int            `json:"stream_flush_interval_ms"`
-	FirstTokenMode                      *string         `json:"first_token_mode"`
-	FirstTokenTimeoutSeconds            *int            `json:"first_token_timeout_seconds"`
-	BillingTierPolicy                   *string         `json:"billing_tier_policy"`
-	ModelsListReadMaxBytes              *int64          `json:"models_list_read_max_bytes"`
-	ShowFullUsageNumbers                *bool           `json:"show_full_usage_numbers"`
-	ShowUpstreamModelMismatch           *bool           `json:"show_upstream_model_mismatch"`
-	PublicKeyUsagePageEnabled           *bool           `json:"public_key_usage_page_enabled"`
-	PublicImageStudioPageEnabled        *bool           `json:"public_image_studio_page_enabled"`
-	PublicAccountPortalPageEnabled      *bool           `json:"public_account_portal_page_enabled"`
-	ImageStorageBackend                 *string         `json:"image_storage_backend"`
-	ImageS3Endpoint                     *string         `json:"image_s3_endpoint"`
-	ImageS3Region                       *string         `json:"image_s3_region"`
-	ImageS3Bucket                       *string         `json:"image_s3_bucket"`
-	ImageS3AccessKey                    *string         `json:"image_s3_access_key"`
-	ImageS3SecretKey                    *string         `json:"image_s3_secret_key"`
-	ImageS3Prefix                       *string         `json:"image_s3_prefix"`
-	ImageS3ForcePathStyle               *bool           `json:"image_s3_force_path_style"`
-	AutoPause5hThreshold                *float64        `json:"auto_pause_5h_threshold"`
-	AutoPause7dThreshold                *float64        `json:"auto_pause_7d_threshold"`
-	AutoPause5hGuardBandPercent         *float64        `json:"auto_pause_5h_guard_band_percent"`
-	AutoPause5hGuardConcurrency         *int            `json:"auto_pause_5h_guard_concurrency"`
-	SmartPacingEnabled                  *bool           `json:"smart_pacing_enabled"`
-	SmartPacingMinConcurrency           *int            `json:"smart_pacing_min_concurrency"`
-	SmartPacingWindows                  *string         `json:"smart_pacing_windows"`
-	IgnoreUsageLimitStatus              *bool           `json:"ignore_usage_limit_status"`
-	ResponseCacheLocalMaxBytes          *int64          `json:"response_cache_local_max_bytes"`
-	ResponseCacheLocalMaxEntryBytes     *int64          `json:"response_cache_local_max_entry_bytes"`
-	ResponseCacheReconstructMaxBytes    *int64          `json:"response_cache_reconstruct_max_bytes"`
-	ResponseCacheWritePolicy            *string         `json:"response_cache_write_policy"`
-	ResponseCacheConfigGeneration       rawJSON         `json:"response_cache_config_generation"`
-	RelayModelCooldownMode              *string         `json:"relay_model_cooldown_mode"`
-	RelayModelCooldownSeconds           *int            `json:"relay_model_cooldown_seconds"`
-	RelayModelCooldownBackoffEnabled    *bool           `json:"relay_model_cooldown_backoff_enabled"`
-	OAuthModelCooldownMode              *string         `json:"oauth_model_cooldown_mode"`
-	OAuthModelCooldownSeconds           *int            `json:"oauth_model_cooldown_seconds"`
-	OAuthModelCooldownBackoffEnabled    *bool           `json:"oauth_model_cooldown_backoff_enabled"`
-	OAuthUnsupportedCooldownSeconds     *int            `json:"oauth_unsupported_model_cooldown_seconds"`
-	OutputGuardEnabled                  *bool           `json:"output_guard_enabled"`
-	OutputGuardMaxToolArgumentBytes     *int64          `json:"output_guard_max_tool_argument_bytes"`
-	OutputGuardMaxToolArgumentDeltas    *int            `json:"output_guard_max_tool_argument_deltas"`
-	OutputGuardMaxChannelBytes          *int64          `json:"output_guard_max_channel_bytes"`
-	OutputGuardMaxRequestBytes          *int64          `json:"output_guard_max_request_bytes"`
-	OutputGuardConfigGeneration         rawJSON         `json:"output_guard_config_generation"`
+	PersistentFirstTokenTimeoutSec      *int                             `json:"persistent_first_token_timeout_seconds"`
+	PersistentSilenceExempt             *bool                            `json:"persistent_silence_exempt"`
+	BackgroundResponsesEnabled          *bool                            `json:"background_responses_enabled"`
+	ResponseBindingTTLHours             *int                             `json:"response_binding_ttl_hours"`
+	SiteName                            *string                          `json:"site_name"`
+	SiteLogo                            *string                          `json:"site_logo"`
+	BackgroundImage                     *string                          `json:"background_image"`
+	BackgroundOpacity                   *int                             `json:"background_opacity"`
+	BackgroundBlur                      *int                             `json:"background_blur"`
+	BackgroundGlassOpacity              *int                             `json:"background_glass_opacity"`
+	BackgroundGlassBlur                 *int                             `json:"background_glass_blur"`
+	MaxConcurrency                      *int                             `json:"max_concurrency"`
+	GlobalRPM                           *int                             `json:"global_rpm"`
+	TestModel                           *string                          `json:"test_model"`
+	CodexImagesMainModel                *string                          `json:"codex_images_main_model"`
+	CodexImagesNativeEnabled            *bool                            `json:"codex_images_native_enabled"`
+	TestContent                         *string                          `json:"test_content"`
+	TestConcurrency                     *int                             `json:"test_concurrency"`
+	BackgroundRefreshIntervalMinutes    *int                             `json:"background_refresh_interval_minutes"`
+	UsageProbeMaxAgeMinutes             *int                             `json:"usage_probe_max_age_minutes"`
+	UsageProbeConcurrency               *int                             `json:"usage_probe_concurrency"`
+	UsageProbeResponsesFallbackEnabled  *bool                            `json:"usage_probe_responses_fallback_enabled"`
+	RecoveryProbeIntervalMinutes        *int                             `json:"recovery_probe_interval_minutes"`
+	LazyMode                            *bool                            `json:"lazy_mode"`
+	CodexOAuthKeepaliveEnabled          *bool                            `json:"codex_oauth_keepalive_enabled"`
+	ClaudeOAuthKeepaliveEnabled         *bool                            `json:"claude_oauth_keepalive_enabled"`
+	ProxyURL                            *string                          `json:"proxy_url"`
+	PgMaxConns                          *int                             `json:"pg_max_conns"`
+	RedisPoolSize                       *int                             `json:"redis_pool_size"`
+	AutoCleanUnauthorized               *bool                            `json:"auto_clean_unauthorized"`
+	AutoCleanRateLimited                *bool                            `json:"auto_clean_rate_limited"`
+	AdminSecret                         *string                          `json:"admin_secret"`
+	AutoCleanFullUsage                  *bool                            `json:"auto_clean_full_usage"`
+	AutoCleanError                      *bool                            `json:"auto_clean_error"`
+	AutoCleanExpired                    *bool                            `json:"auto_clean_expired"`
+	AutoResetCreditsEnabled             *bool                            `json:"auto_reset_credits_enabled"`
+	AutoResetCreditsOnExhaustionEnabled *bool                            `json:"auto_reset_credits_on_exhaustion_enabled"`
+	AutoResetCredits5hExhaustionEnabled *bool                            `json:"auto_reset_credits_on_5h_exhaustion_enabled"`
+	AutoResetCreditsBeforeExpiryMin     *int                             `json:"auto_reset_credits_before_expiry_min"`
+	AutoActivate5hWindowEnabled         *bool                            `json:"auto_activate_5h_window_enabled"`
+	ProxyPoolEnabled                    *bool                            `json:"proxy_pool_enabled"`
+	FastSchedulerEnabled                *bool                            `json:"fast_scheduler_enabled"`
+	SchedulerEngine                     *string                          `json:"scheduler_engine"`
+	CodexForceWebsocket                 *bool                            `json:"codex_force_websocket"`
+	CodexRequestCompression             *bool                            `json:"codex_request_compression"`
+	CodexWSWeakNetworkMode              *bool                            `json:"codex_ws_weak_network_mode"`
+	CodexWSKeepaliveEnabled             *bool                            `json:"codex_ws_keepalive_enabled"`
+	CodexWSKeepaliveIntervalSec         *int                             `json:"codex_ws_keepalive_interval_sec"`
+	CodexWSHideUpstreamErrors           *bool                            `json:"codex_ws_hide_upstream_errors"`
+	CodexWSSilentRetryEnabled           *bool                            `json:"codex_ws_silent_retry_enabled"`
+	CodexWSSilentMaxRetries             *int                             `json:"codex_ws_silent_max_retries"`
+	CodexWSSizeRouterEnabled            *bool                            `json:"codex_ws_size_router_enabled"`
+	CodexWSBusyAcquireMaxWaitSec        *int                             `json:"codex_ws_busy_acquire_max_wait_sec"`
+	CodexWSBusyOverflowEnabled          *bool                            `json:"codex_ws_busy_overflow_enabled"`
+	CodexWSBusyPatienceSec              *int                             `json:"codex_ws_busy_patience_sec"`
+	CodexWSStatelessSlots               *int                             `json:"codex_ws_stateless_slots"`
+	CodexWSDownstreamKeepaliveSlots     *int                             `json:"codex_ws_downstream_keepalive_slots"`
+	GithubToken                         *string                          `json:"github_token"`
+	GithubProxyURL                      *string                          `json:"github_proxy_url"`
+	CodexOverloadPauseEnabled           *bool                            `json:"codex_overload_pause_enabled"`
+	CodexOverloadThresholdPercent       *int                             `json:"codex_overload_threshold_percent"`
+	CodexOverloadPauseMinutes           *int                             `json:"codex_overload_pause_minutes"`
+	CodexOverloadWindowMinutes          *int                             `json:"codex_overload_window_minutes"`
+	OverflowAutoCompactEnabled          *bool                            `json:"overflow_auto_compact_enabled"`
+	DisableChatCompletions              *bool                            `json:"disable_chat_completions"`
+	CompactViaResponsesEnabled          *bool                            `json:"compact_via_responses_enabled"`
+	CodexPreflightSSEPassthroughEnabled *bool                            `json:"codex_preflight_sse_passthrough_enabled"`
+	FirstTokenExcludesWsAcquire         *bool                            `json:"first_token_excludes_ws_acquire"`
+	CodexContinueThinkingEnabled        *bool                            `json:"codex_continue_thinking_enabled"`
+	CodexContinueMaxRounds              *int                             `json:"codex_continue_max_rounds"`
+	UTLSShutdownTimeoutMinutes          *int                             `json:"utls_shutdown_timeout_minutes"`
+	CodexCLIVersionSyncEnabled          *bool                            `json:"codex_cli_version_sync_enabled"`
+	CodexCLIVersionSyncIntervalHours    *int                             `json:"codex_cli_version_sync_interval_hours"`
+	SchedulerMode                       *string                          `json:"scheduler_mode"`
+	AffinityMode                        *string                          `json:"affinity_mode"`
+	SessionAffinitySpread               *bool                            `json:"session_affinity_spread"`
+	SessionSlotBufferEnabled            *bool                            `json:"session_slot_buffer_enabled"`
+	SessionSlotBufferSeconds            *int                             `json:"session_slot_buffer_seconds"`
+	GrokAffinityMode                    *string                          `json:"grok_affinity_mode"`
+	GrokProbeEnabled                    *bool                            `json:"grok_probe_enabled"`
+	GrokProbeIntervalMinutes            *int                             `json:"grok_probe_interval_minutes"`
+	GrokMaxRateLimitRetries             *int                             `json:"grok_max_rate_limit_retries"`
+	GrokFollowUpEffortEnabled           *bool                            `json:"grok_follow_up_effort_enabled"`
+	GrokFollowUpToolEffort              *string                          `json:"grok_follow_up_tool_effort"`
+	GrokFollowUpSmallEffort             *string                          `json:"grok_follow_up_small_effort"`
+	GrokQualityGuardEnabled             *bool                            `json:"grok_quality_guard_enabled"`
+	GrokQualityGuardMaxAttempts         *int                             `json:"grok_quality_guard_max_attempts"`
+	GrokQualityGuardHoldTimeoutSec      *int                             `json:"grok_quality_guard_hold_timeout_sec"`
+	GrokQualityGuardOnExhausted         *string                          `json:"grok_quality_guard_on_exhausted"`
+	GrokQualityGuardCooldownHours       *int                             `json:"grok_quality_guard_account_cooldown_hours"`
+	GrokOAuthClientID                   *string                          `json:"grok_oauth_client_id"`
+	AntigravityOAuthClients             *[]antigravityOAuthClientPayload `json:"antigravity_oauth_clients"`
+	AntigravityOAuthClientKey           *string                          `json:"antigravity_oauth_client_key"`
+	MaxRetries                          *int                             `json:"max_retries"`
+	MaxRateLimitRetries                 *int                             `json:"max_rate_limit_retries"`
+	RetryIntervalMS                     *int                             `json:"retry_interval_ms"`
+	TransportRetryPolicy                *string                          `json:"transport_retry_policy"`
+	ContinuousRetryEnabled              *bool                            `json:"continuous_retry_enabled"`
+	ContinuousRetryCatchAll             *bool                            `json:"continuous_retry_catch_all"`
+	ContinuousRetryCategories           *[]string                        `json:"continuous_retry_categories"`
+	ContinuousRetryStatusCodes          *[]int                           `json:"continuous_retry_status_codes"`
+	ContinuousRetryErrorCodes           *[]string                        `json:"continuous_retry_error_codes"`
+	ContinuousRetryMaxDurationSeconds   *int                             `json:"continuous_retry_max_duration_seconds"`
+	CodexFingerprintDefaultMode         *string                          `json:"codex_fingerprint_default_mode"`
+	AllowRemoteMigration                *bool                            `json:"allow_remote_migration"`
+	ModelMapping                        *string                          `json:"model_mapping"`
+	CodexModelMapping                   *string                          `json:"codex_model_mapping"`
+	CodexPlanModelAllowlists            json.RawMessage                  `json:"codex_plan_model_allowlists"`
+	CodexModelAutoSyncMode              *string                          `json:"codex_model_auto_sync_mode"`
+	PayloadRules                        *string                          `json:"payload_rules"`
+	UpstreamHeaderOverrides             json.RawMessage                  `json:"upstream_header_overrides"`
+	ReasoningEffortModels               *string                          `json:"reasoning_effort_models"`
+	ResinURL                            *string                          `json:"resin_url"`
+	ResinPlatformName                   *string                          `json:"resin_platform_name"`
+	PromptFilterEnabled                 *bool                            `json:"prompt_filter_enabled"`
+	PromptFilterMode                    *string                          `json:"prompt_filter_mode"`
+	PromptFilterThreshold               *int                             `json:"prompt_filter_threshold"`
+	PromptFilterStrictThreshold         *int                             `json:"prompt_filter_strict_threshold"`
+	PromptFilterStrictTerminalEnabled   *bool                            `json:"prompt_filter_strict_terminal_enabled"`
+	PromptFilterAdvancedConfig          *string                          `json:"prompt_filter_advanced_config"`
+	PromptFilterLogMatches              *bool                            `json:"prompt_filter_log_matches"`
+	PromptFilterMaxTextLength           *int                             `json:"prompt_filter_max_text_length"`
+	PromptFilterSensitiveWords          *string                          `json:"prompt_filter_sensitive_words"`
+	PromptFilterCustomPatterns          *string                          `json:"prompt_filter_custom_patterns"`
+	PromptFilterCustomPatternsExpected  *string                          `json:"prompt_filter_custom_patterns_expected"`
+	PromptFilterDisabledPatterns        *string                          `json:"prompt_filter_disabled_patterns"`
+	PromptFilterReviewEnabled           *bool                            `json:"prompt_filter_review_enabled"`
+	PromptFilterReviewAPIKey            *string                          `json:"prompt_filter_review_api_key"`
+	PromptFilterReviewBaseURL           *string                          `json:"prompt_filter_review_base_url"`
+	PromptFilterReviewModel             *string                          `json:"prompt_filter_review_model"`
+	PromptFilterReviewTimeoutSeconds    *int                             `json:"prompt_filter_review_timeout_seconds"`
+	PromptFilterReviewFailClosed        *bool                            `json:"prompt_filter_review_fail_closed"`
+	ClientCompatMode                    *string                          `json:"client_compat_mode"`
+	CodexMinCLIVersion                  *string                          `json:"codex_min_cli_version"`
+	CodexUserAgentConfig                *string                          `json:"codex_user_agent_config"`
+	CodexTelemetryEnabled               *bool                            `json:"codex_telemetry_enabled"`
+	CodexTelemetryTimingDebug           *bool                            `json:"codex_telemetry_timing_debug"`
+	UsageLogMode                        *string                          `json:"usage_log_mode"`
+	UsageLogBatchSize                   *int                             `json:"usage_log_batch_size"`
+	UsageLogFlushIntervalSeconds        *int                             `json:"usage_log_flush_interval_seconds"`
+	StreamFlushPolicy                   *string                          `json:"stream_flush_policy"`
+	StreamFlushIntervalMS               *int                             `json:"stream_flush_interval_ms"`
+	FirstTokenMode                      *string                          `json:"first_token_mode"`
+	FirstTokenTimeoutSeconds            *int                             `json:"first_token_timeout_seconds"`
+	BillingTierPolicy                   *string                          `json:"billing_tier_policy"`
+	ModelsListReadMaxBytes              *int64                           `json:"models_list_read_max_bytes"`
+	ShowFullUsageNumbers                *bool                            `json:"show_full_usage_numbers"`
+	ShowUpstreamModelMismatch           *bool                            `json:"show_upstream_model_mismatch"`
+	PublicKeyUsagePageEnabled           *bool                            `json:"public_key_usage_page_enabled"`
+	PublicImageStudioPageEnabled        *bool                            `json:"public_image_studio_page_enabled"`
+	PublicAccountPortalPageEnabled      *bool                            `json:"public_account_portal_page_enabled"`
+	ImageStorageBackend                 *string                          `json:"image_storage_backend"`
+	ImageS3Endpoint                     *string                          `json:"image_s3_endpoint"`
+	ImageS3Region                       *string                          `json:"image_s3_region"`
+	ImageS3Bucket                       *string                          `json:"image_s3_bucket"`
+	ImageS3AccessKey                    *string                          `json:"image_s3_access_key"`
+	ImageS3SecretKey                    *string                          `json:"image_s3_secret_key"`
+	ImageS3Prefix                       *string                          `json:"image_s3_prefix"`
+	ImageS3ForcePathStyle               *bool                            `json:"image_s3_force_path_style"`
+	AutoPause5hThreshold                *float64                         `json:"auto_pause_5h_threshold"`
+	AutoPause7dThreshold                *float64                         `json:"auto_pause_7d_threshold"`
+	AutoPause5hGuardBandPercent         *float64                         `json:"auto_pause_5h_guard_band_percent"`
+	AutoPause5hGuardConcurrency         *int                             `json:"auto_pause_5h_guard_concurrency"`
+	SmartPacingEnabled                  *bool                            `json:"smart_pacing_enabled"`
+	SmartPacingMinConcurrency           *int                             `json:"smart_pacing_min_concurrency"`
+	SmartPacingWindows                  *string                          `json:"smart_pacing_windows"`
+	IgnoreUsageLimitStatus              *bool                            `json:"ignore_usage_limit_status"`
+	ResponseCacheLocalMaxBytes          *int64                           `json:"response_cache_local_max_bytes"`
+	ResponseCacheLocalMaxEntryBytes     *int64                           `json:"response_cache_local_max_entry_bytes"`
+	ResponseCacheReconstructMaxBytes    *int64                           `json:"response_cache_reconstruct_max_bytes"`
+	ResponseCacheWritePolicy            *string                          `json:"response_cache_write_policy"`
+	ResponseCacheConfigGeneration       rawJSON                          `json:"response_cache_config_generation"`
+	RelayModelCooldownMode              *string                          `json:"relay_model_cooldown_mode"`
+	RelayModelCooldownSeconds           *int                             `json:"relay_model_cooldown_seconds"`
+	RelayModelCooldownBackoffEnabled    *bool                            `json:"relay_model_cooldown_backoff_enabled"`
+	OAuthModelCooldownMode              *string                          `json:"oauth_model_cooldown_mode"`
+	OAuthModelCooldownSeconds           *int                             `json:"oauth_model_cooldown_seconds"`
+	OAuthModelCooldownBackoffEnabled    *bool                            `json:"oauth_model_cooldown_backoff_enabled"`
+	OAuthUnsupportedCooldownSeconds     *int                             `json:"oauth_unsupported_model_cooldown_seconds"`
+	OutputGuardEnabled                  *bool                            `json:"output_guard_enabled"`
+	OutputGuardMaxToolArgumentBytes     *int64                           `json:"output_guard_max_tool_argument_bytes"`
+	OutputGuardMaxToolArgumentDeltas    *int                             `json:"output_guard_max_tool_argument_deltas"`
+	OutputGuardMaxChannelBytes          *int64                           `json:"output_guard_max_channel_bytes"`
+	OutputGuardMaxRequestBytes          *int64                           `json:"output_guard_max_request_bytes"`
+	OutputGuardConfigGeneration         rawJSON                          `json:"output_guard_config_generation"`
 
 	BackgroundQuietHours *[]database.BackgroundQuietPeriod `json:"background_quiet_hours"`
 }
@@ -9297,6 +10067,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	runtimeCfg := proxy.CurrentRuntimeSettings()
 	autoResetCreditsEnabled := runtimeCfg.AutoResetCreditsEnabled
 	autoResetCreditsOnExhaustionEnabled := runtimeCfg.AutoResetCreditsOnExhaustionEnabled
+	autoResetCredits5hExhaustionEnabled := runtimeCfg.AutoResetCredits5hExhaustionEnabled
 	autoResetCreditsBeforeExpiryMin := runtimeCfg.AutoResetCreditsBeforeExpiryMin
 	autoActivate5hWindowEnabled := runtimeCfg.AutoActivate5hWindowEnabled
 	// uTLS 优雅关闭等待上限（issue #446）：与自动消费同款，数据库是多实例下的权威来源。
@@ -9304,6 +10075,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	if dbSettings != nil {
 		autoResetCreditsEnabled = dbSettings.AutoResetCreditsEnabled
 		autoResetCreditsOnExhaustionEnabled = dbSettings.AutoResetCreditsOnExhaustionEnabled
+		autoResetCredits5hExhaustionEnabled = dbSettings.AutoResetCredits5hExhaustionEnabled
 		autoResetCreditsBeforeExpiryMin = dbSettings.AutoResetCreditsBeforeExpiryMin
 		autoActivate5hWindowEnabled = dbSettings.AutoActivate5hWindowEnabled
 		utlsShutdownTimeoutMinutes = database.NormalizeUTLSShutdownTimeoutMinutes(dbSettings.UTLSShutdownTimeoutMinutes)
@@ -9317,6 +10089,8 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
 	continuousRetryPolicy := h.store.GetContinuousRetryPolicy()
 	c.JSON(http.StatusOK, settingsResponse{
+		PersistentSettings:                  runtimeCfg.PersistentSettings,
+		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
 		SiteName:                            branding.SiteName,
 		SiteLogo:                            branding.SiteLogo,
 		BackgroundImage:                     bgCfg.Image,
@@ -9352,6 +10126,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
 		LazyMode:                            h.store.GetLazyMode(),
 		CodexOAuthKeepaliveEnabled:          h.store.GetCodexOAuthKeepalive(),
+		ClaudeOAuthKeepaliveEnabled:         h.store.GetClaudeOAuthKeepalive(),
 		ProxyURL:                            h.store.GetProxyURL(),
 		PgMaxConns:                          h.pgMaxConns,
 		RedisPoolSize:                       h.redisPoolSize,
@@ -9364,6 +10139,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		AutoCleanExpired:                    h.store.GetAutoCleanExpired(),
 		AutoResetCreditsEnabled:             autoResetCreditsEnabled,
 		AutoResetCreditsOnExhaustionEnabled: autoResetCreditsOnExhaustionEnabled,
+		AutoResetCredits5hExhaustionEnabled: autoResetCredits5hExhaustionEnabled,
 		AutoResetCreditsBeforeExpiryMin:     autoResetCreditsBeforeExpiryMin,
 		AutoActivate5hWindowEnabled:         autoActivate5hWindowEnabled,
 		ProxyPoolEnabled:                    h.store.GetProxyPoolEnabled(),
@@ -9390,6 +10166,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -9428,6 +10205,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
 		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		UpstreamHeaderOverrides:             runtimeCfg.UpstreamHeaderOverrides.Values(),
 		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
@@ -9440,6 +10218,8 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
 		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
 		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterRecordScope:             promptFilterCfg.RecordScope(),
+		PromptRequestRecordingEnabled:       promptFilterCfg.RecordsRequests(),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
 		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
 		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
@@ -9598,36 +10378,59 @@ func (h *Handler) updatePromptFilterCustomPatterns(c *gin.Context, patterns []pr
 	h.GetSettings(c)
 }
 
+// Inspect the original keys before converting to a map so repeated JSON keys
+// cannot silently replace each other. Case aliases are checked by the proxy.
+func parseUpstreamHeaderOverrides(raw json.RawMessage) (proxy.UpstreamHeaderOverrides, error) {
+	object := gjson.ParseBytes(raw)
+	if !object.IsObject() {
+		return proxy.UpstreamHeaderOverrides{}, fmt.Errorf("upstream_header_overrides 必须是 JSON 对象")
+	}
+	values := make(map[string]string)
+	var invalid error
+	object.ForEach(func(key, value gjson.Result) bool {
+		if _, exists := values[key.Str]; exists || value.Type != gjson.String {
+			invalid = fmt.Errorf("upstream_header_overrides 请求头名称不能重复，值必须是字符串")
+			return false
+		}
+		values[key.Str] = value.Str
+		return true
+	})
+	if invalid != nil {
+		return proxy.UpstreamHeaderOverrides{}, invalid
+	}
+	return proxy.NewUpstreamHeaderOverrides(values)
+}
+
 // parseCodexPlanModelAllowlists decodes a complete replacement. Plan keys mirror
 // the raw account plan filter, including distinct pro, prolite and promax tiers.
 func parseCodexPlanModelAllowlists(raw json.RawMessage) (map[string][]string, error) {
 	var rules map[string][]string
 	if err := json.Unmarshal(raw, &rules); err != nil || rules == nil {
-		return nil, fmt.Errorf("codex_plan_model_allowlists must be a JSON object mapping plans to model lists")
+		return nil, fmt.Errorf("codex_plan_model_allowlists 必须是套餐到模型列表的 JSON 对象")
 	}
 	normalized := make(map[string][]string, len(rules))
 	seen := make(map[string]bool, len(rules))
 	for name, models := range rules {
 		plan := strings.ToLower(strings.TrimSpace(name))
 		if plan == "" || security.ValidateModelName(plan) != nil {
-			return nil, fmt.Errorf("invalid plan identifier: %q", name)
+			return nil, fmt.Errorf("套餐标识无效: %q", name)
 		}
 		if seen[plan] {
-			return nil, fmt.Errorf("duplicate plan identifier: %s", plan)
+			return nil, fmt.Errorf("套餐标识重复: %s", plan)
 		}
 		seen[plan] = true
 		if models == nil {
-			return nil, fmt.Errorf("the model list of plan %s must be an array", plan)
+			return nil, fmt.Errorf("套餐 %s 的模型列表必须是数组", plan)
 		}
 		for _, model := range models {
 			model = strings.TrimSpace(model)
 			if model == "" || security.ValidateModelName(model) != nil {
-				return nil, fmt.Errorf("invalid model name for plan %s: %q", plan, model)
+				return nil, fmt.Errorf("套餐 %s 的模型名称无效: %q", plan, model)
 			}
 		}
 		models = auth.NormalizeAccountModels(models)
 		if len(models) > 200 {
-			return nil, fmt.Errorf("a plan can list at most 200 models")
+			return nil, fmt.Errorf("每个套餐的模型数量不能超过 200")
 		}
 		if len(models) > 0 {
 			normalized[plan] = models
@@ -9669,12 +10472,23 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		}
 		req.CodexImagesMainModel = &normalized
 	}
+	var headerOverrides proxy.UpstreamHeaderOverrides
+	var headerValues map[string]string
+	if req.UpstreamHeaderOverrides != nil {
+		overrides, err := parseUpstreamHeaderOverrides(req.UpstreamHeaderOverrides)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		headerOverrides = overrides
+		headerValues = overrides.Values()
+	}
 	var codexPlanModelAllowlists map[string][]string
 	var codexModelAutoSyncMode string
 	if req.CodexModelAutoSyncMode != nil {
 		codexModelAutoSyncMode = strings.ToLower(strings.TrimSpace(*req.CodexModelAutoSyncMode))
 		if !auth.ValidCodexModelAutoSyncMode(codexModelAutoSyncMode) {
-			writeError(c, http.StatusBadRequest, "codex_model_auto_sync_mode must be off, free or all")
+			writeError(c, http.StatusBadRequest, "codex_model_auto_sync_mode 必须是 off、free 或 all")
 			return
 		}
 	}
@@ -9868,6 +10682,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	modelPricingSyncURL := ""
 	persistedAutoResetCreditsEnabled := false
 	persistedAutoResetCreditsOnExhaustionEnabled := false
+	persistedAutoResetCredits5hExhaustionEnabled := false
 	persistedAutoResetCreditsBeforeExpiryMin := 60
 	persistedAutoActivate5hWindowEnabled := false
 	codexImagesMainModel := ""
@@ -9880,6 +10695,36 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if settingsErr != nil {
 		writeError(c, http.StatusInternalServerError, "读取现有设置失败："+settingsErr.Error())
 		return
+	}
+	persistentChanged := req.PersistentFirstTokenTimeoutSec != nil || req.PersistentSilenceExempt != nil || req.BackgroundResponsesEnabled != nil || req.ResponseBindingTTLHours != nil
+	persistent := database.DefaultPersistentSettings()
+	var persistentJSON string
+	if persistentChanged {
+		if existingSettings != nil {
+			persistent = database.ParsePersistentSettings(existingSettings.PersistentSettingsJSON)
+		}
+		if v := req.PersistentFirstTokenTimeoutSec; v != nil {
+			persistent.PersistentFirstTokenTimeoutSec = *v
+		}
+		if v := req.PersistentSilenceExempt; v != nil {
+			persistent.PersistentSilenceExempt = *v
+		}
+		if v := req.BackgroundResponsesEnabled; v != nil {
+			persistent.BackgroundResponsesEnabled = *v
+		}
+		if v := req.ResponseBindingTTLHours; v != nil {
+			persistent.ResponseBindingTTLHours = *v
+		}
+		if !persistent.Valid() {
+			writeError(c, http.StatusBadRequest, "持续模式首 Token 超时应为 0–86400 秒，响应绑定保留时间应为 25–168 小时")
+			return
+		}
+		encoded, err := json.Marshal(persistent)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "持续模式设置编码失败")
+			return
+		}
+		persistentJSON = string(encoded)
 	}
 	if existingSettings != nil {
 		currentAdminSecret = existingSettings.AdminSecret
@@ -9895,6 +10740,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		modelPricingSyncURL = existingSettings.ModelPricingSyncURL
 		persistedAutoResetCreditsEnabled = existingSettings.AutoResetCreditsEnabled
 		persistedAutoResetCreditsOnExhaustionEnabled = existingSettings.AutoResetCreditsOnExhaustionEnabled
+		persistedAutoResetCredits5hExhaustionEnabled = existingSettings.AutoResetCredits5hExhaustionEnabled
 		persistedAutoResetCreditsBeforeExpiryMin = existingSettings.AutoResetCreditsBeforeExpiryMin
 		persistedAutoActivate5hWindowEnabled = existingSettings.AutoActivate5hWindowEnabled
 		codexImagesMainModel = existingSettings.CodexImagesMainModel
@@ -9985,12 +10831,14 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	previousMaxConcurrency := h.store.GetMaxConcurrency()
 	previousAutoResetCreditsEnabled := runtimeCfg.AutoResetCreditsEnabled
 	previousAutoResetCreditsOnExhaustionEnabled := runtimeCfg.AutoResetCreditsOnExhaustionEnabled
+	previousAutoResetCredits5hExhaustionEnabled := runtimeCfg.AutoResetCredits5hExhaustionEnabled
 	previousAutoResetCreditsBeforeExpiryMin := runtimeCfg.AutoResetCreditsBeforeExpiryMin
 	previousAutoActivate5hWindowEnabled := runtimeCfg.AutoActivate5hWindowEnabled
 	// 数据库是多实例下的权威来源；用持久值作为本次 partial update 的基线，
 	// 避免旧实例保存无关字段时把自动消费配置回滚成自己的陈旧快照。
 	runtimeCfg.AutoResetCreditsEnabled = persistedAutoResetCreditsEnabled
 	runtimeCfg.AutoResetCreditsOnExhaustionEnabled = persistedAutoResetCreditsOnExhaustionEnabled
+	runtimeCfg.AutoResetCredits5hExhaustionEnabled = persistedAutoResetCredits5hExhaustionEnabled
 	runtimeCfg.AutoResetCreditsBeforeExpiryMin = persistedAutoResetCreditsBeforeExpiryMin
 	runtimeCfg.AutoActivate5hWindowEnabled = persistedAutoActivate5hWindowEnabled
 	runtimeCfg.UTLSShutdownTimeoutMin = persistedUTLSShutdownTimeoutMinutes
@@ -10007,6 +10855,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	continuousRetryChanged := req.ContinuousRetryEnabled != nil || req.ContinuousRetryCatchAll != nil || req.ContinuousRetryCategories != nil || req.ContinuousRetryStatusCodes != nil || req.ContinuousRetryErrorCodes != nil || req.ContinuousRetryMaxDurationSeconds != nil
 	utlsShutdownTimeoutMinutes := persistedUTLSShutdownTimeoutMinutes
 	autoResetCreditsChanged := (req.AutoResetCreditsOnExhaustionEnabled != nil && *req.AutoResetCreditsOnExhaustionEnabled != persistedAutoResetCreditsOnExhaustionEnabled) ||
+		(req.AutoResetCredits5hExhaustionEnabled != nil && *req.AutoResetCredits5hExhaustionEnabled != persistedAutoResetCredits5hExhaustionEnabled) ||
 		(req.AutoResetCreditsEnabled != nil && *req.AutoResetCreditsEnabled != persistedAutoResetCreditsEnabled) ||
 		(req.AutoResetCreditsBeforeExpiryMin != nil && *req.AutoResetCreditsBeforeExpiryMin != persistedAutoResetCreditsBeforeExpiryMin)
 	autoActivate5hChanged := req.AutoActivate5hWindowEnabled != nil && *req.AutoActivate5hWindowEnabled != persistedAutoActivate5hWindowEnabled
@@ -10120,6 +10969,11 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 
 	if req.CodexOAuthKeepaliveEnabled != nil {
 		h.store.SetCodexOAuthKeepalive(*req.CodexOAuthKeepaliveEnabled)
+		log.Printf("设置已更新: codex_oauth_keepalive_enabled = %t", *req.CodexOAuthKeepaliveEnabled)
+	}
+	if req.ClaudeOAuthKeepaliveEnabled != nil {
+		h.store.SetClaudeOAuthKeepalive(*req.ClaudeOAuthKeepaliveEnabled)
+		log.Printf("设置已更新: claude_oauth_keepalive_enabled = %t", *req.ClaudeOAuthKeepaliveEnabled)
 	}
 	if req.LazyMode != nil {
 		h.store.SetLazyMode(*req.LazyMode)
@@ -10345,6 +11199,12 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		h.store.SetOverflowAutoCompactEnabled(*req.OverflowAutoCompactEnabled)
 		runtimeCfg.OverflowAutoCompact = *req.OverflowAutoCompactEnabled
 		log.Printf("设置已更新: overflow_auto_compact_enabled = %t", *req.OverflowAutoCompactEnabled)
+	}
+
+	if req.DisableChatCompletions != nil {
+		h.store.SetDisableChatCompletions(*req.DisableChatCompletions)
+		runtimeCfg.DisableChatCompletions = *req.DisableChatCompletions
+		log.Printf("设置已更新: disable_chat_completions = %t", *req.DisableChatCompletions)
 	}
 
 	if req.CompactViaResponsesEnabled != nil {
@@ -10612,6 +11472,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		h.store.SetIgnoreUsageLimitStatus(*req.IgnoreUsageLimitStatus)
 		log.Printf("设置已更新: ignore_usage_limit_status = %t", *req.IgnoreUsageLimitStatus)
 	}
+	if req.AutoResetCredits5hExhaustionEnabled != nil {
+		runtimeCfg.AutoResetCredits5hExhaustionEnabled = *req.AutoResetCredits5hExhaustionEnabled
+	}
 	if req.AutoResetCreditsOnExhaustionEnabled != nil {
 		runtimeCfg.AutoResetCreditsOnExhaustionEnabled = *req.AutoResetCreditsOnExhaustionEnabled
 	}
@@ -10634,6 +11497,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if autoResetCreditsChanged {
 		effectiveRuntimeCfg.AutoResetCreditsEnabled = previousAutoResetCreditsEnabled
 		effectiveRuntimeCfg.AutoResetCreditsOnExhaustionEnabled = previousAutoResetCreditsOnExhaustionEnabled
+		effectiveRuntimeCfg.AutoResetCredits5hExhaustionEnabled = previousAutoResetCredits5hExhaustionEnabled
 		effectiveRuntimeCfg.AutoResetCreditsBeforeExpiryMin = previousAutoResetCreditsBeforeExpiryMin
 	}
 	if autoActivate5hChanged {
@@ -10707,7 +11571,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if req.PromptFilterAdvancedConfig != nil {
 		document, err := promptfilter.MergeAdvancedConfigDocument(promptFilterAdvancedRaw, *req.PromptFilterAdvancedConfig)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "prompt_filter_advanced_config JSON 无效: " + err.Error()})
+			writeError(c, http.StatusBadRequest, "prompt_filter_advanced_config JSON 无效: "+err.Error())
 			return
 		}
 		promptFilterAdvancedRaw = document.Raw
@@ -10864,6 +11728,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 
 	// 持久化保存到数据库
 	systemSettings := &database.SystemSettings{
+		PersistentSettingsJSON:              persistentJSON,
 		SiteName:                            siteName,
 		SiteLogo:                            siteLogo,
 		MaxConcurrency:                      maxConcurrencyToApply,
@@ -10881,6 +11746,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
 		LazyMode:                            h.store.GetLazyMode(),
 		CodexOAuthKeepaliveEnabled:          h.store.GetCodexOAuthKeepalive(),
+		ClaudeOAuthKeepaliveEnabled:         h.store.GetClaudeOAuthKeepalive(),
 		ProxyURL:                            h.store.GetProxyURL(),
 		PgMaxConns:                          h.pgMaxConns,
 		RedisPoolSize:                       h.redisPoolSize,
@@ -10892,6 +11758,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		AutoCleanExpired:                    h.store.GetAutoCleanExpired(),
 		AutoResetCreditsEnabled:             runtimeCfg.AutoResetCreditsEnabled,
 		AutoResetCreditsOnExhaustionEnabled: runtimeCfg.AutoResetCreditsOnExhaustionEnabled,
+		AutoResetCredits5hExhaustionEnabled: runtimeCfg.AutoResetCredits5hExhaustionEnabled,
 		AutoResetCreditsBeforeExpiryMin:     runtimeCfg.AutoResetCreditsBeforeExpiryMin,
 		AutoActivate5hWindowEnabled:         runtimeCfg.AutoActivate5hWindowEnabled,
 		ProxyPoolEnabled:                    h.store.GetProxyPoolEnabled(),
@@ -10918,6 +11785,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -10945,6 +11813,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
 		CodexPlanModelAllowlists:            codexPlanModelAllowlists,
+		UpstreamHeaderOverrides:             headerValues,
 		CodexModelAutoSyncMode:              codexModelAutoSyncMode,
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
@@ -11011,8 +11880,12 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if err != nil {
 		log.Printf("无法持久化保存设置: %v", err)
+		if persistentChanged {
+			writeError(c, http.StatusInternalServerError, "保存持续模式设置失败，设置未生效")
+			return
+		}
 		if req.BackgroundQuietHours != nil {
-			writeError(c, http.StatusInternalServerError, "failed to save the inspection quiet periods; the setting did not take effect")
+			writeError(c, http.StatusInternalServerError, "保存巡检暂停时段失败，设置未生效")
 			return
 		}
 		if outputGuardUpdateRequested {
@@ -11025,7 +11898,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		if req.CodexImagesMainModel != nil || req.CodexImagesNativeEnabled != nil {
-			writeError(c, http.StatusInternalServerError, "failed to save the image settings; they did not take effect")
+			writeError(c, http.StatusInternalServerError, "保存生图设置失败，设置未生效")
 			return
 		}
 		if req.SessionSlotBufferEnabled != nil || req.SessionSlotBufferSeconds != nil {
@@ -11105,9 +11978,21 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			h.store.SetSessionSlotBuffer(time.Duration(sessionSlotBufferSeconds) * time.Second)
 			log.Printf("设置已更新: session_slot_buffer_seconds = %d", sessionSlotBufferSeconds)
 		}
+		if headerValues != nil {
+			runtimeCfg.UpstreamHeaderOverrides = headerOverrides
+		}
 		runtimeCfg.CodexImagesMainModel = codexImagesMainModel
 		runtimeCfg.CodexImagesNativeEnabled = codexImagesNativeEnabled
+		if persistentChanged {
+			runtimeCfg.PersistentSettings = persistent
+		}
 		proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
+			if persistentChanged {
+				current.PersistentSettings = persistent
+			}
+			if headerValues != nil {
+				current.UpstreamHeaderOverrides = headerOverrides
+			}
 			current.CodexImagesMainModel = codexImagesMainModel
 			current.CodexImagesNativeEnabled = codexImagesNativeEnabled
 			return current
@@ -11255,8 +12140,12 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		adminSecretForDisplay = ""
 	}
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
+	// An unrelated save can read another replica's persisted scope without applying it here.
+	activePromptFilter := h.store.GetPromptFilterConfigSnapshot()
 
 	c.JSON(http.StatusOK, settingsResponse{
+		PersistentSettings:                  runtimeCfg.PersistentSettings,
+		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
 		SiteName:                            siteName,
 		SiteLogo:                            siteLogo,
 		BackgroundImage:                     bgCfg.Image,
@@ -11292,6 +12181,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
 		LazyMode:                            h.store.GetLazyMode(),
 		CodexOAuthKeepaliveEnabled:          h.store.GetCodexOAuthKeepalive(),
+		ClaudeOAuthKeepaliveEnabled:         h.store.GetClaudeOAuthKeepalive(),
 		ProxyURL:                            h.store.GetProxyURL(),
 		PgMaxConns:                          h.pgMaxConns,
 		RedisPoolSize:                       h.redisPoolSize,
@@ -11304,6 +12194,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		AutoCleanExpired:                    h.store.GetAutoCleanExpired(),
 		AutoResetCreditsEnabled:             runtimeCfg.AutoResetCreditsEnabled,
 		AutoResetCreditsOnExhaustionEnabled: runtimeCfg.AutoResetCreditsOnExhaustionEnabled,
+		AutoResetCredits5hExhaustionEnabled: runtimeCfg.AutoResetCredits5hExhaustionEnabled,
 		AutoResetCreditsBeforeExpiryMin:     runtimeCfg.AutoResetCreditsBeforeExpiryMin,
 		AutoActivate5hWindowEnabled:         runtimeCfg.AutoActivate5hWindowEnabled,
 		ProxyPoolEnabled:                    h.store.GetProxyPoolEnabled(),
@@ -11330,6 +12221,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -11369,18 +12261,21 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
 		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		UpstreamHeaderOverrides:             runtimeCfg.UpstreamHeaderOverrides.Values(),
 		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
 		ResinPlatformName:                   resinPlatformName,
 		CodexEgress:                         proxy.CurrentCodexEgressSummary(),
-		PromptFilterEnabled:                 promptFilterCfg.Enabled,
+		PromptFilterEnabled:                 activePromptFilter.Enabled,
 		PromptFilterMode:                    promptFilterCfg.Mode,
 		PromptFilterThreshold:               promptFilterCfg.Threshold,
 		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
 		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
 		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterRecordScope:             activePromptFilter.RecordScope(),
+		PromptRequestRecordingEnabled:       activePromptFilter.RecordsRequests(),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
 		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
 		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
@@ -11803,7 +12698,7 @@ type migrateReq struct {
 func parseMigrateRemoteURL(raw string) (*url.URL, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed == nil || parsed.Host == "" {
-		return nil, fmt.Errorf("url must be a complete https address")
+		return nil, fmt.Errorf("url 必须是完整的 https 地址")
 	}
 	switch strings.ToLower(parsed.Scheme) {
 	case "https":
@@ -11812,9 +12707,9 @@ func parseMigrateRemoteURL(raw string) (*url.URL, error) {
 		if isMigrateLoopbackHost(parsed.Hostname()) {
 			return parsed, nil
 		}
-		return nil, fmt.Errorf("plaintext http is only allowed for loopback addresses")
+		return nil, fmt.Errorf("明文 http 仅允许用于本机回环地址")
 	default:
-		return nil, fmt.Errorf("url must be a complete https address")
+		return nil, fmt.Errorf("url 必须是完整的 https 地址")
 	}
 }
 
@@ -11894,30 +12789,30 @@ func sameMigrateOrigin(a, b *url.URL) bool {
 
 func validateMigrateRedirectURL(next, original *url.URL) error {
 	if next == nil || original == nil {
-		return fmt.Errorf("refused invalid redirect")
+		return fmt.Errorf("拒绝无效重定向")
 	}
 	if strings.EqualFold(original.Scheme, "https") && strings.EqualFold(next.Scheme, "http") {
-		return fmt.Errorf("refused to redirect from https to http")
+		return fmt.Errorf("拒绝将 https 重定向到 http")
 	}
 	if !sameMigrateOrigin(original, next) {
-		return fmt.Errorf("refused cross-origin redirect")
+		return fmt.Errorf("拒绝跨源重定向")
 	}
 	if strings.EqualFold(next.Scheme, "http") && !isMigrateLoopbackHost(next.Hostname()) {
-		return fmt.Errorf("plaintext http is only allowed for loopback addresses")
+		return fmt.Errorf("明文 http 仅允许用于本机回环地址")
 	}
 	scheme := strings.ToLower(next.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("refused invalid redirect")
+		return fmt.Errorf("拒绝无效重定向")
 	}
 	return nil
 }
 
 func migrateAccountsCheckRedirect(req *http.Request, via []*http.Request) error {
 	if req == nil || req.URL == nil {
-		return fmt.Errorf("refused invalid redirect")
+		return fmt.Errorf("拒绝无效重定向")
 	}
 	if len(via) == 0 || via[0] == nil || via[0].URL == nil {
-		return fmt.Errorf("refused invalid redirect")
+		return fmt.Errorf("拒绝无效重定向")
 	}
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
@@ -11987,7 +12882,7 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 	}
 
 	if len(remoteAccounts) == 0 {
-		c.JSON(http.StatusOK, gin.H{"message": "远程实例没有可迁移的健康账号", "total": 0, "imported": 0, "duplicate": 0, "failed": 0})
+		c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, "远程实例没有可迁移的健康账号"), "total": 0, "imported": 0, "duplicate": 0, "failed": 0})
 		return
 	}
 
@@ -12032,7 +12927,76 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 func (h *Handler) ListModels(c *gin.Context) {
 	catalog, _ := proxy.ListModelCatalog(c.Request.Context(), h.db)
 	h.addDaybreakCatalogModels(&catalog)
+	catalog.GrokModels = h.grokChannelModels()
+	catalog.AntigravityModels = h.antigravityChannelModels()
+	// The request-facing catalog must not advertise models contributed only by
+	// disabled/banned accounts or models currently marked credits_required.
+	// Keep claudeChannelModels for pricing/history, where those entries remain
+	// useful to operators.
+	catalog.ClaudeModels = h.claudeAvailableChannelModels()
+	catalog.KiroModels = h.kiroChannelModels()
+	catalog.OpenCodeModels = h.openCodeChannelModels()
 	c.JSON(http.StatusOK, catalog)
+}
+
+// grokChannelModels 聚合全部 Grok 账号声明的模型（去重、排序），
+// 供前端在 Key 渠道选 grok 时把模型下拉切成 Grok 选项。
+func (h *Handler) grokChannelModels() []string {
+	if h == nil || h.store == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var models []string
+	for _, account := range h.store.Accounts() {
+		for _, model := range account.GrokModels() {
+			model = strings.TrimSpace(model)
+			key := strings.ToLower(model)
+			if key == "" {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			models = append(models, model)
+		}
+	}
+	sort.Strings(models)
+	return models
+}
+
+func (h *Handler) antigravityChannelModels() []string {
+	seen := make(map[string]struct{})
+	models := make([]string, 0)
+	collect := func(list []string) {
+		for _, model := range list {
+			key := strings.ToLower(strings.TrimSpace(model))
+			if key == "" {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			models = append(models, model)
+		}
+	}
+
+	if h != nil && h.store != nil {
+		for _, account := range h.store.Accounts() {
+			if account == nil || !account.IsAntigravityAPI() {
+				continue
+			}
+			collect(proxy.AntigravityAccountModelIDs(account))
+		}
+	}
+	if len(models) == 0 {
+		collect(proxy.AntigravityPublishedModelIDs(auth.AntigravityDefaultModelIDs()))
+	}
+	// 无论是否有账号，逻辑模型（裸名如 gemini-3.8-flash）均需暴露给定价管理
+	collect(proxy.AntigravityLogicalModelIDs())
+	sort.Strings(models)
+	return models
 }
 
 // SyncModels 从官方 Codex 模型页同步模型注册表。
@@ -12214,7 +13178,7 @@ func (h *Handler) cleanAccountTargets(c *gin.Context, targets []*auth.Account, e
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 	success, _ := h.runCleanAccounts(ctx, targets, eventReason, nil)
-	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("已清理 %d 个账号", success), "cleaned": success})
+	c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, fmt.Sprintf("已清理 %d 个账号", success)), "cleaned": success})
 }
 
 func (h *Handler) streamCleanAccounts(c *gin.Context, targets []*auth.Account, eventReason string) {
@@ -12381,7 +13345,7 @@ func (h *Handler) AddProxies(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":  fmt.Sprintf("成功添加 %d 个代理", inserted),
+		"message":  i18n.ForRequest(c.Request, fmt.Sprintf("成功添加 %d 个代理", inserted)),
 		"inserted": inserted,
 		"total":    len(cleaned),
 	})
@@ -12411,14 +13375,14 @@ func (h *Handler) DeleteProxy(c *gin.Context) {
 	if err := h.applyRetiredProxiesToRuntime(result.DeletedProxyURLs, result.UnboundAccountIDs); err != nil {
 		log.Printf("代理已删除，但代理池刷新失败: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "代理已删除，但代理池刷新失败",
+			"error":   i18n.ForRequest(c.Request, "代理已删除，但代理池刷新失败"),
 			"deleted": result.Deleted,
 			"unbound": result.Unbound,
 		})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"message": "代理已删除",
+		"message": i18n.ForRequest(c.Request, "代理已删除"),
 		"deleted": result.Deleted,
 		"unbound": result.Unbound,
 	})
@@ -12496,10 +13460,10 @@ func (h *Handler) UpdateProxy(c *gin.Context) {
 
 	if err := h.reloadProxyPool(); err != nil {
 		log.Printf("代理已更新，但代理池刷新失败: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "代理已更新，但代理池刷新失败"})
+		writeError(c, http.StatusInternalServerError, "代理已更新，但代理池刷新失败")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "代理已更新"})
+	writeMessage(c, http.StatusOK, "代理已更新")
 }
 
 // BatchDeleteProxies 批量删除代理
@@ -12524,14 +13488,14 @@ func (h *Handler) BatchDeleteProxies(c *gin.Context) {
 	if err := h.applyRetiredProxiesToRuntime(result.DeletedProxyURLs, result.UnboundAccountIDs); err != nil {
 		log.Printf("代理已批量删除，但代理池刷新失败: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "代理已删除，但代理池刷新失败",
+			"error":   i18n.ForRequest(c.Request, "代理已删除，但代理池刷新失败"),
 			"deleted": result.Deleted,
 			"unbound": result.Unbound,
 		})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已删除 %d 个代理", result.Deleted),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已删除 %d 个代理", result.Deleted)),
 		"deleted": result.Deleted,
 		"unbound": result.Unbound,
 	})
@@ -12553,7 +13517,7 @@ func (h *Handler) CleanErrorProxies(c *gin.Context) {
 		if err := h.applyRetiredProxiesToRuntime(result.DeletedProxyURLs, result.UnboundAccountIDs); err != nil {
 			log.Printf("错误代理已清理，但代理池刷新失败: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{
-				"error":   "错误代理已清理，但代理池刷新失败",
+				"error":   i18n.ForRequest(c.Request, "错误代理已清理，但代理池刷新失败"),
 				"cleaned": result.Deleted,
 				"unbound": result.Unbound,
 			})
@@ -12562,7 +13526,7 @@ func (h *Handler) CleanErrorProxies(c *gin.Context) {
 	} else if err := h.reloadProxyPool(); err != nil {
 		log.Printf("错误代理已清理，但代理池刷新失败: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "错误代理已清理，但代理池刷新失败",
+			"error":   i18n.ForRequest(c.Request, "错误代理已清理，但代理池刷新失败"),
 			"cleaned": result.Deleted,
 			"unbound": result.Unbound,
 		})
@@ -12570,7 +13534,7 @@ func (h *Handler) CleanErrorProxies(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已清理 %d 个错误代理并解绑 %d 个账号", result.Deleted, result.Unbound),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已清理 %d 个错误代理并解绑 %d 个账号", result.Deleted, result.Unbound)),
 		"cleaned": result.Deleted,
 		"unbound": result.Unbound,
 	})
@@ -12596,7 +13560,7 @@ func (h *Handler) persistProxyTestResult(ctx context.Context, id int64, expected
 
 func respondProxyTestSaveError(c *gin.Context, err error, probeMessage string) {
 	if errors.Is(err, database.ErrProxyTestTargetChanged) {
-		c.JSON(http.StatusConflict, gin.H{"error": "代理在测试期间已被修改，请重新测试"})
+		writeError(c, http.StatusConflict, "代理在测试期间已被修改，请重新测试")
 		return
 	}
 	if strings.TrimSpace(probeMessage) == "" {
@@ -12604,7 +13568,7 @@ func respondProxyTestSaveError(c *gin.Context, err error, probeMessage string) {
 	}
 	log.Printf("同步代理测试结果失败: probe_error=%q err=%v", probeMessage, err)
 	c.JSON(http.StatusInternalServerError, gin.H{
-		"error": fmt.Sprintf("%s；保存测试结果或刷新代理池失败: %v", probeMessage, err),
+		"error": i18n.ForRequest(c.Request, fmt.Sprintf("%s；保存测试结果或刷新代理池失败: %v", probeMessage, err)),
 	})
 }
 
@@ -12637,7 +13601,7 @@ func (h *Handler) TestProxy(c *gin.Context) {
 		}
 		storedURL := row.URL
 		if strings.TrimSpace(storedURL) != proxyURL {
-			c.JSON(http.StatusConflict, gin.H{"error": "代理已被修改，请刷新后重新测试"})
+			writeError(c, http.StatusConflict, "代理已被修改，请刷新后重新测试")
 			return
 		}
 		expectedURL = storedURL
@@ -12663,5 +13627,5 @@ func (h *Handler) TestProxy(c *gin.Context) {
 			return
 		}
 	}
-	c.JSON(http.StatusOK, result)
+	writeLocalizedJSON(c, http.StatusOK, result)
 }

@@ -19,14 +19,14 @@ const TONE_CLASS: Record<Tone, string> = {
   gray: "bg-zinc-200 text-zinc-700 ring-zinc-400/30 dark:bg-zinc-700/50 dark:text-zinc-300 dark:ring-zinc-500/30",
 };
 
-/** YYYY-MM-DD in the display time zone (the badge shows only the date; the exact time goes in the hover title). */
+/** 显示时区的 YYYY-MM-DD(徽章里只放日期,精确时刻放悬停提示)。 */
 export function formatDate(iso: string | undefined): string {
   if (!iso) return "-";
   if (Number.isNaN(Date.parse(iso))) return "-";
   return formatBeijingTime(iso).slice(0, 10);
 }
 
-/** Decides the badge text and color; null means this account needs no badge. */
+/** 决定徽章文案与颜色;返回 null 表示这条账号不需要展示徽章。 */
 export function describeSubscription(
   sub: SubscriptionStatus | undefined,
   t: (key: string, opts?: Record<string, unknown>) => string,
@@ -76,7 +76,7 @@ export function describeSubscription(
       if (sub.sync_state === "pending") {
         return { label: t("accounts.subscriptionStatusPending"), tone: "blue" };
       }
-      // No expiry information was ever received: offer an entry point only on pages that can refresh manually, and do not show a row of "unknown" on pages without a data source.
+      // 从未拿到任何到期信息:只在能手动刷新的页面给一个入口,别在 Claude 等无数据源的页面刷一排"未知"。
       if (!showUnknown) return null;
       return { label: t("accounts.subscriptionStatusUnknown"), tone: "gray" };
   }

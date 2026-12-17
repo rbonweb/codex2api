@@ -24,7 +24,7 @@ import (
 // 须由 ProbeUsageSnapshot 决定是否用 /responses 探针裁决。
 var errWhamUnauthorized = errors.New("wham usage probe unauthorized")
 
-var errWhamRecoveryUnproven = errors.New("WHAM did not confirm authorization recovery")
+var errWhamRecoveryUnproven = errors.New("WHAM 未确认鉴权恢复")
 
 type usageProbeRequestFunc func(context.Context, *auth.Account, []byte, string, string, string, *proxy.DeviceProfileConfig, http.Header, ...bool) (*http.Response, error)
 
@@ -65,6 +65,26 @@ func (h *Handler) ProbeUsageSnapshot(ctx context.Context, account *auth.Account)
 	if account == nil {
 		return nil
 	}
+	// Claude Code OAuth credentials are Anthropic-only. Never send them to the
+	// ChatGPT WHAM or Responses probe: those endpoints use a different token
+	// issuer and a false 401 would incorrectly quarantine a valid account.
+	if account.IsClaudeOAuth() {
+		return h.probeUsageViaClaudeMessages(ctx, account)
+	}
+	if account.IsAntigravityAPI() {
+		return errors.New("Antigravity 账号请使用专用配额刷新，不能执行 Codex wham 探针")
+	}
+	if account.IsKiro() {
+		_, _, err := h.syncKiroAccount(ctx, account.ID())
+		return err
+	}
+
+	// Grok 账号绝不能走 ChatGPT wham / codex responses 探针——
+	// 否则会用错误的上游把有效 token 判成 unauthorized 并封禁。
+	if account.IsGrokAPI() {
+		return h.probeUsageViaGrokBilling(ctx, account)
+	}
+
 	// Agent Identity 无 AccessToken，wham（Bearer）用不了；直接用 /responses 最小探针
 	// （ExecuteRequest 会用 AgentAssertion 动态签名），从响应头同步用量快照。
 	if account.IsCodexAgentIdentity() {
@@ -123,6 +143,17 @@ func (h *Handler) usageProbeProxy(ctx context.Context, account *auth.Account) (s
 	proxyURL, usable := h.store.ResolveUsableProxyForAccount(account)
 	if !usable {
 		return "", errors.New("the authorization recovery probe has no usable proxy route")
+	}
+	return proxyURL, nil
+}
+
+func (h *Handler) usageProbeProxy(ctx context.Context, account *auth.Account) (string, error) {
+	if !auth.IsCodexAuthorizationRecoveryProbe(ctx, account) {
+		return h.store.ResolveProxyForAccount(account), nil
+	}
+	proxyURL, usable := h.store.ResolveUsableProxyForAccount(account)
+	if !usable {
+		return "", errors.New("鉴权恢复探针没有可用的代理路由")
 	}
 	return proxyURL, nil
 }
@@ -197,7 +228,7 @@ func (h *Handler) probeUsageViaWham(ctx context.Context, account *auth.Account, 
 			return nil // In authoritative mode the caller will continue to Responses.
 		}
 		if !usage.RateLimit.Allowed && !usage.RateLimit.LimitReached {
-			return errors.New("the WHAM response has no explicit usage state")
+			return errors.New("WHAM 响应缺少明确的用量状态")
 		}
 		if usage.RateLimit.Allowed && !usage.RateLimit.LimitReached && !applyUsageLimitedAccountState(h.store, account, state) {
 			auth.ReportCodexAuthorizationProbeSuccess(ctx, account)

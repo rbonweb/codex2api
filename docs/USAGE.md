@@ -1,6 +1,18 @@
-# 使用指南
+# Codex2API 使用指南
 
-管理后台的 `/admin/docs` 提供客户端配置、搜索、参数说明和可复制示例。内容分为快速接入、开发指南、接口参考、故障排查、管理与进阶；章节 URL 可以直接收藏。页面的「复制为 Markdown」包含同一份指南和接口数据，密钥使用占位符；客户端配置区的复制按钮则使用当前选中的真实密钥。
+本指南覆盖首次客户端接入、地址与密钥规范、SDK 开发要点、多媒体与进阶接口以及常见错误速查。
+
+管理后台内置的 `/admin/docs` 提供交互式客户端配置、搜索、参数说明与可复制示例（分为快速接入、开发指南、接口参考、故障排查、管理与进阶，各章节 URL 可直接收藏）。页面右上角的「复制为 Markdown」导出脱敏后的完整文档，客户端配置区的复制按钮则自动填入当前选中的真实密钥。
+
+## 目录
+
+- [完成第一次接入](#完成第一次接入)
+- [地址与密钥](#地址与密钥)
+- [开发指南](#开发指南)
+- [图片、视频与进阶接口](#图片视频与进阶接口)
+- [错误与额度](#错误与额度)
+
+---
 
 ## 完成第一次接入
 
@@ -46,7 +58,8 @@ SDK 示例的基础调用与流式事件按 [OpenAI SDK 文档](https://develope
 | 异步生图 / 编辑 | `POST /v1/images/jobs`、`GET /v1/images/jobs/:id` | 返回 `202 {job: ...}`；同一 API Key 查询 `job.id`，成功后使用 `job.assets[].proxy_url` 下载图片 |
 | 本地 Token 估算 | `/v1/responses/input_tokens` | 不调用上游，用于兼容探测，不作为准确 tokenizer 或计费依据 |
 | 上下文压缩 | `POST /v1/responses/compact` | 提交完整历史，保留返回的压缩项和不透明字段 |
-| Responses WebSocket | `GET /v1/responses` | 通过认证头建立连接后发送 `response.create`；同 `stream_id` 保序、不同独立流并行（最多 16 个活动轮次、32 个命名流）；支持向当前 WebSocket 上游租约发送 `response.interrupt`；`response.append` 与 `response.steer` 返回 `unsupported_feature`，可用下一轮 `response.create` + `previous_response_id` |
+| Responses WebSocket | `GET /v1/responses` | 通过认证头建立连接后发送 `response.create`；同 `stream_id` 保序、不同独立流并行（最多 16 个活动轮次、32 个命名流）；支持向当前 WebSocket 上游租约发送 `response.interrupt`；实时单代理 GPT-6 支持 [追加文字](RESPONSES_COMPATIBILITY.md#websocket-流与续链)，不支持 `response.append` |
+| Responses 后台任务 | `GET /v1/responses/{id}` 和 `POST /v1/responses/{id}/cancel` | 管理员开启后可通过 HTTP 中转创建、轮询、续读或取消，详见 [后台任务](API.md#responses-后台任务) |
 
 GPT Image 2.5 的 Flare / Sunburst 支持 `auto/low/medium/high/xhigh/max`；省略模型仍默认 `gpt-image-2`。`-2k/-4k` 是网关尺寸档位别名。直接通过 Responses 生图时，顶层 `model` 是文本驱动，`tools[].model` 是图片模型。完整参数见 [Images](API.md#3-images)。
 

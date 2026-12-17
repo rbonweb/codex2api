@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +20,8 @@ import (
 // Store only capability fields. Instructions, credentials and provider-specific
 // opaque payloads from the model descriptor are never persisted or synthesized.
 var codexCapabilityKinds = map[string]string{
-	"supports_search_tool": "bool", "use_responses_lite": "bool", "prefer_websockets": "bool",
+	"supports_reasoning_effort_updates": "bool",
+	"supports_search_tool":              "bool", "use_responses_lite": "bool", "prefer_websockets": "bool",
 	"supports_parallel_tool_calls": "bool", "support_verbosity": "bool",
 	"experimental_supported_tools": "string_list",
 	"apply_patch_tool_type":        "string", "comp_hash": "string", "tool_mode": "string",
@@ -157,31 +159,36 @@ func (h *Handler) learnModelCapabilitiesAsync(account *auth.Account, body []byte
 	if account == nil {
 		return
 	}
-	h.learnModelCapabilitiesAsyncAtGeneration(account, account.GetCredentialGeneration(), body)
+	h.learnModelCapabilitiesAsyncAtObservation(account, database.ModelCapabilitySnapshot{
+		AccountID: account.ID(), CredentialGeneration: account.GetCredentialGeneration(), ObservedAt: time.Now().UnixNano(),
+	}, body)
 }
 
-func (h *Handler) learnModelCapabilitiesAsyncAtGeneration(account *auth.Account, generation int64, body []byte) {
-	if h == nil || h.db == nil || account == nil {
+func capabilityLearnKey(db *database.DB, snapshot database.ModelCapabilitySnapshot) string {
+	return fmt.Sprintf("%p:%d:%d", db, snapshot.AccountID, snapshot.CredentialGeneration)
+}
+
+func (h *Handler) learnModelCapabilitiesAsyncAtObservation(account *auth.Account, snapshot database.ModelCapabilitySnapshot, body []byte) {
+	if h == nil || h.db == nil || account == nil || account.IsRelayStyle() {
 		return
 	}
-	models := parseCodexModelCapabilities(body)
-	if len(models) == 0 {
+	snapshot.Models = parseCodexModelCapabilities(body)
+	if len(snapshot.Models) == 0 {
 		return
 	}
-	observed := time.Now()
-	snapshot := database.ModelCapabilitySnapshot{AccountID: account.ID(), CredentialGeneration: generation, ObservedAt: observed.UnixNano(), Models: models}
-	key := fmt.Sprintf("%p:%d:%d", h.db, snapshot.AccountID, snapshot.CredentialGeneration)
+	now := time.Now()
+	key := capabilityLearnKey(h.db, snapshot)
 	hash := sha256.Sum256(body)
 	capabilityLearnCache.Lock()
 	previous := capabilityLearnCache.entries[key]
-	if previous.hash == hash && observed.Before(previous.expires) {
+	if previous.hash == hash && now.Before(previous.expires) {
 		capabilityLearnCache.Unlock()
 		return
 	}
 	if len(capabilityLearnCache.entries) >= 1024 {
 		clear(capabilityLearnCache.entries)
 	}
-	capabilityLearnCache.entries[key] = capabilityLearnEntry{hash: hash, expires: observed.Add(time.Minute)}
+	capabilityLearnCache.entries[key] = capabilityLearnEntry{hash: hash, expires: now.Add(time.Minute)}
 	capabilityLearnCache.Unlock()
 	forget := func() {
 		capabilityLearnCache.Lock()
@@ -214,7 +221,15 @@ func (manifest *CodexModelsManifest) SaveCapabilities(ctx context.Context, db *d
 	if len(snapshot.Models) == 0 {
 		return fmt.Errorf("manifest contains no Codex model capabilities")
 	}
-	return saveModelCapabilitySnapshot(ctx, db, manifest.capabilityAccount, snapshot)
+	if err := saveModelCapabilitySnapshot(ctx, db, manifest.capabilityAccount, snapshot); err != nil {
+		return err
+	}
+	// A manual sync can change the stored descriptor between two identical
+	// client fetches. Let the next observed response publish its fields again.
+	capabilityLearnCache.Lock()
+	delete(capabilityLearnCache.entries, capabilityLearnKey(db, snapshot))
+	capabilityLearnCache.Unlock()
+	return nil
 }
 
 func saveModelCapabilitySnapshot(ctx context.Context, db *database.DB, account *auth.Account, snapshot database.ModelCapabilitySnapshot) error {
@@ -295,17 +310,7 @@ func intersectCodexCapabilities(candidates []map[string]json.RawMessage) map[str
 			for _, raw := range values[1:] {
 				var other []json.RawMessage
 				_ = json.Unmarshal(raw, &other)
-				keys := make(map[string]bool)
-				for _, item := range other {
-					keys[capabilityListKey(item)] = true
-				}
-				next := make([]json.RawMessage, 0, len(shared))
-				for _, item := range shared {
-					if keys[capabilityListKey(item)] {
-						next = append(next, item)
-					}
-				}
-				shared = next
+				shared = intersectCapabilityList(shared, other, capabilityListKey)
 			}
 			result[name], _ = json.Marshal(shared)
 		case "string":
@@ -323,6 +328,21 @@ func intersectCodexCapabilities(candidates []map[string]json.RawMessage) map[str
 	return result
 }
 
+// Keep the first declaration's order and descriptions when matching by value.
+func intersectCapabilityList[T any](left, right []T, key func(T) string) []T {
+	keys := make(map[string]bool, len(right))
+	for _, item := range right {
+		keys[key(item)] = true
+	}
+	shared := make([]T, 0, len(left))
+	for _, item := range left {
+		if keys[key(item)] {
+			shared = append(shared, item)
+		}
+	}
+	return shared
+}
+
 func (h *Handler) applyStoredModelCapabilities(ctx context.Context, row *database.APIKeyRow, body []byte) []byte {
 	return h.applyModelCapabilities(ctx, row, body, false)
 }
@@ -331,6 +351,27 @@ func (h *Handler) applyStoredModelCapabilities(ctx context.Context, row *databas
 // observation must never add tools or limits that this descriptor removed.
 func (h *Handler) applyUpstreamModelCapabilities(ctx context.Context, row *database.APIKeyRow, body []byte) []byte {
 	return h.applyModelCapabilities(ctx, row, body, true)
+}
+
+// The Codex and public Responses endpoints support Astra audio. An unknown
+// relay must declare it independently, even with a live Codex descriptor.
+func astraDefaultAudio(account *auth.Account, target string) bool {
+	if !isGPT63AstraModel(target) {
+		return false
+	}
+	if !account.IsRelayStyle() {
+		return true
+	}
+	if !account.IsOpenAIResponsesAPI() {
+		return false
+	}
+	base, _ := account.OpenAIResponsesCredentials()
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	return host == "api.openai.com" || strings.HasSuffix(host, ".api.openai.com")
 }
 
 func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIKeyRow, body []byte, upstream bool) []byte {
@@ -386,6 +427,8 @@ func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIK
 		eligible := 0
 		websocketEligible := accountFilterForResponsesWebSocket(slug)
 		allWebsocketEligible := true
+		astra := isGPT63AstraModel(slug)
+		allAudioEligible := true
 		for _, account := range accounts {
 			if !filter(account) {
 				continue
@@ -401,10 +444,15 @@ func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIK
 			if observed {
 				fields, observed = snapshot.Models[strings.ToLower(strings.TrimSpace(target))]
 			}
+			if astra && !astraDefaultAudio(account, target) {
+				if raw := fields["input_modalities"]; !validCodexCapability("modalities", raw) || !gjson.GetBytes(raw, `#(=="audio")`).Exists() {
+					allAudioEligible = false
+				}
+			}
 			// Against a live descriptor, an account without a current observation
 			// of this model (new or rotated credentials have not been seen yet) is unknown rather than a
 			// downgrade. Request-side gates still handle such accounts per call.
-			if upstream && snapshotsLoaded && !observed {
+			if upstream && snapshotsLoaded && !observed && !account.IsKiro() {
 				continue
 			}
 			validated := make(map[string]json.RawMessage)
@@ -422,6 +470,14 @@ func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIK
 					}
 				}
 			}
+			if astra && !upstream && snapshotsLoaded && !observed && astraDefaultAudio(account, target) {
+				validated["input_modalities"] = json.RawMessage(`["text","image","audio"]`)
+			}
+			// Kiro advertises image input and parallel calls without per-model capability selection.
+			if account.IsKiro() {
+				validated["supports_parallel_tool_calls"] = json.RawMessage("true")
+				validated["input_modalities"] = json.RawMessage(`["text","image"]`)
+			}
 			candidates = append(candidates, validated)
 		}
 		if upstream {
@@ -432,6 +488,21 @@ func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIK
 			candidates = append(candidates, live)
 		}
 		effective := intersectCodexCapabilities(candidates)
+		if astra && !allAudioEligible {
+			var inputs []string
+			if raw := effective["input_modalities"]; json.Unmarshal(raw, &inputs) == nil && len(inputs) > 0 {
+				allowed := inputs[:0]
+				for _, v := range inputs {
+					if v != "audio" {
+						allowed = append(allowed, v)
+					}
+				}
+				if len(allowed) == 0 {
+					allowed = []string{"text"}
+				}
+				effective["input_modalities"], _ = json.Marshal(allowed)
+			}
+		}
 		// Unknown observations cannot widen the transports actually available
 		// to this key.
 		if !allWebsocketEligible {
@@ -467,7 +538,29 @@ func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIK
 }
 
 func codexManifestCapabilityAccountFilter(row *database.APIKeyRow, model string) auth.AccountFilter {
-	return accountFilterForResponsesModel(model, true)
+	filter := excludeClaudeAccountsFilter(accountFilterForResponsesModel(model, true))
+	if row == nil {
+		return filter
+	}
+	return func(account *auth.Account) bool {
+		if !filter(account) {
+			return false
+		}
+		switch row.Limits.ResolveUpstreamChannel() {
+		case database.UpstreamChannelCodex:
+			return !account.IsGrokAPI() && !account.IsAntigravityAPI() && !account.IsClaudeOAuth() && !account.IsKiro()
+		case database.UpstreamChannelGrok:
+			return grokChannelAccountFilter(model)(account)
+		case database.UpstreamChannelKiro:
+			return kiroChannelAccountFilterWithGate(model, enforceModelRateLimits)(account)
+		case database.UpstreamChannelAntigravity:
+			return antigravityChannelAccountFilter(model)(account)
+		case database.UpstreamChannelClaude:
+			return false // This provider serves native Messages, not Responses.
+		default:
+			return true
+		}
+	}
 }
 
 func restoreModelCapabilities(store *auth.Store, db *database.DB) {

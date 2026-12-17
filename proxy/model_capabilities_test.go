@@ -71,6 +71,48 @@ func TestCodexManifestSaveCapabilitiesUsesObservedGeneration(t *testing.T) {
 	}
 }
 
+func TestReasoningDeclarationOrdersAsyncAndManualManifestObservations(t *testing.T) {
+	db := newTestModelRegistryDB(t)
+	ctx := context.Background()
+	id, err := db.InsertAccount(ctx, "caps", "sync-refresh", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.GetAccountByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := &auth.Account{DBID: id, CredentialGeneration: row.CredentialGeneration}
+	manifest := func(at int64, level string) *CodexModelsManifest {
+		return &CodexModelsManifest{
+			Body:              fmt.Appendf(nil, `{"models":[{"slug":"gpt-6.2-sol","supported_reasoning_levels":[%q],"default_reasoning_level":%q}]}`, level, level),
+			capabilityAccount: account,
+			capabilitySnapshot: database.ModelCapabilitySnapshot{
+				AccountID: id, CredentialGeneration: row.CredentialGeneration, ObservedAt: at,
+			},
+		}
+	}
+	h := &Handler{db: db}
+	h.learnFetchedManifestAsync(manifest(10, "high"))
+	if err := manifest(20, "low").SaveCapabilities(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	h.learnFetchedManifestAsync(manifest(30, "high"))
+	h.learnFetchedManifestAsync(manifest(15, "medium"))
+	if !db.DrainBackgroundTasks(5 * time.Second) {
+		t.Fatal("capability writes did not finish")
+	}
+	snapshots, err := db.ListModelCapabilities(ctx, []int64{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := snapshots[id]
+	levels, defaultLevel := got.ReasoningDeclaration("gpt-6.2-sol")
+	if got.ObservedAt != 30 || string(levels) != `["high"]` || string(defaultLevel) != `"high"` {
+		t.Fatalf("got time %d, levels %s, default %s", got.ObservedAt, levels, defaultLevel)
+	}
+}
+
 func TestStoredModelCapabilitiesRestoreAndScope(t *testing.T) {
 	db := newTestModelRegistryDB(t)
 	ctx := context.Background()
@@ -295,4 +337,18 @@ func TestStoredCapabilitiesUnknownAndCredentialGenerationAreConservative(t *test
 		withoutDB := NewHandler(store, nil, nil, nil)
 		assertUnknown(t, withoutDB.applyUpstreamModelCapabilities(ctx, &database.APIKeyRow{ID: 1}, []byte(`{"models":[{"slug":"gpt-6-astra","use_responses_lite":true,"prefer_websockets":true,"experimental_supported_tools":["function"],"context_window":1000}]}`)))
 	})
+}
+
+func TestStoredCapabilitiesKeepKiroParallelToolCalls(t *testing.T) {
+	store := auth.NewStore(nil, nil, nil)
+	store.AddAccount(&auth.Account{DBID: 9400, UpstreamType: auth.UpstreamKiro, AccessToken: "at", Status: auth.StatusReady, Models: []string{"gpt-5.6-luna"}, Kiro: auth.KiroCredential{ImageModels: []string{"gpt-5.6-luna"}}})
+	h := NewHandler(store, newTestModelRegistryDB(t), nil, nil)
+	body, err := buildScopedCodexManifest([]api.Model{{ID: "gpt-5.6-luna", OwnedBy: "kiro"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := h.applyStoredModelCapabilities(context.Background(), &database.APIKeyRow{ID: 1}, body)
+	if !gjson.GetBytes(got, "models.0.supports_parallel_tool_calls").Bool() || gjson.GetBytes(got, "models.0.input_modalities").Raw != `["text","image"]` {
+		t.Fatalf("Kiro-served Codex slug lost parallel tool calls or image input: %s", got)
+	}
 }

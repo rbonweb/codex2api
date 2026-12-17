@@ -19,6 +19,9 @@ var modelVersionNumberRE = regexp.MustCompile(`\d+`)
 
 // preferredBillingModelOrder 定价列表优先展示 GPT-6，再展示 GPT-5.6。
 var preferredBillingModelOrder = []string{
+	"gpt-6.3-astra",
+	"gpt-6.2-astra",
+	"gpt-6.2-sol",
 	"gpt-6-astra",
 	"gpt-6-sol",
 	"gpt-6-luna",
@@ -125,6 +128,66 @@ func sortModelKeysNewestFirst(keys []string) {
 	})
 }
 
+// grokBillingModelIDs 返回定价页要展示的 Grok 模型：各 Grok 账号声明白名单的并集，
+// 外加默认集（只要存在未声明白名单的 Grok 账号——这类账号按默认集对外放行）。
+// 没有 Grok 账号时返回空，纯 Codex 部署的定价页不受影响。
+func (h *Handler) grokBillingModelIDs() []string {
+	if h == nil || h.store == nil {
+		return nil
+	}
+	ids := h.grokChannelModels()
+	// 默认集按凭据类型不同（OAuth 走 CLI 通道、API Key 走公开 API），
+	// 两种通道各取一次，不能见到第一个未声明账号就收工。
+	oauthCovered, apiKeyCovered := false, false
+	for _, account := range h.store.Accounts() {
+		if !account.IsGrokAPI() || len(account.GrokModels()) > 0 {
+			continue
+		}
+		isAPIKey := account.GrokAuthKind() == auth.GrokAuthKindAPIKey
+		if (isAPIKey && apiKeyCovered) || (!isAPIKey && oauthCovered) {
+			continue
+		}
+		if isAPIKey {
+			apiKeyCovered = true
+		} else {
+			oauthCovered = true
+		}
+		ids = append(ids, proxy.DefaultGrokModelIDsForAccount(account)...)
+		if oauthCovered && apiKeyCovered {
+			break
+		}
+	}
+	return ids
+}
+
+// grokDefaultDisplayModelIDs 是定价页始终展示的 Grok 内置模型集(即使没有 Grok 账号),
+// 与 Codex 内置模型的常显行为对齐。取 OAuth 与 API Key 两套文本默认集的并集(后者为超集),
+// 再并入生图/生视频默认集:媒体模型按单位(张/秒)计费,同样需要常显的定价入口。
+func grokDefaultDisplayModelIDs() []string {
+	ids := make([]string, 0, 16)
+	ids = append(ids, auth.GrokOAuthDefaultModelIDs()...)
+	ids = append(ids, auth.GrokAPIKeyDefaultModelIDs()...)
+	ids = append(ids, auth.GrokImageDefaultModelIDs()...)
+	ids = append(ids, auth.GrokVideoDefaultModelIDs()...)
+	return ids
+}
+
+// claudeDefaultDisplayModelIDs 是定价页始终展示的 Claude 内置模型集（即使尚未配置 Claude 账号），
+// 与 Codex、Grok、Antigravity、OpenCode 的常显行为对齐。
+func claudeDefaultDisplayModelIDs() []string {
+	return []string{
+		"claude-fable-5-1",
+		"claude-fable-5",
+		"claude-sonnet-5",
+		"claude-opus-4-7",
+		"claude-opus-4-6",
+		"claude-opus-4-5",
+		"claude-sonnet-4-6",
+		"claude-sonnet-4-5",
+		"claude-haiku-4-5",
+	}
+}
+
 // modelPricingRow 是定价管理页每个规范模型的一行：当前生效价 + 来源。
 type modelPricingRow struct {
 	Model          string                        `json:"model"`
@@ -162,21 +225,60 @@ func (h *Handler) ListModelPricing(c *gin.Context) {
 	}
 
 	keys := collect(h.codexPricingModelIDs(ctx))
-	// 每个渠道内按新版本在前排序。
-	sortModelKeysNewestFirst(keys)
-
-	rows := make([]modelPricingRow, 0, len(keys))
+	// Grok 模型不在 Codex 注册表里，但同样对外暴露、同样按 token 计费，
+	// 单独并进来，否则定价页看不到 grok-4.5 这类模型。
+	seen := make(map[string]struct{}, len(keys))
 	for _, key := range keys {
-		canonicalModel := database.PricingAliasTarget(key)
-		rows = append(rows, modelPricingRow{
-			Model:          key,
-			Channel:        database.UpstreamChannelCodex,
-			Source:         database.ModelPricingSourceFor(key),
-			Pricing:        database.ModelPricingOverrideFromPricing(database.GetModelPricing(key), database.ModelPricingSourceFor(key)),
-			CanonicalModel: canonicalModel,
-			IsAlias:        canonicalModel != "",
-		})
+		seen[key] = struct{}{}
 	}
+	dedup := func(ids []string) []string {
+		out := make([]string, 0)
+		for _, key := range collect(ids) {
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, key)
+		}
+		return out
+	}
+	// Grok / Claude 内置默认模型始终并入，使定价页像 Codex 内置模型一样常显各主流渠道家族，
+	// 即使当前尚未配置对应账号；Claude 先于 Antigravity/Kiro/OpenCode 去重，确保原生 claude-* 归属 Claude 渠道。
+	grokKeys := dedup(append(h.grokBillingModelIDs(), grokDefaultDisplayModelIDs()...))
+	claudeKeys := dedup(append(h.claudeChannelModels(), claudeDefaultDisplayModelIDs()...))
+	antigravityKeys := dedup(h.antigravityChannelModels())
+	kiroKeys := dedup(h.kiroChannelModels())
+	openCodeKeys := dedup(h.openCodeChannelModels())
+
+	// 每个渠道内按新版本在前排序；渠道之间整体拼接,避免版本号交叉穿插。
+	sortModelKeysNewestFirst(keys)
+	sortModelKeysNewestFirst(claudeKeys)
+	sortModelKeysNewestFirst(grokKeys)
+	sortModelKeysNewestFirst(antigravityKeys)
+	sortModelKeysNewestFirst(kiroKeys)
+	sortModelKeysNewestFirst(openCodeKeys)
+
+	rows := make([]modelPricingRow, 0, len(keys)+len(claudeKeys)+len(grokKeys)+len(antigravityKeys)+len(kiroKeys)+len(openCodeKeys))
+	appendRows := func(modelKeys []string, channel string) {
+		for _, key := range modelKeys {
+			canonicalModel := database.PricingAliasTarget(key)
+			rows = append(rows, modelPricingRow{
+				Model:          key,
+				Channel:        channel,
+				Source:         database.ModelPricingSourceFor(key),
+				Pricing:        database.ModelPricingOverrideFromPricing(database.GetModelPricing(key), database.ModelPricingSourceFor(key)),
+				CanonicalModel: canonicalModel,
+				IsAlias:        canonicalModel != "",
+				MediaUnit:      database.MediaBillingUnit(key),
+			})
+		}
+	}
+	appendRows(keys, database.UpstreamChannelCodex)
+	appendRows(claudeKeys, database.UpstreamChannelClaude)
+	appendRows(grokKeys, database.UpstreamChannelGrok)
+	appendRows(antigravityKeys, database.UpstreamChannelAntigravity)
+	appendRows(kiroKeys, database.UpstreamChannelKiro)
+	appendRows(openCodeKeys, database.UpstreamChannelOpenCode)
 
 	syncURL := ""
 	if s, err := h.db.GetSystemSettings(ctx); err == nil && s != nil {

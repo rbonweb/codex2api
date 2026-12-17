@@ -34,6 +34,11 @@ const (
 // modelRefreshChannelOrder 固定渠道展示顺序，与定价页分组顺序一致。
 var modelRefreshChannelOrder = []string{
 	database.UpstreamChannelCodex,
+	database.UpstreamChannelClaude,
+	database.UpstreamChannelGrok,
+	database.UpstreamChannelAntigravity,
+	database.UpstreamChannelKiro,
+	database.UpstreamChannelOpenCode,
 }
 
 // channelModelRefreshResult 是单个渠道的刷新结果。
@@ -87,7 +92,7 @@ func (h *Handler) RefreshAllModels(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), modelRefreshAllTimeout)
 	defer cancel()
 	if c.Query("stream") != "1" {
-		c.JSON(http.StatusOK, h.runRefreshAllModels(ctx, nil))
+		writeLocalizedJSON(c, http.StatusOK, h.runRefreshAllModels(ctx, nil))
 		return
 	}
 	setupSSE(c)
@@ -183,14 +188,38 @@ func orderedModelRefreshChannels(results map[string]channelModelRefreshResult) [
 
 func (h *Handler) defaultModelRefreshFuncs() map[string]channelModelRefreshFunc {
 	return map[string]channelModelRefreshFunc{
-		database.UpstreamChannelCodex: h.refreshCodexChannelModels,
+		database.UpstreamChannelCodex:       h.refreshCodexChannelModels,
+		database.UpstreamChannelClaude:      h.refreshClaudeChannelModels,
+		database.UpstreamChannelGrok:        h.refreshGrokChannelModels,
+		database.UpstreamChannelAntigravity: h.refreshAntigravityChannelModels,
+		database.UpstreamChannelKiro:        h.refreshKiroChannelModels,
+		database.UpstreamChannelOpenCode:    h.refreshOpenCodeChannelModels,
 	}
 }
 
 // modelPricingCatalogKeys 返回定价页/模型目录当前展示的全部规范模型键（各渠道拼接），
 // 与 ListModelPricing 的口径一致。
 func (h *Handler) modelPricingCatalogKeys(ctx context.Context) []string {
-	return modelPricingManagementKeys(h.codexPricingModelIDs(ctx))
+	keys := modelPricingManagementKeys(h.codexPricingModelIDs(ctx))
+	seen := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		seen[key] = struct{}{}
+	}
+	appendUnique := func(ids []string) {
+		for _, key := range modelPricingManagementKeys(ids) {
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+	}
+	appendUnique(append(h.grokBillingModelIDs(), grokDefaultDisplayModelIDs()...))
+	appendUnique(append(h.claudeChannelModels(), claudeDefaultDisplayModelIDs()...))
+	appendUnique(h.antigravityChannelModels())
+	appendUnique(h.kiroChannelModels())
+	appendUnique(h.openCodeChannelModels())
+	return keys
 }
 
 // newlyAddedModels 返回 after 中有而 before 中没有的模型（忽略大小写），已排序。

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
 	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/codex2api/security"
 	"github.com/google/uuid"
@@ -152,13 +153,21 @@ func evictExpiredClients() {
 		if !idle && !aged {
 			return true
 		}
-		// LoadAndDelete 保证只有一个清理者真正释放这个 entry；被并发的
-		// getPooledClient 换上的新 entry 不会被误删。
-		if actual, ok := clientPool.LoadAndDelete(key); ok {
-			released := actual.(*poolEntry)
-			releaseEvictedClient(released.client)
+		// lastUsed only records a checkout. A long, even actively streaming,
+		// response can outlive that TTL. Never start a timed GOAWAY for such
+		// a stream; close idle sockets and recheck the busy client next sweep.
+		if rt, ok := entry.client.Transport.(*utlsRoundTripper); ok {
+			if rt.closeIdleConnections(utlsCloseIdleGrace) && entry.lastUsed.Load() < cutoff {
+				clientPool.CompareAndDelete(key, entry)
+			}
+			return true
+		}
+		// Only release the entry we observed. A concurrent recycle may already
+		// have replaced it with a new client for the same account.
+		if clientPool.CompareAndDelete(key, entry) {
+			releaseEvictedClient(entry.client)
 			if aged && !idle {
-				log.Printf("[CodexTransport] 连接寿命到期轮转: key=%s age=%s", key, time.Duration(nowNanos-released.createdAt).Truncate(time.Second))
+				log.Printf("[CodexTransport] 连接寿命到期轮转: key=%s age=%s", key, time.Duration(nowNanos-entry.createdAt).Truncate(time.Second))
 			}
 		}
 		return true
@@ -202,6 +211,21 @@ func clientPoolKey(account *auth.Account, proxyURL, transportMode string) string
 	return fmt.Sprintf("%d|%s|%s", account.ID(), strings.TrimSpace(proxyURL), transportMode)
 }
 
+const standardResponseHeaderTimeout = 5 * time.Minute
+
+func clientRouteKey(account *auth.Account, proxyURL, transportMode string, accountBound bool, headerWait time.Duration) string {
+	key := clientPoolKey(account, proxyURL, transportMode)
+	if accountBound {
+		key = "account-bound|" + key
+	}
+	// A transport is shared across requests and must never be reconfigured
+	// in place. Isolate only requests that need a longer wait for HTTP headers.
+	if transportMode == codexTransportModeStandard && headerWait > standardResponseHeaderTimeout {
+		key = "header-wait=" + headerWait.String() + "|" + key
+	}
+	return key
+}
+
 func shouldRecyclePooledClient(err error) bool {
 	if err == nil {
 		return false
@@ -214,14 +238,11 @@ func shouldRecyclePooledClient(err error) bool {
 }
 
 func recyclePooledClient(account *auth.Account, proxyURL string) {
-	recyclePooledClientForRoute(account, proxyURL, false)
+	recyclePooledClientForRoute(account, proxyURL, false, 0)
 }
 
-func recyclePooledClientForRoute(account *auth.Account, proxyURL string, accountBound bool) {
-	key := clientPoolKey(account, proxyURL, codexTransportModeFromEnv())
-	if accountBound {
-		key = "account-bound|" + key
-	}
+func recyclePooledClientForRoute(account *auth.Account, proxyURL string, accountBound bool, headerWait time.Duration) {
+	key := clientRouteKey(account, proxyURL, codexTransportModeFromEnv(), accountBound, headerWait)
 	if v, ok := clientPool.LoadAndDelete(key); ok {
 		releaseEvictedClient(v.(*poolEntry).client)
 	}
@@ -248,7 +269,7 @@ func newCodexStandardTransport(proxyURL string) http.RoundTripper {
 	transport.IdleConnTimeout = 90 * time.Second
 	// 兜住"连接建立后上游迟迟不回响应头"的假死场景。响应头（含 SSE 的
 	// 200 头）在正常情况下远早于首 token 到达，5 分钟已非常宽裕。
-	transport.ResponseHeaderTimeout = 5 * time.Minute
+	transport.ResponseHeaderTimeout = standardResponseHeaderTimeout
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}
@@ -321,15 +342,12 @@ func logCodexFingerprintDebug(kind string, account *auth.Account, proxyURL strin
 
 // getPooledClient 获取或创建连接池中的 HTTP Client（按账号隔离，TTL 自动淘汰）
 func getPooledClient(account *auth.Account, proxyURL string) *http.Client {
-	return getPooledClientForRoute(account, proxyURL, false)
+	return getPooledClientForRoute(account, proxyURL, false, 0)
 }
 
-func getPooledClientForRoute(account *auth.Account, proxyURL string, accountBound bool) *http.Client {
+func getPooledClientForRoute(account *auth.Account, proxyURL string, accountBound bool, headerWait time.Duration) *http.Client {
 	transportMode := codexTransportModeFromEnv()
-	key := clientPoolKey(account, proxyURL, transportMode)
-	if accountBound {
-		key = "account-bound|" + key
-	}
+	key := clientRouteKey(account, proxyURL, transportMode, accountBound, headerWait)
 	if v, ok := clientPool.Load(key); ok {
 		entry := v.(*poolEntry)
 		entry.touch()
@@ -341,6 +359,9 @@ func getPooledClientForRoute(account *auth.Account, proxyURL string, accountBoun
 		transport = newAccountBoundTransport(proxyURL)
 	} else {
 		transport = newCodexTransport(proxyURL)
+	}
+	if standard, ok := transport.(*http.Transport); ok && headerWait > standard.ResponseHeaderTimeout {
+		standard.ResponseHeaderTimeout = headerWait
 	}
 
 	entry := &poolEntry{
@@ -376,8 +397,11 @@ const (
 
 const (
 	codexBetaFeaturesHeader = "X-Codex-Beta-Features"
-	// CodexExcludeHeader lets the client control which fields the upstream omits from Responses output (such as tools,usage.attribution).
+	// CodexExcludeHeader 供客户端控制上游在 Responses 响应中省略的字段（如 tools,usage.attribution）。
 	CodexExcludeHeader = "X-Codex-Exclude"
+	// CodexExcludeStreamFieldsHeader 供客户端控制上游在 Responses 流事件中省略的字段
+	// （如 delta.sequence_number,reasoning.added.encrypted_content）。
+	CodexExcludeStreamFieldsHeader = "X-Codex-Exclude-Stream-Fields"
 	// defaultCodexBetaFeatures 是默认安装的真实 Codex 发出的会话级特性协商值。
 	defaultCodexBetaFeatures = "remote_compaction_v2"
 )
@@ -388,17 +412,15 @@ var codexAllowedForwardHeaders = []string{
 	"X-Client-Request-Id",
 	"X-Codex-Beta-Features",
 	CodexExcludeHeader,
+	CodexExcludeStreamFieldsHeader,
 	codexResponsesLiteHeader,
 }
 
-// CodexExcludeHeaderValue reads the X-Codex-Exclude header value sent by the client:
-// an omitted or whitespace-only header returns an empty string; a single header is returned as is
-// (trimmed); several headers with the same name are joined with commas per RFC 9110.
-func CodexExcludeHeaderValue(headers http.Header) string {
+func codexCommaJoinedHeaderValue(headers http.Header, name string) string {
 	if headers == nil {
 		return ""
 	}
-	values := headers.Values(CodexExcludeHeader)
+	values := headers.Values(name)
 	if len(values) == 0 {
 		return ""
 	}
@@ -412,6 +434,18 @@ func CodexExcludeHeaderValue(headers http.Header) string {
 		}
 	}
 	return strings.Join(parts, ",")
+}
+
+// CodexExcludeHeaderValue 读取客户端传入的 X-Codex-Exclude 头值：
+// 省略或仅空白时返回空串；单条头按原值（去首尾空白）返回；多条同名头按 RFC 9110 以逗号合并。
+func CodexExcludeHeaderValue(headers http.Header) string {
+	return codexCommaJoinedHeaderValue(headers, CodexExcludeHeader)
+}
+
+// CodexExcludeStreamFieldsHeaderValue 读取客户端传入的 X-Codex-Exclude-Stream-Fields 头值：
+// 省略或仅空白时返回空串；单条头按原值（去首尾空白）返回；多条同名头按 RFC 9110 以逗号合并。
+func CodexExcludeStreamFieldsHeaderValue(headers http.Header) string {
+	return codexCommaJoinedHeaderValue(headers, CodexExcludeStreamFieldsHeader)
 }
 
 func codexResponsesLiteRequested(requestBody []byte, headers http.Header) bool {
@@ -578,6 +612,10 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		// 上游不接受的层级会原样发出并触发 400，这里补一次净化兜底。用量日志的
 		// requested tier 归因走 EffectiveRequestedServiceTier（净化前取值），不受影响。
 		requestBody = sanitizeServiceTierForUpstream(requestBody)
+	}
+	ctx, requestBody, controlErr := prepareOpenAIModelControls(ctx, requestBody)
+	if controlErr != nil {
+		return nil, controlErr
 	}
 	var daybreakErr error
 	requestBody, daybreakErr = guardDaybreakUpstream(ctx, account, requestBody)
@@ -761,6 +799,8 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	var pipelineFile *os.File
 	var routingHeaders http.Header
 	requestModel := strings.Clone(gjson.GetBytes(requestBody, "model").String())
+	// 安装标识头按最终出站请求体对齐；生图队列会在等待上游前清空 requestBody。
+	requestInstallationID := strings.Clone(codexClientInstallationID(requestBody))
 	if pipeline := pipelineFromContext(ctx); pipeline != nil {
 		var err error
 		pipelineFile, err = pipeline.spool(outboundBody)
@@ -796,6 +836,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		if err := applyCodexRequestHeaders(req, account, accessToken, cacheKey, apiKey, deviceCfg, headers); err != nil {
 			return nil, err
 		}
+		SyncCodexInstallationIDHeader(req.Header, headers, requestInstallationID)
 		// Content-Encoding 在通用头装配之后设置：真实客户端也是在编码完成时才补这个头
 		// （codex-rs/http-client/src/request.rs prepare_encoded_json），且账号自定义头
 		// 不该有能力声明一个与实际字节不符的编码。
@@ -859,6 +900,216 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	return resp, nil
 }
 
+func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, headers http.Header) (upstreamResponse *http.Response, upstreamErr error) {
+	ctx, identityMode := withOpenAIResponsesIdentitySnapshot(ctx, account)
+	resetUpstreamUserAgentAudit(ctx)
+	resetWsAcquireAudit(ctx)
+	ctx, requestBody, controlErr := prepareOpenAIModelControls(ctx, requestBody)
+	if controlErr != nil {
+		return nil, controlErr
+	}
+	var encryptedAttempt *encryptedContentAttempt
+	requestBody, encryptedAttempt = prepareEncryptedContentAttempt(ctx, account, requestBody, "", headers)
+	defer func() { encryptedAttempt.observeResponse(upstreamResponse, requestBody) }()
+	apiIdentity := identityMode == auth.ResponsesIdentityModeAPI
+	if !apiIdentity {
+		responsesLite := gateResponsesLiteForAccount(codexResponsesLiteRequested(requestBody, headers), requestBody, account)
+		requestBody, headers = prepareCodexResponsesLiteTransport(requestBody, headers, false, responsesLite)
+	}
+	requestBody = normalizeCompactionTriggerFinal(requestBody, false)
+
+	baseURL, apiKey := account.OpenAIResponsesCredentials()
+	account.Mu().RLock()
+	proxyURL := account.ProxyURL
+	account.Mu().RUnlock()
+	if proxyOverride != "" {
+		proxyURL = proxyOverride
+	}
+	proxyURL = requestProxyURL(ctx, proxyURL)
+	if baseURL == "" || apiKey == "" {
+		return nil, ErrNoAvailableAccount()
+	}
+
+	binding, _ := ctx.Value(backgroundBindingKey{}).(*database.ResponseBinding)
+	if binding != nil && (!wantsBackgroundResponse(requestBody) || relayCredentialFingerprint(baseURL, apiKey) != binding.Domain || account.GetCredentialGeneration() != binding.CredentialGeneration) {
+		return nil, errResponseUnavailable
+	}
+	endpoint := auth.OpenAIResponsesEndpoint(baseURL, "/v1/responses")
+	capabilityKey := openAIResponsesCodexMetadataCapabilityKey(account, baseURL)
+	clientMetadataMode := account.OpenAIResponsesCodexClientMetadataMode()
+	relayPassthrough := codexIdentityPassthroughActive(account, headers)
+	proxyInjectedMetadata := false
+	if !apiIdentity && !relayPassthrough {
+		if clientMetadataMode == auth.CodexClientMetadataModeAlways {
+			requestBody, proxyInjectedMetadata = ensureCodexClientInstallationMetadata(requestBody, account, headers)
+		} else if clientMetadataMode == auth.CodexClientMetadataModeAuto {
+			_, required := openAIResponsesCodexMetadataRequired.Load(capabilityKey)
+			if required {
+				requestBody, proxyInjectedMetadata = ensureCodexClientInstallationMetadata(requestBody, account, headers)
+			}
+		}
+	}
+	// 账号自行打开的 Responses WebSocket。生图仍走下面的 HTTP。
+	// 握手失败由执行器返回上游状态或传输错误，这里不改回 HTTP。
+	if openAIResponsesRelayUsesUpstreamWebsocket(account, requestBody) {
+		return executeOpenAIResponsesWebsocket(ctx, account, requestBody, proxyURL, headers, baseURL, apiKey, identityMode)
+	}
+	// stream_id belongs to the WebSocket envelope, including when an ingress
+	// lane falls back to HTTP. Keep nested tool/input IDs untouched.
+	requestBody = jsonbody.DeletePath(requestBody, "type")
+	requestBody = jsonbody.DeletePath(requestBody, "stream_id")
+
+	client := getRequestClient(ctx, account, proxyURL)
+	if wantsBackgroundResponse(requestBody) {
+		client = responseClientNoRedirects(client)
+	}
+	send := func(body []byte) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, ErrInternalError("创建请求失败", err)
+		}
+		if err := applyOpenAIResponsesRequestHeadersForIdentityMode(req, account, apiKey, headers, identityMode); err != nil {
+			return nil, err
+		}
+		applyUpstreamHeaderOverrides(req)
+		if err := ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(body, "model").String()); err != nil {
+			return nil, err
+		}
+		resp, err := doTracedUpstreamRequest(client, req, account, proxyURL)
+		if err != nil {
+			if shouldRecyclePooledClient(err) {
+				recycleRequestClient(ctx, account, proxyURL)
+			}
+			return nil, ErrUpstream(0, "请求 OpenAI Responses API 失败", err)
+		}
+		return resp, nil
+	}
+
+	resp, err := send(requestBody)
+	if err != nil {
+		return nil, err
+	}
+	// 透传模式保持客户端身份原样，不参与安装标识注入/重试改写。
+	if wantsBackgroundResponse(requestBody) || apiIdentity || relayPassthrough || clientMetadataMode == auth.CodexClientMetadataModeOff || clientMetadataMode == auth.CodexClientMetadataModeAlways {
+		return resp, nil
+	}
+	if proxyInjectedMetadata {
+		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+			openAIResponsesCodexMetadataRequired.Store(capabilityKey, struct{}{})
+		}
+		return resp, nil
+	}
+	if codexClientInstallationID(requestBody) != "" {
+		// A pass-through client ID does not prove that this relay requires generated metadata.
+		return resp, nil
+	}
+	if !isCodexAccessRestrictedResponse(resp) {
+		return resp, nil
+	}
+
+	retryBody, injected := ensureCodexClientInstallationMetadata(requestBody, account, headers)
+	if !injected {
+		return resp, nil
+	}
+	_ = resp.Body.Close()
+	retryResp, err := send(retryBody)
+	if err != nil {
+		return nil, err
+	}
+	if retryResp.StatusCode >= http.StatusOK && retryResp.StatusCode < http.StatusMultipleChoices {
+		openAIResponsesCodexMetadataRequired.Store(capabilityKey, struct{}{})
+	}
+	return retryResp, nil
+}
+
+// ExecuteOpenAIResponsesBillingRequest probes the optional Sub2API-compatible
+// billing declaration exposed by a Responses relay. The probe uses the same
+// account transport, proxy and custom headers as normal Responses traffic.
+func ExecuteOpenAIResponsesBillingRequest(ctx context.Context, account *auth.Account, proxyOverride string) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if account == nil || !account.IsOpenAIResponsesAPI() {
+		return nil, ErrNoAvailableAccount()
+	}
+	baseURL, apiKey := account.OpenAIResponsesCredentials()
+	account.Mu().RLock()
+	proxyURL := account.ProxyURL
+	account.Mu().RUnlock()
+	if proxyOverride != "" {
+		proxyURL = proxyOverride
+	}
+	if baseURL == "" || apiKey == "" {
+		return nil, ErrNoAvailableAccount()
+	}
+
+	endpoint := auth.OpenAIResponsesEndpoint(baseURL, "/v1/sub2api/billing")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, ErrInternalError("创建倍率探测请求失败", err)
+	}
+	if err := applyOpenAIResponsesRequestHeaders(req, account, apiKey, nil); err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Del("Content-Type")
+
+	resp, err := getPooledClient(account, proxyURL).Do(req)
+	if err != nil {
+		if shouldRecyclePooledClient(err) {
+			recyclePooledClient(account, proxyURL)
+		}
+		return nil, ErrUpstream(0, "请求上游倍率接口失败", err)
+	}
+	return resp, nil
+}
+
+func openAIResponsesCodexMetadataCapabilityKey(account *auth.Account, baseURL string) string {
+	accountID := int64(0)
+	if account != nil {
+		accountID = account.ID()
+	}
+	return fmt.Sprintf("%d|%s", accountID, strings.ToLower(strings.TrimSpace(baseURL)))
+}
+
+func codexClientInstallationID(requestBody []byte) string {
+	return strings.TrimSpace(gjson.GetBytes(requestBody, "client_metadata.x-codex-installation-id").String())
+}
+
+func ensureCodexClientInstallationMetadata(requestBody []byte, account *auth.Account, headers http.Header) ([]byte, bool) {
+	if !gjson.ValidBytes(requestBody) || codexClientInstallationID(requestBody) != "" {
+		return requestBody, false
+	}
+
+	installationID := ""
+	if account != nil {
+		// 统一身份：按中转凭据派生账号级设备标识，与模型发现请求头同值，
+		// 不再按下游 Key 分裂成多台设备（issue #774）。
+		if baseURL, apiKey := account.OpenAIResponsesCredentials(); baseURL != "" && apiKey != "" {
+			installationID = codexRelayInstallationID(baseURL, apiKey)
+		}
+	}
+	if installationID == "" {
+		seed := ""
+		if headers != nil {
+			seed = strings.TrimSpace(headers.Get("Authorization"))
+		}
+		if seed == "" && account != nil {
+			baseURL, apiKey := account.OpenAIResponsesCredentials()
+			seed = fmt.Sprintf("%d|%s|%s", account.ID(), baseURL, apiKey)
+		}
+		if seed == "" {
+			seed = "default"
+		}
+		installationID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("codex2api:client-installation:"+seed)).String()
+	}
+	updatedBody, err := sjson.SetBytes(requestBody, "client_metadata.x-codex-installation-id", installationID)
+	if err != nil {
+		return requestBody, false
+	}
+	return updatedBody, true
+}
+
 func isCodexAccessRestrictedResponse(resp *http.Response) bool {
 	if resp == nil || resp.StatusCode != http.StatusForbidden || resp.Body == nil {
 		return false
@@ -889,6 +1140,62 @@ func isCodexAccessRestrictedResponse(resp *http.Response) bool {
 		strings.Contains(msg, "codex 客户端")
 }
 
+// ExecuteOpenAIResponsesCompactRequest 向中转（OpenAI Responses API）账号发送
+// /responses/compact 请求。与 ExecuteOpenAIResponsesRequest 行为一致，但命中的是
+// 上游自己的 compact 端点，从而让没有官方 Codex OAuth 账号、仅接入中转的用户也能
+// 触发上下文自动压缩（参见 issue #174）。compact 始终为非流式。
+func ExecuteOpenAIResponsesCompactRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, headers http.Header) (upstreamResponse *http.Response, upstreamErr error) {
+	ctx, identityMode := withOpenAIResponsesIdentitySnapshot(ctx, account)
+	resetUpstreamUserAgentAudit(ctx)
+	resetWsAcquireAudit(ctx)
+	ctx, requestBody, controlErr := prepareOpenAIModelControls(ctx, requestBody)
+	if controlErr != nil {
+		return nil, controlErr
+	}
+	var encryptedAttempt *encryptedContentAttempt
+	requestBody, encryptedAttempt = prepareEncryptedContentAttempt(ctx, account, requestBody, "", headers)
+	defer func() { encryptedAttempt.observeResponse(upstreamResponse, requestBody) }()
+	if identityMode != auth.ResponsesIdentityModeAPI {
+		responsesLite := gateResponsesLiteForAccount(codexResponsesLiteRequested(requestBody, headers), requestBody, account)
+		requestBody, headers = prepareCodexResponsesLiteTransport(requestBody, headers, false, responsesLite)
+	}
+
+	baseURL, apiKey := account.OpenAIResponsesCredentials()
+	account.Mu().RLock()
+	proxyURL := account.ProxyURL
+	account.Mu().RUnlock()
+	if proxyOverride != "" {
+		proxyURL = proxyOverride
+	}
+	if baseURL == "" || apiKey == "" {
+		return nil, ErrNoAvailableAccount()
+	}
+
+	endpoint := auth.OpenAIResponsesEndpoint(baseURL, "/v1/responses/compact")
+	requestBody = jsonbody.DeletePath(requestBody, "type")
+	requestBody = jsonbody.DeletePath(requestBody, "stream_id")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(requestBody))
+	if err != nil {
+		return nil, ErrInternalError("创建请求失败", err)
+	}
+	if err := applyOpenAIResponsesRequestHeadersForIdentityMode(req, account, apiKey, headers, identityMode); err != nil {
+		return nil, err
+	}
+	applyUpstreamHeaderOverrides(req)
+
+	if err := ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(requestBody, "model").String()); err != nil {
+		return nil, err
+	}
+	resp, err := doTracedUpstreamRequest(getPooledClient(account, proxyURL), req, account, proxyURL)
+	if err != nil {
+		if shouldRecyclePooledClient(err) {
+			recyclePooledClient(account, proxyURL)
+		}
+		return nil, ErrUpstream(0, "请求 OpenAI Responses API compact 失败", err)
+	}
+	return resp, nil
+}
+
 // ExecuteCompactRequest 向 Codex 上游发送 /responses/compact 请求（非流式压缩接口）
 func ExecuteCompactRequest(ctx context.Context, account *auth.Account, requestBody []byte, sessionID string, proxyOverride string, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header) (upstreamResponse *http.Response, upstreamErr error) {
 	if account == nil {
@@ -903,6 +1210,10 @@ func ExecuteCompactRequest(ctx context.Context, account *auth.Account, requestBo
 	}
 	resetUpstreamUserAgentAudit(ctx)
 	resetWsAcquireAudit(ctx)
+	ctx, requestBody, controlErr := prepareOpenAIModelControls(ctx, requestBody)
+	if controlErr != nil {
+		return nil, controlErr
+	}
 	var encryptedAttempt *encryptedContentAttempt
 	requestBody, encryptedAttempt = prepareEncryptedContentAttempt(ctx, account, requestBody, sessionID, headers)
 	defer func() { encryptedAttempt.observeResponse(upstreamResponse, requestBody) }()
@@ -1019,9 +1330,12 @@ func applyCodexAllowedForwardHeaders(req *http.Request, downstreamHeaders http.H
 	}
 	for _, name := range codexAllowedForwardHeaders {
 		var value string
-		if name == CodexExcludeHeader {
+		switch name {
+		case CodexExcludeHeader:
 			value = CodexExcludeHeaderValue(downstreamHeaders)
-		} else {
+		case CodexExcludeStreamFieldsHeader:
+			value = CodexExcludeStreamFieldsHeaderValue(downstreamHeaders)
+		default:
 			value = strings.TrimSpace(downstreamHeaders.Get(name))
 		}
 		if value != "" {
@@ -1111,12 +1425,124 @@ func applyCodexRequestHeaders(req *http.Request, account *auth.Account, accessTo
 	// 可整体退回旧的 Session_id 形态。
 	ApplyCodexSessionHeaders(req.Header, account, cacheKey, downstreamHeaders, false)
 	applyAccountCustomHeaders(req, account)
+	CurrentUpstreamHeaderOverrides().Apply(req.Header)
 	if err := ApplyCodexAttestation(req.Context(), CodexAttestationInput{Headers: req.Header, Account: account}); err != nil {
 		return err
 	}
 	FinalizeCodexIdentityHeaders(req.Header, account)
 	RecordUpstreamUserAgent(req.Context(), req.Header.Get("User-Agent"))
 	return nil
+}
+
+func applyOpenAIResponsesRequestHeaders(req *http.Request, account *auth.Account, apiKey string, headers http.Header) error {
+	return applyOpenAIResponsesRequestHeadersForIdentityMode(req, account, apiKey, headers, account.OpenAIResponsesIdentityMode())
+}
+
+func applyOpenAIResponsesRequestHeadersForIdentityMode(req *http.Request, account *auth.Account, apiKey string, headers http.Header, identityMode string) error {
+	if req == nil {
+		return nil
+	}
+	if identityMode == auth.ResponsesIdentityModeAPI {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		applyOpenAIResponsesAPIIdentityHeaders(req.Header, account, headers)
+		RecordUpstreamUserAgent(req.Context(), req.Header.Get("User-Agent"))
+		return nil
+	}
+	passthrough := codexIdentityPassthroughActive(account, headers)
+	userAgent := ""
+	version := ""
+	var usedGenerated bool
+	if passthrough {
+		// 完全透传：下游声明什么身份就用什么身份，不做生成/改写。
+		userAgent = strings.TrimSpace(headers.Get("User-Agent"))
+		version = firstNonEmptyHeader(headers, "Version", "")
+		if userAgent == "" {
+			userAgent = defaultCodexCLIUserAgent
+		}
+		if version == "" {
+			version = codexVersionFromUserAgent(userAgent, effectiveLatestCodexCLIVersion())
+		}
+	} else {
+		identity, err := ResolveCodexOutboundClientIdentity(CodexClientIdentityInput{Account: account, Headers: headers})
+		if err != nil {
+			return err
+		}
+		userAgent, version, usedGenerated = identity.UserAgent, identity.Version, identity.Generated
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("User-Agent", userAgent)
+	if version != "" {
+		req.Header.Set("Version", version)
+		// 部分中转只放行官方 Codex 客户端，按 x-codex-app-version 判定
+		// （见 cockpit-tools issue #1892：不带该头直接 403 forbidden_error）。
+		req.Header.Set("x-codex-app-version", version)
+	}
+	// Originator 与出站 UA 的客户端前缀保持一致：生成 UA 时跟随生成结果
+	// （模拟 "Codex Desktop" 就发 "Codex Desktop"）。
+	if passthrough {
+		if originator := strings.TrimSpace(headers.Get("Originator")); originator != "" {
+			req.Header.Set("Originator", originator)
+		} else {
+			req.Header.Set("Originator", Originator)
+		}
+	} else if usedGenerated {
+		req.Header.Set("Originator", CodexOriginatorForGeneratedUserAgent(userAgent))
+	} else {
+		req.Header.Set("Originator", Originator)
+	}
+	if passthrough {
+		// 透传模式把官方客户端身份原样转发给中转：白名单 x-codex-* 头与会话头
+		// 均来自下游，sub2api 等 codex_cli_only 网关按这些指纹判定官方客户端。
+		applyCodexAllowedForwardHeaders(req, headers)
+		if strings.TrimSpace(req.Header.Get(codexBetaFeaturesHeader)) == "" {
+			req.Header.Set(codexBetaFeaturesHeader, defaultCodexBetaFeatures)
+		}
+		if v := strings.TrimSpace(headers.Get("session-id")); v != "" {
+			req.Header.Set("session-id", v)
+		}
+		if v := strings.TrimSpace(headers.Get("thread-id")); v != "" {
+			req.Header.Set("thread-id", v)
+		}
+	}
+	if headers != nil {
+		for _, key := range []string{"OpenAI-Organization", "OpenAI-Project", "Idempotency-Key", codexResponsesLiteHeader} {
+			if value := firstNonEmptyHeader(headers, key, ""); value != "" {
+				req.Header.Set(key, value)
+			}
+		}
+	}
+	applyAccountCustomHeaders(req, account)
+	RecordUpstreamUserAgent(req.Context(), req.Header.Get("User-Agent"))
+	return nil
+}
+
+// codexIdentityPassthroughActive 判断 OpenAI Responses 中转账号是否开启
+// Codex 身份透传（见 auth.CodexPassthroughMode）：
+//   - always：无论下游是谁都原样转发其身份；
+//   - auto：仅下游已携带官方 Codex 客户端身份（UA/Originator）时透传；
+//   - off：不透传，保持默认的生成/兜底身份（默认值，升级后行为不变）。
+func codexIdentityPassthroughActive(account *auth.Account, headers http.Header) bool {
+	if account == nil {
+		return false
+	}
+	mode := account.OpenAIResponsesCodexPassthroughMode()
+	if mode == auth.CodexPassthroughModeAlways {
+		return true
+	}
+	if mode != auth.CodexPassthroughModeAuto {
+		return false
+	}
+	if headers == nil {
+		return false
+	}
+	return IsCodexOfficialClientByHeaders(
+		strings.TrimSpace(headers.Get("User-Agent")),
+		strings.TrimSpace(headers.Get("Originator")),
+	)
 }
 
 const downstreamAffinityHeader = "X-Codex2API-Affinity-Key"

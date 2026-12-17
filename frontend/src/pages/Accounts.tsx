@@ -3,8 +3,10 @@ import AccountResetCreditBadge from "../components/AccountResetCreditBadge";
 import AccountReauthorizationForm from "../components/AccountReauthorizationForm";
 import { parseOAuthCallbackParams } from "../utils/oauthCallback";
 import { copyTextToClipboard } from "../utils/copyTextToClipboard";
+import { getAccountQuotaPausePresentation } from "@/lib/accountQuotaPause";
 import { AccountCardSurface, AccountCardHeader, AccountCardBody, AccountCardDetailLink, AccountCardMetric, AccountCardTimestamp } from "../components/AccountCardSurface";
 import AccountUsageBar from "../components/AccountUsageBar";
+import APIKeyMultiSelect from "../components/APIKeyMultiSelect";
 import {
   exceedsFolderImportBatchLimit,
   MAX_FOLDER_IMPORT_BATCHES,
@@ -17,6 +19,7 @@ import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
 import { accountGroupChanges } from "../lib/accountQuickConfig";
+import { isCustomResponsesRelay, responsesIdentitySettingsFromAccount } from "../lib/responsesIdentity";
 import { saveAccountScheduler, schedulerAPIKeyOptions } from "../lib/accountScheduler";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
@@ -50,6 +53,11 @@ import {
   isConnectionTestModel,
   uniqueTestModels,
 } from "../lib/connectionTestModels";
+import GrokAccounts from "./GrokAccounts";
+import AntigravityAccounts from "./AntigravityAccounts";
+import ClaudeAccounts from "./ClaudeAccounts";
+import KiroAccounts from "./KiroAccounts";
+import OpenCodeAccounts from "./OpenCodeAccounts";
 import { mergeAccountLiveState, useAccountLiveState } from "../hooks/useAccountLiveState";
 import PageHeader from "../components/PageHeader";
 import {
@@ -78,6 +86,11 @@ import type {
   AccountHealthBucket,
   AddAccountRequest,
   AddATAccountRequest,
+  AddOpenAIResponsesAccountRequest,
+  CodexClientMetadataMode,
+  CodexPassthroughMode,
+  ResponsesIdentityMode,
+  ResponsesUpstreamTransport,
   CodexFingerprintMode,
   APIKeyRow,
   AccountAnalysisResponse,
@@ -256,7 +269,7 @@ import Sub2APIImportModal from "../components/Sub2APIImportModal";
 import AccountQuotaDistributionChart from "../components/AccountQuotaDistributionChart";
 import AccountRateLimitRecoveryChart from "../components/AccountRateLimitRecoveryChart";
 import AccountGroupMultiSelect from "../components/AccountGroupMultiSelect";
-import AccountQuickConfigSheet from "../components/AccountQuickConfigSheet";
+import ChannelMonitorConfigDialog from "../components/ChannelMonitorConfigDialog";
 import { useImportGroupIds } from "../hooks/useImportGroupIds";
 import AccountGroupFilterSelect, {
   EMPTY_ACCOUNT_GROUP_FILTER,
@@ -271,6 +284,67 @@ const OPERATION_PROGRESS_FLUSH_INTERVAL_MS = 200;
 
 // Single files cannot be split; multipart batch limits are applied separately.
 const IMPORT_MAX_FILE_BYTES = 200 * 1024 * 1024;
+const API_BALANCE_CACHE_TTL_MS = 60_000;
+const API_BALANCE_ERROR_CACHE_TTL_MS = 15_000;
+
+type APIBalanceLoadState = {
+  loading: boolean;
+  data?: OpenAIResponsesBalanceResponse;
+  error?: string;
+};
+
+const apiBalanceCache = new Map<
+  number,
+  { expiresAt: number; state: APIBalanceLoadState }
+>();
+const apiBalanceInflight = new Map<number, Promise<APIBalanceLoadState>>();
+
+function invalidateAPIAccountBalance(accountId: number) {
+  apiBalanceCache.delete(accountId);
+}
+
+function loadAPIAccountBalance(
+  accountId: number,
+  force = false,
+): Promise<APIBalanceLoadState> {
+  if (force) invalidateAPIAccountBalance(accountId);
+  const cached = apiBalanceCache.get(accountId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return Promise.resolve(cached.state);
+  }
+  if (!force) {
+    const inflight = apiBalanceInflight.get(accountId);
+    if (inflight) return inflight;
+  }
+
+  let promise: Promise<APIBalanceLoadState>;
+  promise = api
+    .getOpenAIResponsesBalance(accountId, undefined, force)
+    .then<APIBalanceLoadState>((data) => ({ loading: false, data }))
+    .catch<APIBalanceLoadState>((error) => ({
+      loading: false,
+      error: getErrorMessage(error),
+    }))
+    .then((state) => {
+      if (apiBalanceInflight.get(accountId) === promise) {
+        apiBalanceCache.set(accountId, {
+          expiresAt:
+            Date.now() +
+            (state.data ? API_BALANCE_CACHE_TTL_MS : API_BALANCE_ERROR_CACHE_TTL_MS),
+          state,
+        });
+      }
+      return state;
+    })
+    .finally(() => {
+      if (apiBalanceInflight.get(accountId) === promise) {
+        apiBalanceInflight.delete(accountId);
+      }
+    });
+  apiBalanceInflight.set(accountId, promise);
+  return promise;
+}
+
 const formatMB = (bytes: number): string =>
   `${Math.round(bytes / (1024 * 1024))}MB`;
 
@@ -608,6 +682,28 @@ function timezoneLabel(value: string | null | undefined): string {
   return findTimezoneOption(normalized)?.label ?? normalized;
 }
 
+function RelayBillingOption({ baseURL, checked, onChange }: {
+  baseURL: string;
+  checked?: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  if (!isCustomResponsesRelay(baseURL)) return null;
+  return (
+    <div className="flex items-center justify-between gap-4 rounded-lg border border-border/70 p-3 sm:col-span-2">
+      <div>
+        <div className="text-sm font-medium">{t("accounts.ignoreDefaultTier")}</div>
+        <p className="mt-1 text-xs text-muted-foreground">{t("accounts.ignoreDefaultTierHint")}</p>
+      </div>
+      <Switch
+        aria-label={t("accounts.ignoreDefaultTier")}
+        checked={checked ?? false}
+        onCheckedChange={onChange}
+      />
+    </div>
+  );
+}
+
 interface TimezoneSelectProps {
   value: string;
   custom: boolean;
@@ -674,7 +770,7 @@ function NewAccountTimezoneField({
   disabled,
 }: Pick<TimezoneSelectProps, "value" | "onChange" | "disabled">) {
   const { t } = useTranslation();
-  const [custom, setCustom] = useState(() => Boolean(value && !findTimezoneOption(value)));
+  const [custom, setCustom] = useState(() => Boolean(value && !findClaudeTimezoneOption(value)));
   return (
     <fieldset className="mt-4 min-w-0">
       <legend className="text-sm font-semibold text-muted-foreground">
@@ -826,13 +922,27 @@ function serializeModelMappingEntries(
   return { ok: true, value: JSON.stringify(out, null, 2) };
 }
 
+function resolveModelMappingValue(
+  mode: ModelMappingMode,
+  text: string,
+  entries: ModelMappingEntry[],
+): ModelMappingParseResult {
+  return mode === "json"
+    ? parseModelMappingText(text)
+    : serializeModelMappingEntries(entries);
+}
+
 function isOAuthAccount(account: AccountRow | null): boolean {
   return account?.account_type === "oauth";
 }
 
 // 跳转链接图标仅在已配置自定义链接时显示（否则没有打开/清除入口）。
 function showsAccountHrefLink(account: AccountRow): boolean {
-  return Boolean(account.account_href?.trim());
+  return Boolean(
+    account.openai_responses_api ||
+      account.grok_api ||
+      account.account_href?.trim(),
+  );
 }
 
 function formatDispatchCountLimitInput(value?: number | null): string {
@@ -1504,7 +1614,7 @@ const AccountTableRow = memo(function AccountTableRow({
                                     size="icon-sm"
                                     className="size-8 text-muted-foreground hover:text-primary"
                                     onClick={() => actions.openQuickConfig(account)}
-                                    title="账号指纹与快捷配置"
+                                    title={t("accounts.quickConfigTitle")}
                                   >
                                     <Fingerprint className="size-3.5 text-primary" />
                                   </Button>
@@ -1695,7 +1805,41 @@ export default function Accounts() {
     return () => window.clearTimeout(timer);
   }, [location.pathname, location.search, navigate]);
   const normalizedPath = location.pathname.replace(/\/+$/, "");
-  // Codex 邀请视图由路由驱动（/accounts/invite）：
+  const providerView: UpstreamChannel = normalizedPath.endsWith("/accounts/grok")
+    ? "grok"
+    : normalizedPath.endsWith("/accounts/antigravity")
+      ? "antigravity"
+      : normalizedPath.endsWith("/accounts/claude")
+        ? "claude"
+        : normalizedPath.endsWith("/accounts/kiro")
+          ? "kiro"
+          : normalizedPath.endsWith("/accounts/opencode")
+            ? "opencode"
+            : "codex";
+  const { channels: visibleChannels, isChannelVisible } = useVisibleChannels();
+  // 设置页隐藏了某个渠道后，直接打开它的账号路由要回落到 Codex 视图。
+  useEffect(() => {
+    if (!isChannelVisible(providerView)) navigate("/accounts", { replace: true });
+  }, [isChannelVisible, navigate, providerView]);
+  const setProviderView = useCallback(
+    (view: UpstreamChannel) => {
+      navigate(
+        view === "grok"
+          ? "/accounts/grok"
+          : view === "antigravity"
+            ? "/accounts/antigravity"
+            : view === "claude"
+              ? "/accounts/claude"
+              : view === "kiro"
+                ? "/accounts/kiro"
+                : view === "opencode"
+                  ? "/accounts/opencode"
+                  : "/accounts",
+      );
+    },
+    [navigate],
+  );
+  // Codex 邀请视图同样由路由驱动（/accounts/invite），与 Grok 视图一致：
   // 可直接分享链接、刷新浏览器停在原处、浏览器返回键能退回账号列表。
   const showInvite = normalizedPath.endsWith("/accounts/invite");
   const setShowInvite = useCallback(
@@ -1820,7 +1964,11 @@ export default function Accounts() {
   const [cleaningError, setCleaningError] = useState(false);
   const [testingAccount, setTestingAccount] = useState<AccountRow | null>(null);
   const [detectorAccount, setDetectorAccount] = useState<AccountRow | null>(null);
-  const [quickConfigAccount, setQuickConfigAccount] = useState<AccountRow | null>(null);
+  const [detailTabRequest, setDetailTabRequest] = useState<{
+    tab: "overview" | "config";
+    nonce: number;
+  }>({ tab: "overview", nonce: 0 });
+  const [channelMonitorAccount, setChannelMonitorAccount] = useState<AccountRow | null>(null);
   const [usageAccount, setUsageAccount] = useState<AccountRow | null>(null);
   // 用量弹窗打开时停在哪个 tab。列表里点「官方结算」成本直接落到官方统计,
   // 其余入口保持默认的概览。
@@ -1834,6 +1982,9 @@ export default function Accounts() {
   const schedulerEditorRequest = useRef(0);
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editTab, setEditTab] = useState<"scheduler" | "account">("scheduler");
+  const [editSchedulerSection, setEditSchedulerSection] = useState<
+    "dispatch" | "safety" | "network" | "org"
+  >("dispatch");
   const [scoreMode, setScoreMode] = useState<"default" | "custom">("default");
   const [scoreInput, setScoreInput] = useState("");
   const [concurrencyMode, setConcurrencyMode] = useState<"default" | "custom">(
@@ -1882,7 +2033,27 @@ export default function Accounts() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [providerView]);
+  const [editOpenAIForm, setEditOpenAIForm] =
+    useState<UpdateOpenAIResponsesAccountRequest>({
+      name: "",
+      base_url: "https://api.openai.com",
+      api_key: "",
+      balance_query_url: "",
+      models: [],
+      ...responsesIdentitySettingsFromAccount(),
+      responses_upstream_transport: "http",
+      proxy_url: "",
+    });
+  const [openAIModelDraft, setOpenAIModelDraft] = useState("");
+  const [editOpenAIModelDraft, setEditOpenAIModelDraft] = useState("");
+  const [editOpenAIModelMappingText, setEditOpenAIModelMappingText] =
+    useState("");
+  const [editOpenAIModelMappingMode, setEditOpenAIModelMappingMode] =
+    useState<ModelMappingMode>("form");
+  const [editOpenAIModelMappingEntries, setEditOpenAIModelMappingEntries] =
+    useState<ModelMappingEntry[]>(emptyModelMappingEntries);
+  const [editOpenAIModelsLoading, setEditOpenAIModelsLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [showImportPicker, setShowImportPicker] = useState(false);
   const [importTimezone, setImportTimezone] = useState("");
@@ -1965,6 +2136,23 @@ export default function Accounts() {
   // 采用文件内代理：勾选后 JSON 文件里带的 proxy_url 生效，并自动注册进代理池。
   // 只对 JSON 系格式有意义，TXT 一行一个 token 物理上带不了代理。
   const [importFileProxies, setImportFileProxies] = useState(false);
+  const [openAIForm, setOpenAIForm] =
+    useState<AddOpenAIResponsesAccountRequest>({
+      base_url: "https://api.openai.com",
+      api_key: "",
+      balance_query_url: "",
+      models: [],
+      ...responsesIdentitySettingsFromAccount(),
+      responses_upstream_transport: "http",
+      proxy_url: "",
+    });
+  const [openAIModelMappingText, setOpenAIModelMappingText] = useState("");
+  const [openAIModelMappingMode, setOpenAIModelMappingMode] =
+    useState<ModelMappingMode>("form");
+  const [openAIModelMappingEntries, setOpenAIModelMappingEntries] = useState<
+    ModelMappingEntry[]
+  >(emptyModelMappingEntries);
+  const [openAIModelsLoading, setOpenAIModelsLoading] = useState(false);
   const [oauthStep, setOauthStep] = useState<"generate" | "exchange">(
     "generate",
   );
@@ -2171,7 +2359,7 @@ export default function Accounts() {
     <div>
       <div className="flex items-center justify-between mb-2">
         <label className="block text-sm font-semibold text-muted-foreground">
-          上游自定义请求头 JSON
+          {t("accounts.customHeadersJson")}
         </label>
         <Button
           type="button"
@@ -2179,7 +2367,7 @@ export default function Accounts() {
           size="sm"
           onClick={() => onChange(CUSTOM_HEADERS_PLACEHOLDER)}
         >
-          插入模板
+          {t("accounts.insertTemplate")}
         </Button>
       </div>
       <textarea
@@ -2193,7 +2381,7 @@ export default function Accounts() {
         spellCheck={false}
       />
       <p className="mt-1.5 text-xs text-muted-foreground">
-        留空表示不设置；JSON 必须是对象，所有请求头值都必须是字符串。
+        {t("accounts.customHeadersHint")}
       </p>
     </div>
   );
@@ -2224,6 +2412,177 @@ export default function Accounts() {
       </p>
     </div>
   );
+
+  const renderModelMappingEditor = ({
+    value,
+    onChange,
+    mode,
+    onModeChange,
+    entries,
+    onEntriesChange,
+  }: {
+    value: string;
+    onChange: (value: string) => void;
+    mode: ModelMappingMode;
+    onModeChange: (value: ModelMappingMode) => void;
+    entries: ModelMappingEntry[];
+    onEntriesChange: (value: ModelMappingEntry[]) => void;
+  }) => {
+    const switchToForm = () => {
+      const parsed = parseModelMappingEntries(value);
+      if (!parsed.ok) {
+        showToast(t("accounts.mappingJsonNotConvertible"), "error");
+        return;
+      }
+      onEntriesChange(parsed.entries);
+      onModeChange("form");
+    };
+
+    const switchToJSON = () => {
+      const serialized = serializeModelMappingEntries(entries);
+      if (!serialized.ok) {
+        showToast(t("accounts.mappingRowsInvalid"), "error");
+        return;
+      }
+      onChange(serialized.value);
+      onModeChange("json");
+    };
+
+    const updateEntry = (
+      index: number,
+      field: keyof ModelMappingEntry,
+      nextValue: string,
+    ) => {
+      onEntriesChange(
+        entries.map((entry, entryIndex) =>
+          entryIndex === index ? { ...entry, [field]: nextValue } : entry,
+        ),
+      );
+    };
+
+    const removeEntry = (index: number) => {
+      const next = entries.filter((_, entryIndex) => entryIndex !== index);
+      onEntriesChange(next.length > 0 ? next : emptyModelMappingEntries());
+    };
+
+    const insertTemplate = () => {
+      if (mode === "json") {
+        onChange(MODEL_MAPPING_PLACEHOLDER);
+        return;
+      }
+      onEntriesChange([
+        { from: "client-model", to: "upstream-model" },
+        { from: "legacy-*", to: "gpt-4.1" },
+      ]);
+    };
+
+    return (
+      <div>
+      <div className="flex items-center justify-between mb-2">
+        <label className="block text-sm font-semibold text-muted-foreground">
+          {t("accounts.channelModelMapping")}
+        </label>
+        <div className="flex items-center gap-2">
+          <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5">
+            <button
+              type="button"
+              onClick={switchToForm}
+              className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                mode === "form"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              {t("accounts.mappingModeForm")}
+            </button>
+            <button
+              type="button"
+              onClick={switchToJSON}
+              className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                mode === "json"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              JSON
+            </button>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={insertTemplate}
+          >
+            {t("accounts.insertTemplate")}
+          </Button>
+        </div>
+      </div>
+      {mode === "form" ? (
+        <div className="space-y-2">
+          {entries.map((entry, index) => (
+            <div
+              key={index}
+              className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
+            >
+              <Input
+                placeholder={t("accounts.mappingFromPlaceholder")}
+                value={entry.from}
+                onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                  updateEntry(index, "from", event.target.value)
+                }
+              />
+              <Input
+                placeholder={t("accounts.mappingToPlaceholder")}
+                value={entry.to}
+                onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                  updateEntry(index, "to", event.target.value)
+                }
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                className="h-10 w-10"
+                onClick={() => removeEntry(index)}
+                disabled={
+                  entries.length === 1 && !entry.from.trim() && !entry.to.trim()
+                }
+                title={t("accounts.removeMapping")}
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+          ))}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              onEntriesChange([...entries, { from: "", to: "" }])
+            }
+          >
+            <Plus className="size-3.5" />
+            {t("accounts.addMapping")}
+          </Button>
+        </div>
+      ) : (
+        <textarea
+          className="w-full min-h-[140px] p-3 border border-input rounded-xl bg-background text-sm resize-y font-mono focus:outline-none focus:ring-2 focus:ring-ring"
+          placeholder={MODEL_MAPPING_PLACEHOLDER}
+          value={value}
+          onChange={(event: ChangeEvent<HTMLTextAreaElement>) =>
+            onChange(event.target.value)
+          }
+          rows={6}
+          spellCheck={false}
+        />
+      )}
+      <p className="mt-1.5 text-xs text-muted-foreground">
+        {t("accounts.channelModelMappingHint", { example: '{"client-model":"upstream-model"}' })}
+      </p>
+    </div>
+    );
+  };
 
   useEffect(() => {
     return () => {
@@ -3049,20 +3408,27 @@ export default function Accounts() {
   }, [detailAccountId, sortedAccounts]);
   const openAccountDetail = useCallback((account: AccountRow) => {
     setDetailAccountData(account);
+    setDetailAccountId((currentId) => {
+      if (currentId == null) {
+        setDetailTabRequest((prev) => ({ tab: "overview", nonce: prev.nonce + 1 }));
+      }
+      return account.id;
+    });
+  }, []);
+  const openAccountQuickConfig = useCallback((account: AccountRow) => {
+    setDetailAccountData(account);
     setDetailAccountId(account.id);
-    setQuickConfigAccount(account);
+    setDetailTabRequest((prev) => ({ tab: "config", nonce: prev.nonce + 1 }));
   }, []);
   const closeAccountDetail = useCallback(() => {
     setDetailAccountId(null);
     setDetailAccountData(null);
-    setQuickConfigAccount(null);
   }, []);
   const goDetailPrev = useCallback(() => {
     if (detailNavIndex > 0) {
       const target = sortedAccounts[detailNavIndex - 1] ?? null;
       setDetailAccountData(target);
       setDetailAccountId(target?.id ?? null);
-      if (target) setQuickConfigAccount(target);
       return;
     }
     if (currentPage > 1) {
@@ -3075,7 +3441,6 @@ export default function Accounts() {
       const target = sortedAccounts[detailNavIndex + 1] ?? null;
       setDetailAccountData(target);
       setDetailAccountId(target?.id ?? null);
-      if (target) setQuickConfigAccount(target);
       return;
     }
     if (currentPage < totalPages) {
@@ -3181,7 +3546,7 @@ export default function Accounts() {
   const handleAdd = async (credential: "rt" | "st" = "rt") => {
     const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return;
     }
     const payload: AddAccountRequest = {
@@ -3239,7 +3604,7 @@ export default function Accounts() {
     if (!atForm.access_token.trim()) return;
     const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return;
     }
     setSubmitting(true);
@@ -3269,6 +3634,79 @@ export default function Accounts() {
       );
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const addOpenAIModelValues = useCallback((raw: string) => {
+    const nextModels = parseModelTokens(raw);
+    if (nextModels.length === 0) return;
+    setOpenAIForm((form) => ({
+      ...form,
+      models: mergeModelLists(form.models, nextModels),
+    }));
+    setOpenAIModelDraft("");
+  }, []);
+
+  const removeOpenAIModel = useCallback((model: string) => {
+    setOpenAIForm((form) => ({
+      ...form,
+      models: form.models.filter((item) => item !== model),
+    }));
+  }, []);
+
+  const clearOpenAIModels = useCallback(() => {
+    setOpenAIForm((form) => ({ ...form, models: [] }));
+  }, []);
+
+  const addEditOpenAIModelValues = useCallback((raw: string) => {
+    const nextModels = parseModelTokens(raw);
+    if (nextModels.length === 0) return;
+    setEditOpenAIForm((form) => ({
+      ...form,
+      models: mergeModelLists(form.models, nextModels),
+    }));
+    setEditOpenAIModelDraft("");
+  }, []);
+
+  const removeEditOpenAIModel = useCallback((model: string) => {
+    setEditOpenAIForm((form) => ({
+      ...form,
+      models: form.models.filter((item) => item !== model),
+    }));
+  }, []);
+
+  const clearEditOpenAIModels = useCallback(() => {
+    setEditOpenAIForm((form) => ({ ...form, models: [] }));
+  }, []);
+
+  const handleFetchOpenAIModels = async () => {
+    if (!openAIForm.api_key.trim()) return;
+    setOpenAIModelsLoading(true);
+    try {
+      const result = await api.fetchOpenAIResponsesModels({
+        base_url: openAIForm.base_url,
+        api_key: openAIForm.api_key,
+        proxy_url: openAIForm.proxy_url,
+        responses_identity_mode: openAIForm.responses_identity_mode,
+      });
+      const models = result.models ?? [];
+      setOpenAIForm((form) => ({
+        ...form,
+        base_url: result.base_url || form.base_url,
+        models,
+      }));
+      showToast(
+        t("accounts.openaiModelsFetchSuccess", { count: models.length }),
+      );
+    } catch (error) {
+      showToast(
+        t("accounts.openaiModelsFetchFailed", {
+          error: getErrorMessage(error),
+        }),
+        "error",
+      );
+    } finally {
+      setOpenAIModelsLoading(false);
     }
   };
 
@@ -3367,6 +3805,134 @@ export default function Accounts() {
       setAgentIdentityFilesImporting(false);
       if (agentIdentityFileInputRef.current)
         agentIdentityFileInputRef.current.value = "";
+    }
+  };
+
+  const handleAddOpenAIResponses = async () => {
+    const models = openAIForm.models;
+    if (!openAIForm.api_key.trim() || models.length === 0) return;
+    const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
+    if (!parsedCustomHeaders.ok) {
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
+      return;
+    }
+    const parsedModelMapping = resolveModelMappingValue(
+      openAIModelMappingMode,
+      openAIModelMappingText,
+      openAIModelMappingEntries,
+    );
+    if (!parsedModelMapping.ok) {
+      showToast(t("accounts.mappingInvalid"), "error");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await api.addOpenAIResponsesAccount({
+        ...openAIForm,
+        models,
+        model_mapping: parsedModelMapping.value,
+        custom_headers: parsedCustomHeaders.value,
+      });
+      showToast(t("accounts.addSuccess"));
+      setShowAdd(false);
+      setOpenAIForm({
+        base_url: "https://api.openai.com",
+        api_key: "",
+        balance_query_url: "",
+        models: [],
+        ...responsesIdentitySettingsFromAccount(),
+        responses_upstream_transport: "http",
+        proxy_url: "",
+      });
+      setOpenAIModelDraft("");
+      setOpenAIModelMappingText("");
+      setOpenAIModelMappingMode("form");
+      setOpenAIModelMappingEntries(emptyModelMappingEntries());
+      setAddCustomHeadersText("");
+      void reload();
+    } catch (error) {
+      showToast(
+        t("accounts.addFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleFetchEditOpenAIModels = async () => {
+    if (!editingAccount?.openai_responses_api) return;
+    setEditOpenAIModelsLoading(true);
+    try {
+      const result = await api.fetchOpenAIResponsesModels({
+        account_id: editingAccount.id,
+        base_url: editOpenAIForm.base_url,
+        api_key: editOpenAIForm.api_key ?? "",
+        proxy_url: editOpenAIForm.proxy_url,
+        responses_identity_mode: editOpenAIForm.responses_identity_mode,
+      });
+      const models = result.models ?? [];
+      setEditOpenAIForm((form) => ({
+        ...form,
+        base_url: result.base_url || form.base_url,
+        models,
+      }));
+      showToast(
+        t("accounts.openaiModelsFetchSuccess", { count: models.length }),
+      );
+    } catch (error) {
+      showToast(
+        t("accounts.openaiModelsFetchFailed", {
+          error: getErrorMessage(error),
+        }),
+        "error",
+      );
+    } finally {
+      setEditOpenAIModelsLoading(false);
+    }
+  };
+
+  const handleSaveOpenAIAccountSettings = async () => {
+    if (!editingAccount?.openai_responses_api) return;
+    if (!editOpenAIForm.base_url.trim() || editOpenAIForm.models.length === 0) {
+      showToast(t("accounts.openaiAccountInvalid"), "error");
+      return;
+    }
+    const parsedCustomHeaders = parseCustomHeadersText(editCustomHeadersText);
+    if (!parsedCustomHeaders.ok) {
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
+      return;
+    }
+    const parsedModelMapping = resolveModelMappingValue(
+      editOpenAIModelMappingMode,
+      editOpenAIModelMappingText,
+      editOpenAIModelMappingEntries,
+    );
+    if (!parsedModelMapping.ok) {
+      showToast(t("accounts.mappingInvalid"), "error");
+      return;
+    }
+    setEditSubmitting(true);
+    try {
+      await api.updateOpenAIResponsesAccount(editingAccount.id, {
+        ...editOpenAIForm,
+        api_key: editOpenAIForm.api_key?.trim() || undefined,
+        model_mapping: parsedModelMapping.value,
+        custom_headers: parsedCustomHeaders.value,
+      });
+      invalidateAPIAccountBalance(editingAccount.id);
+      showToast(t("accounts.openaiAccountSaveSuccess"));
+      await reload();
+      closeSchedulerEditor(true);
+    } catch (error) {
+      showToast(
+        t("accounts.openaiAccountSaveFailed", {
+          error: getErrorMessage(error),
+        }),
+        "error",
+      );
+    } finally {
+      setEditSubmitting(false);
     }
   };
 
@@ -3699,7 +4265,7 @@ export default function Accounts() {
   ) => {
     const parsedCustomHeaders = parseCustomHeadersText(options.customHeadersText ?? "");
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return false;
     }
 
@@ -5240,6 +5806,7 @@ export default function Accounts() {
   const populateSchedulerEditor = (account: AccountRow) => {
     setEditingAccount(account);
     setEditTab("scheduler");
+    setEditSchedulerSection("dispatch");
     setScoreMode(
       account.score_bias_override === null ||
         account.score_bias_override === undefined
@@ -5297,6 +5864,27 @@ export default function Accounts() {
     );
     setEditTags(account.tags ?? []);
     setEditGroupIds(account.group_ids ?? []);
+    setEditOpenAIForm({
+      name: account.name ?? "",
+      base_url: account.base_url || "https://api.openai.com",
+      api_key: "",
+      balance_query_url: account.balance_query_url ?? "",
+      models: account.models ?? [],
+      ...responsesIdentitySettingsFromAccount(account),
+      ignore_default_tier_downgrade: account.ignore_default_tier_downgrade ?? false,
+      responses_upstream_transport:
+        account.responses_upstream_transport ?? "http",
+      proxy_url: account.proxy_url ?? "",
+    });
+    setEditOpenAIModelDraft("");
+    setEditOpenAIModelMappingText(account.model_mapping ?? "");
+    setEditOpenAIModelMappingMode("form");
+    {
+      const parsedMapping = parseModelMappingEntries(account.model_mapping ?? "");
+      setEditOpenAIModelMappingEntries(
+        parsedMapping.ok ? parsedMapping.entries : emptyModelMappingEntries(),
+      );
+    }
     setEditOAuthStep("generate");
     setEditOAuthSession(null);
     setEditOAuthProxyUrl(account.proxy_url ?? "");
@@ -5322,6 +5910,7 @@ export default function Accounts() {
     schedulerEditorRequest.current++;
     setEditingAccount(null);
     setEditTab("scheduler");
+    setEditSchedulerSection("dispatch");
     setScoreMode("default");
     setScoreInput("");
     setConcurrencyMode("default");
@@ -5343,6 +5932,20 @@ export default function Accounts() {
     setEditTimezoneCustom(false);
     setEditTags([]);
     setEditGroupIds([]);
+    setEditOpenAIForm({
+      name: "",
+      base_url: "https://api.openai.com",
+      api_key: "",
+      balance_query_url: "",
+      models: [],
+      ...responsesIdentitySettingsFromAccount(),
+      responses_upstream_transport: "http",
+      proxy_url: "",
+    });
+    setEditOpenAIModelDraft("");
+    setEditOpenAIModelMappingText("");
+    setEditOpenAIModelMappingMode("form");
+    setEditOpenAIModelMappingEntries(emptyModelMappingEntries());
     setEditOAuthStep("generate");
     setEditOAuthSession(null);
     setEditOAuthProxyUrl("");
@@ -5446,7 +6049,7 @@ export default function Accounts() {
     }
     const parsedCustomHeaders = parseCustomHeadersText(editCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
-      showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
+      showToast(t("accounts.quickConfig.invalidHeaders"), "error");
       return;
     }
 
@@ -5669,7 +6272,8 @@ export default function Accounts() {
     toggleSelect,
     openDetail: openAccountDetail,
     openSchedulerEditor,
-    openQuickConfig: (account) => setQuickConfigAccount(account),
+    openQuickConfig: openAccountQuickConfig,
+    openChannelMonitor: (account) => setChannelMonitorAccount(account),
     openQuickGroupEditor,
     openQuickProxyEditor: (account) => setQuickProxyAccount(account),
     openHrefEditor: (account) => setHrefAccount(account),
@@ -5724,6 +6328,128 @@ export default function Accounts() {
     }),
     [],
   );
+
+  // 四个账号视图共用同一切换器（独立页面通过 headerSlot 注入）。
+  // 滑块动画 + 品牌 logo，与仪表盘渠道过滤器视觉一致。
+  // useMemo 保持引用稳定,否则每轮渲染的新元素会击穿独立账号页的 memo 边界。
+  const providerSwitcherOptions = useMemo(
+    () =>
+      (
+        [
+          ["codex", t("accounts.providerViewCodex")],
+          ["grok", t("accounts.providerViewGrok")],
+          ["antigravity", t("accounts.providerViewAntigravity")],
+          ["claude", t("accounts.providerViewClaude")],
+          ["kiro", t("accounts.providerViewKiro")],
+          ["opencode", t("accounts.providerViewOpenCode", { defaultValue: "OpenCode" })],
+        ] as const
+      ).filter(([key]) => visibleChannels.includes(key)),
+    [t, visibleChannels],
+  );
+  const providerSwitcher = useMemo(() => (
+    <div
+      className="relative inline-grid min-w-0 max-w-full items-center rounded-lg border border-border bg-muted/40 p-0.5"
+      style={{
+        gridTemplateColumns: `repeat(${providerSwitcherOptions.length}, minmax(0, 1fr))`,
+      }}
+    >
+      <span
+        aria-hidden
+        className="absolute inset-y-0.5 left-0.5 rounded-md bg-background shadow-sm transition-transform duration-300 ease-out"
+        style={{
+          width: `calc((100% - 4px) / ${providerSwitcherOptions.length})`,
+          transform: `translateX(${Math.max(0, providerSwitcherOptions.findIndex(([key]) => key === providerView)) * 100}%)`,
+        }}
+      />
+      {providerSwitcherOptions.map(([key, label]) => (
+        <button
+          key={key}
+          type="button"
+          onClick={() => setProviderView(key)}
+          aria-pressed={providerView === key}
+          title={label}
+          className={cn(
+            "relative z-10 inline-flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-semibold transition-all duration-200 active:scale-[0.97] sm:px-3 sm:text-sm",
+            providerView === key
+              ? "text-foreground"
+              : "text-muted-foreground opacity-75 grayscale hover:opacity-100 hover:grayscale-0 hover:text-foreground",
+          )}
+        >
+          <ChannelLogo channel={key} size={16} />
+          <span className="min-w-0 truncate">{label}</span>
+        </button>
+      ))}
+    </div>
+  ), [providerView, setProviderView, t, providerSwitcherOptions]);
+
+  if (providerView === "grok") {
+    // key 触发渠道切换时整块内容淡入过渡，切换器由 headerSlot 常驻不闪。
+    return (
+      <div key="provider-grok" className="animate-channel-switch-in">
+        {grokSelfServicePending > 0 ? (
+          <button
+            type="button"
+            onClick={() => navigate("/accounts?pending=1")}
+            className="mb-3 flex w-full items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/[0.06] px-3 py-2.5 text-left shadow-sm transition-colors hover:bg-amber-500/[0.1]"
+          >
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300">
+              <Hourglass className="size-4" />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-sm font-semibold tracking-tight text-foreground">
+                {t("accounts.pendingReview.grokBanner", { count: grokSelfServicePending })}
+              </span>
+              <span className="block text-[11px] text-muted-foreground">
+                {t("accounts.pendingReview.jumpHint")}
+              </span>
+            </span>
+          </button>
+        ) : null}
+        <GrokAccounts
+          headerSlot={providerSwitcher}
+          showOperationResults={showOperationResults}
+          onShowOperationResultsChange={
+            handleOperationResultsVisibilityChange
+          }
+        />
+      </div>
+    );
+  }
+
+  if (providerView === "antigravity") {
+    return (
+      <div key="provider-antigravity" className="animate-channel-switch-in">
+        <AntigravityAccounts
+          headerSlot={providerSwitcher}
+          showOperationResults={showOperationResults}
+        />
+      </div>
+    );
+  }
+
+  if (providerView === "claude") {
+    return (
+      <div key="provider-claude" className="animate-channel-switch-in">
+        <ClaudeAccounts headerSlot={providerSwitcher} />
+      </div>
+    );
+  }
+
+  if (providerView === "kiro") {
+    return (
+      <div key="provider-kiro" className="animate-channel-switch-in">
+        <KiroAccounts headerSlot={providerSwitcher} />
+      </div>
+    );
+  }
+
+  if (providerView === "opencode") {
+    return (
+      <div key="provider-opencode" className="animate-channel-switch-in">
+        <OpenCodeAccounts headerSlot={providerSwitcher} />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -5792,10 +6518,11 @@ export default function Accounts() {
             autoRefresh={accountAutoRefresh}
             titleAdornment={
               <div className="flex max-w-full flex-wrap items-center gap-2">
+                {providerSwitcher}
                 <Select
                   className="w-auto shrink-0"
                   compact
-                  dropdownMinWidth={192}
+                  dropdownFitContent
                   value={pageMode}
                   onValueChange={(value) => {
                     const mode = value === "personal" ? "personal" : "pool";
@@ -5811,7 +6538,7 @@ export default function Accounts() {
                     value,
                     label,
                     content: (
-                      <span className="flex items-center gap-2 font-medium">
+                      <span className="flex items-center gap-2 whitespace-nowrap font-medium">
                         <Icon aria-hidden="true" className="size-4 shrink-0" />
                         {label}
                       </span>
@@ -7630,6 +8357,309 @@ export default function Accounts() {
                   onChange: setAddCustomHeadersText,
                 })}
               </div>
+            ) : addMethod === "openai" ? (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-border bg-muted/30 px-4 py-3 text-sm text-muted-foreground">
+                  <p className="font-semibold text-foreground mb-1">
+                    {t("accounts.openaiResponsesTitle")}
+                  </p>
+                  <p>{t("accounts.openaiResponsesDesc")}</p>
+                </div>
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.openaiNameLabel")}
+                  </label>
+                  <Input
+                    placeholder={t("accounts.openaiNamePlaceholder")}
+                    value={openAIForm.name ?? ""}
+                    onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        name: event.target.value,
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.openaiBaseUrl")} *
+                  </label>
+                  <Input
+                    placeholder="https://api.openai.com"
+                    value={openAIForm.base_url}
+                    onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        ignore_default_tier_downgrade: false,
+                        base_url: event.target.value,
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.openaiApiKey")} *
+                  </label>
+                  <Input
+                    type="password"
+                    placeholder="sk-proj-..."
+                    value={openAIForm.api_key}
+                    onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        api_key: event.target.value,
+                      }))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.apiBalanceQueryUrl")}
+                  </label>
+                  <Input
+                    placeholder="/v1/usage"
+                    value={openAIForm.balance_query_url ?? ""}
+                    onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        balance_query_url: event.target.value,
+                      }))
+                    }
+                  />
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    {t("accounts.apiBalanceQueryUrlHint")}
+                  </p>
+                </div>
+                <RelayBillingOption
+                  baseURL={openAIForm.base_url}
+                  checked={openAIForm.ignore_default_tier_downgrade}
+                  onChange={(value) => setOpenAIForm((form) => ({
+                    ...form,
+                    ignore_default_tier_downgrade: value,
+                  }))}
+                />
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.responsesIdentityMode")}
+                  </label>
+                  <Select
+                    value={openAIForm.responses_identity_mode ?? "codex"}
+                    onValueChange={(value) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        responses_identity_mode: value as ResponsesIdentityMode,
+                      }))
+                    }
+                    options={[
+                      {
+                        value: "codex",
+                        label: t("accounts.responsesIdentityCodex"),
+                      },
+                      {
+                        value: "api",
+                        label: t("accounts.responsesIdentityAPI"),
+                      },
+                    ]}
+                  />
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    {t("accounts.responsesIdentityHint")}
+                  </p>
+                  {openAIForm.responses_identity_mode === "api" && (
+                    <p className="mt-1.5 text-xs text-muted-foreground">
+                      {t("accounts.responsesIdentityAPIHint")}
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.codexClientMetadataMode")}
+                  </label>
+                  <Select
+                    disabled={openAIForm.responses_identity_mode === "api"}
+                    value={
+                      openAIForm.codex_client_metadata_mode ?? "auto"
+                    }
+                    onValueChange={(value) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        codex_client_metadata_mode:
+                          value as CodexClientMetadataMode,
+                      }))
+                    }
+                    options={[
+                      {
+                        value: "auto",
+                        label: t("accounts.codexClientMetadataAuto"),
+                      },
+                      {
+                        value: "always",
+                        label: t("accounts.codexClientMetadataAlways"),
+                      },
+                      {
+                        value: "off",
+                        label: t("accounts.codexClientMetadataOff"),
+                      },
+                    ]}
+                  />
+                </div>
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.codexPassthroughMode")}
+                  </label>
+                  <Select
+                    disabled={openAIForm.responses_identity_mode === "api"}
+                    value={openAIForm.codex_passthrough_mode ?? "off"}
+                    onValueChange={(value) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        codex_passthrough_mode:
+                          value as CodexPassthroughMode,
+                      }))
+                    }
+                    options={[
+                      {
+                        value: "off",
+                        label: t("accounts.codexPassthroughOff"),
+                      },
+                      {
+                        value: "auto",
+                        label: t("accounts.codexPassthroughAuto"),
+                      },
+                      {
+                        value: "always",
+                        label: t("accounts.codexPassthroughAlways"),
+                      },
+                    ]}
+                  />
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    {t("accounts.codexPassthroughHint")}
+                  </p>
+                </div>
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.responsesUpstreamTransport")}
+                  </label>
+                  <Select
+                    value={openAIForm.responses_upstream_transport ?? "http"}
+                    onValueChange={(value) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        responses_upstream_transport:
+                          value as ResponsesUpstreamTransport,
+                      }))
+                    }
+                    options={[
+                      {
+                        value: "http",
+                        label: t("accounts.responsesUpstreamHTTP"),
+                      },
+                      {
+                        value: "websocket",
+                        label: t("accounts.responsesUpstreamWebsocket"),
+                      },
+                    ]}
+                  />
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    {t("accounts.responsesUpstreamTransportHint")}
+                  </p>
+                </div>
+                <div>
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <label className="text-sm font-semibold text-muted-foreground">
+                      {t("accounts.openaiModels")} *
+                    </label>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleFetchOpenAIModels()}
+                      disabled={
+                        openAIModelsLoading || !openAIForm.api_key.trim()
+                      }
+                    >
+                      <RefreshCw
+                        className={`size-3.5 ${openAIModelsLoading ? "animate-spin" : ""}`}
+                      />
+                      {openAIModelsLoading
+                        ? t("accounts.openaiModelsFetching")
+                        : t("accounts.openaiModelsFetch")}
+                    </Button>
+                  </div>
+                  <div className="mb-3 flex gap-2">
+                    <Input
+                      placeholder={t("accounts.openaiModelsPlaceholder")}
+                      value={openAIModelDraft}
+                      onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                        setOpenAIModelDraft(event.target.value)
+                      }
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          addOpenAIModelValues(openAIModelDraft);
+                        }
+                      }}
+                      onPaste={(event) => {
+                        const pasted = event.clipboardData.getData("text");
+                        if (parseModelTokens(pasted).length > 1) {
+                          event.preventDefault();
+                          addOpenAIModelValues(pasted);
+                        }
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => addOpenAIModelValues(openAIModelDraft)}
+                      disabled={!openAIModelDraft.trim()}
+                    >
+                      <Plus className="size-3.5" />
+                      {t("accounts.openaiModelsAdd")}
+                    </Button>
+                  </div>
+                  <ModelChipGrid
+                    models={openAIForm.models}
+                    onRemove={removeOpenAIModel}
+                    emptyLabel={t("accounts.openaiModelsEmpty")}
+                  />
+                  <div className="mt-1.5 flex items-center justify-between gap-2">
+                    <p className="text-xs text-muted-foreground">
+                      {t("accounts.openaiModelsHint", {
+                        count: openAIForm.models.length,
+                      })}
+                    </p>
+                    {openAIForm.models.length > 0 && (
+                      <button
+                        type="button"
+                        className="shrink-0 text-xs text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                        disabled={openAIModelsLoading || submitting}
+                        onClick={clearOpenAIModels}
+                      >
+                        {t("accounts.supportedModelsClearAll")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {renderModelMappingEditor({
+                  value: openAIModelMappingText,
+                  onChange: setOpenAIModelMappingText,
+                  mode: openAIModelMappingMode,
+                  onModeChange: setOpenAIModelMappingMode,
+                  entries: openAIModelMappingEntries,
+                  onEntriesChange: setOpenAIModelMappingEntries,
+                })}
+                {renderProxyInput({
+                  value: openAIForm.proxy_url,
+                  onChange: (value) =>
+                    setOpenAIForm((form) => ({
+                      ...form,
+                      proxy_url: value,
+                    })),
+                })}
+                {renderCustomHeadersTextarea({
+                  value: addCustomHeadersText,
+                  onChange: setAddCustomHeadersText,
+                })}
+              </div>
             ) : addMethod === "agentIdentity" ? (
               <div className="space-y-4">
                 <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300">
@@ -8361,6 +9391,7 @@ export default function Accounts() {
                 ? resolveAccountGroups(detailAccount.group_ids ?? [], allGroups)
                 : []
             }
+            availableGroups={codexGroups}
             healthBuckets={
               detailAccount
                 ? healthBars[String(detailAccount.id)]
@@ -8395,13 +9426,17 @@ export default function Accounts() {
                 ? authJsonExportingIds.has(detailAccount.id)
                 : false
             }
+            requestedTab={detailTabRequest.tab}
+            requestedTabNonce={detailTabRequest.nonce}
             onClose={closeAccountDetail}
             onPrev={goDetailPrev}
             onNext={goDetailNext}
-            onQuickConfig={() => {
-              if (!detailAccount) return;
-              setQuickConfigAccount(detailAccount);
-            }}
+            onConfigSaved={() => void reloadSilently()}
+            onChannelMonitor={
+              detailAccount?.openai_responses_api && !detailAccount.grok_api
+                ? () => setChannelMonitorAccount(detailAccount)
+                : undefined
+            }
             onEdit={() => {
               if (!detailAccount) return;
               openSchedulerEditor(detailAccount);
@@ -8456,693 +9491,1204 @@ export default function Accounts() {
             }}
           />
 
-          <AccountQuickConfigSheet
-            account={quickConfigAccount}
-            groups={allGroups}
-            show={Boolean(quickConfigAccount)}
-            onClose={() => setQuickConfigAccount(null)}
-            onSaved={() => void reloadSilently()}
+          <ChannelMonitorConfigDialog
+            account={channelMonitorAccount}
+            show={Boolean(channelMonitorAccount)}
+            onClose={() => setChannelMonitorAccount(null)}
+            onSaved={() => void refreshChannelMonitorBilling()}
           />
 
           <Modal
             show={Boolean(editingAccount)}
-            title={t("accounts.schedulerEditTitle")}
-            contentClassName="sm:max-w-[760px]"
+            title={
+              editingAccount ? (
+                <div className="flex items-center gap-3">
+                  <span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border/80 bg-card shadow-2xs">
+                    {editingAccount.openai_responses_api ? (
+                      <ModelLogo model="openai" variant="plain" size={20} />
+                    ) : (
+                      <ChannelLogo channel="codex" size={36} className="rounded-xl" />
+                    )}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-base font-semibold tracking-tight text-foreground">
+                        {t("accounts.schedulerEditTitle")}
+                      </span>
+                      <span className="inline-flex items-center rounded-md border border-border/80 bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] font-medium text-muted-foreground">
+                        ID {editingAccount.id}
+                      </span>
+                      <Badge
+                        variant="outline"
+                        className="h-5 rounded-md border-primary/25 bg-primary/8 px-1.5 text-[11px] font-semibold capitalize text-primary"
+                      >
+                        {editingAccount.plan_type || "Standard"}
+                      </Badge>
+                    </div>
+                    <p className="mt-0.5 truncate text-xs font-normal text-muted-foreground">
+                      {formatAccountName(editingAccount)}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                t("accounts.schedulerEditTitle")
+              )
+            }
+            contentClassName="sm:max-w-[860px]"
+            bodyClassName="flex flex-col overflow-hidden p-0 sm:p-0"
             onClose={closeSchedulerEditor}
             footer={
-              <>
-                <Button
-                  variant="outline"
-                  onClick={() => closeSchedulerEditor()}
-                  disabled={editSubmitting || editOAuthGenerating}
-                >
-                  {t("common.cancel")}
-                </Button>
-                {isOAuthAccount(editingAccount) && editTab === "account" ? (
+              <div className="flex w-full items-center justify-between gap-3">
+                <div className="min-w-0 text-xs">
+                  {editTab === "scheduler" &&
+                  (scoreInputInvalid ||
+                    concurrencyInputInvalid ||
+                    editAutoPause5hThresholdInvalid ||
+                    editAutoPause7dThresholdInvalid ||
+                    editDispatchCountLimitInvalid ||
+                    editSchedulerPriorityInvalid) ? (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-destructive">
+                      <AlertTriangle className="size-3.5 shrink-0" />
+                      <span className="truncate">{t("accounts.fixInvalidFields")}</span>
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
                   <Button
-                    onClick={() =>
-                      editOAuthStep === "generate"
-                        ? void handleEditOAuthGenerate()
-                        : void handleUpdateOAuthAccount()
-                    }
-                    disabled={
-                      editOAuthGenerating ||
-                      editOAuthUpdating ||
-                      (editOAuthStep === "exchange" &&
-                        !editOAuthCallbackUrl.trim())
-                    }
+                    variant="outline"
+                    onClick={() => closeSchedulerEditor()}
+                    disabled={editSubmitting || editOAuthGenerating}
                   >
-                    {editOAuthStep === "generate"
-                      ? editOAuthGenerating
-                        ? t("accounts.oauthGenerating")
-                        : t("accounts.oauthGenerateBtn")
-                      : editOAuthUpdating
-                        ? t("accounts.oauthCompleting")
-                        : t("accounts.oauthUpdateAuth")}
+                    {t("common.cancel")}
                   </Button>
-                ) : (
-                  <Button
-                    onClick={() => void handleSaveAccountEditor()}
-                    disabled={
-                      editSubmitting ||
-                      (editTab === "scheduler" &&
-                        (scoreInputInvalid ||
-                          concurrencyInputInvalid ||
-                          editAutoPause5hThresholdInvalid ||
-                          editAutoPause7dThresholdInvalid ||
-                          editDispatchCountLimitInvalid ||
-                          editSchedulerPriorityInvalid))
-                    }
-                  >
-                    {editSubmitting ? t("common.saving") : t("common.save")}
-                  </Button>
-                )}
-              </>
+                  {isOAuthAccount(editingAccount) && editTab === "account" ? (
+                    <Button
+                      onClick={() =>
+                        editOAuthStep === "generate"
+                          ? void handleEditOAuthGenerate()
+                          : void handleUpdateOAuthAccount()
+                      }
+                      disabled={
+                        editOAuthGenerating ||
+                        editOAuthUpdating ||
+                        (editOAuthStep === "exchange" &&
+                          !editOAuthCallbackUrl.trim())
+                      }
+                    >
+                      {editOAuthStep === "generate"
+                        ? editOAuthGenerating
+                          ? t("accounts.oauthGenerating")
+                          : t("accounts.oauthGenerateBtn")
+                        : editOAuthUpdating
+                          ? t("accounts.oauthCompleting")
+                          : t("accounts.oauthUpdateAuth")}
+                    </Button>
+                  ) : (
+                    <Button
+                      onClick={() => void handleSaveAccountEditor()}
+                      disabled={
+                        editSubmitting ||
+                        (editTab === "scheduler" &&
+                          (scoreInputInvalid ||
+                            concurrencyInputInvalid ||
+                            editAutoPause5hThresholdInvalid ||
+                            editAutoPause7dThresholdInvalid ||
+                            editDispatchCountLimitInvalid ||
+                            editSchedulerPriorityInvalid)) ||
+                        openAIAccountInputInvalid
+                      }
+                    >
+                      {editSubmitting ? t("common.saving") : t("common.save")}
+                    </Button>
+                  )}
+                </div>
+              </div>
             }
           >
             {editingAccount && editPreview ? (
-              <div className="space-y-6">
-                {/* 顶栏：账号状态与简要概览 */}
-                <div className="relative overflow-hidden rounded-xl border border-border/80 bg-gradient-to-r from-primary/5 via-muted/30 to-background p-4 shadow-2xs">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-base font-bold text-foreground tracking-tight">
-                          {formatAccountName(editingAccount)}
-                        </span>
-                        <Badge variant="outline" className="capitalize text-xs font-semibold bg-background/80 border-border/80">
-                          {editingAccount.plan_type || "Standard"}
-                        </Badge>
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        {t("accounts.schedulerEditDesc", {
-                          plan: editingAccount.plan_type || "-",
-                        })}
-                      </p>
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {/* 顶栏精简模式切换（仅双 Tab 账号显示） */}
+                {(editingAccount.openai_responses_api ||
+                  isOAuthAccount(editingAccount)) && (
+                  <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/70 bg-muted/20 px-5 py-2.5 sm:px-6">
+                    <div className="inline-flex rounded-lg border border-border/70 bg-muted/50 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setEditTab("scheduler")}
+                        className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-all duration-150 ${
+                          editTab === "scheduler"
+                            ? "bg-background text-foreground shadow-2xs ring-1 ring-border/60"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <SlidersHorizontal className="size-3.5" />
+                        <span>{t("accounts.editTabScheduler")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditTab("account")}
+                        className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-all duration-150 ${
+                          editTab === "account"
+                            ? "bg-background text-foreground shadow-2xs ring-1 ring-border/60"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <KeyRound className="size-3.5" />
+                        <span>{t("accounts.editTabAccount")}</span>
+                      </button>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/20 bg-primary/10 px-2.5 py-1 text-xs font-mono font-medium text-primary">
-                        ID: {editingAccount.id}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* 选项卡切换 */}
-                {isOAuthAccount(editingAccount) && (
-                  <div className="flex gap-1.5 rounded-xl border border-border/60 bg-muted/40 p-1.5 shadow-2xs">
-                    <button
-                      type="button"
-                      onClick={() => setEditTab("scheduler")}
-                      className={`flex flex-1 items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold transition-all duration-150 ${
-                        editTab === "scheduler"
-                          ? "bg-background text-foreground shadow-xs ring-1 ring-border/50"
-                          : "text-muted-foreground hover:text-foreground hover:bg-background/40"
-                      }`}
-                    >
-                      <SlidersHorizontal className="size-4 text-primary" />
-                      <span>{t("accounts.editTabScheduler")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditTab("account")}
-                      className={`flex flex-1 items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold transition-all duration-150 ${
-                        editTab === "account"
-                          ? "bg-background text-foreground shadow-xs ring-1 ring-border/50"
-                          : "text-muted-foreground hover:text-foreground hover:bg-background/40"
-                      }`}
-                    >
-                      <KeyRound className="size-4 text-primary" />
-                      <span>{t("accounts.editTabAccount")}</span>
-                    </button>
+                    <span className="hidden truncate text-xs text-muted-foreground sm:inline">
+                      {t("accounts.schedulerEditDesc", {
+                        plan: editingAccount.plan_type || "-",
+                      })}
+                    </span>
                   </div>
                 )}
 
-                {editTab === "account" && isOAuthAccount(editingAccount) ? (
-                  <AccountReauthorizationForm accountName={formatAccountName(editingAccount)} step={editOAuthStep}
-                    session={editOAuthSession} callbackUrl={editOAuthCallbackUrl} onCallbackChange={setEditOAuthCallbackUrl}
-                    onCopy={handleEditOAuthCopyLink} onRestart={handleEditOAuthRestart} busy={editOAuthGenerating}
-                    extraSettings={editOAuthStep === "generate" && renderProxyInput({
-                      value: editOAuthProxyUrl,
-                      label: t("accounts.oauthProxyUrl"),
-                      placeholder: t("accounts.oauthProxyUrlPlaceholder"),
-                      onChange: setEditOAuthProxyUrl,
-                    })} />
-                ) : (
-                  <div className="space-y-6">
-                    {/* 分组 1: 调度与并发加权 */}
-                    <div className="space-y-3">
-                      <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground/80">
-                        <Gauge className="size-3.5 text-primary" />
-                        <span>{t("accounts.categoryDispatch")}</span>
-                        <div className="h-px flex-1 bg-border/60" />
+                {editTab === "account" &&
+                editingAccount.openai_responses_api ? (
+                  <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 sm:p-6">
+                    <div className="space-y-4 rounded-xl border border-border/70 bg-card p-4 shadow-2xs">
+                      <div className="flex items-center gap-2 border-b border-border/60 pb-2.5 text-sm font-semibold text-foreground">
+                        <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                          <Settings2 className="size-3.5" />
+                        </span>
+                        <span>{t("accounts.responsesApiParams")}</span>
                       </div>
-
-                      <div className="grid gap-4 md:grid-cols-2">
-                        {/* 权重分 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors">
-                          <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                            <Gauge className="size-4 text-blue-500" />
-                            <span>{t("accounts.schedulerScoreLabel")}</span>
-                          </div>
-                          <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                            {t("accounts.schedulerScoreHint")}
-                          </p>
-                          <div className="mt-3.5 flex gap-2">
-                            <TogglePill
-                              active={scoreMode === "default"}
-                              onClick={() => setScoreMode("default")}
-                              label={t("accounts.schedulerScoreAuto")}
-                            />
-                            <TogglePill
-                              active={scoreMode === "custom"}
-                              onClick={() => setScoreMode("custom")}
-                              label={t("accounts.schedulerCustom")}
-                            />
-                          </div>
-                          {scoreMode === "default" ? (
-                            <div className="mt-3 flex items-center justify-between rounded-lg border border-border/60 bg-muted/20 px-3.5 py-2.5 text-xs">
-                              <span className="text-muted-foreground font-medium">当前默认加权</span>
-                              <span className="font-mono font-semibold text-blue-600 dark:text-blue-400 bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/20">
-                                {formatSignedNumber(getDefaultScoreBias(editingAccount.plan_type))}
-                              </span>
-                            </div>
-                          ) : (
-                            <div className="mt-3 space-y-2">
-                              <Input
-                                inputMode="numeric"
-                                value={scoreInput}
-                                onChange={(
-                                  event: ChangeEvent<HTMLInputElement>,
-                                ) => setScoreInput(event.target.value)}
-                                placeholder={t(
-                                  "accounts.schedulerScorePlaceholder",
-                                )}
-                              />
-                              <div
-                                className={`text-xs ${scoreInputInvalid ? "text-red-500" : "text-muted-foreground"}`}
-                              >
-                                {scoreInputInvalid
-                                  ? t("accounts.schedulerScoreRange")
-                                  : t("accounts.schedulerCustomValuePreview", {
-                                      value: formatSignedNumber(
-                                        parsedScoreBias ??
-                                          getEffectiveScoreBias(editingAccount),
-                                      ),
-                                    })}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* 基础并发 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors">
-                          <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                            <Zap className="size-4 text-amber-500" />
-                            <span>{t("accounts.schedulerConcurrencyLabel")}</span>
-                          </div>
-                          <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                            {t("accounts.schedulerConcurrencyHint")}
-                          </p>
-                          <div className="mt-3.5 flex gap-2">
-                            <TogglePill
-                              active={concurrencyMode === "default"}
-                              onClick={() => setConcurrencyMode("default")}
-                              label={t("accounts.schedulerConcurrencyAuto")}
-                            />
-                            <TogglePill
-                              active={concurrencyMode === "custom"}
-                              onClick={() => setConcurrencyMode("custom")}
-                              label={t("accounts.schedulerCustom")}
-                            />
-                          </div>
-                          {concurrencyMode === "default" ? (
-                            <div className="mt-3 flex items-center justify-between rounded-lg border border-border/60 bg-muted/20 px-3.5 py-2.5 text-xs">
-                              <span className="text-muted-foreground font-medium">当前基础并发</span>
-                              <span className="font-mono font-semibold text-amber-600 dark:text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
-                                {getEffectiveBaseConcurrency(editingAccount)}
-                              </span>
-                            </div>
-                          ) : (
-                            <div className="mt-3 space-y-2">
-                              <Input
-                                inputMode="numeric"
-                                value={concurrencyInput}
-                                onChange={(
-                                  event: ChangeEvent<HTMLInputElement>,
-                                ) => setConcurrencyInput(event.target.value)}
-                                placeholder={t(
-                                  "accounts.schedulerConcurrencyPlaceholder",
-                                )}
-                              />
-                              <div
-                                className={`text-xs ${concurrencyInputInvalid ? "text-red-500" : "text-muted-foreground"}`}
-                              >
-                                {concurrencyInputInvalid
-                                  ? t("accounts.schedulerConcurrencyRange")
-                                  : t("accounts.schedulerCustomValuePreview", {
-                                      value:
-                                        parsedBaseConcurrency ??
-                                        getEffectiveBaseConcurrency(
-                                          editingAccount,
-                                        ),
-                                    })}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* 调度优先级 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
-                          <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                            <Sliders className="size-4 text-indigo-500" />
-                            <span>{t("accounts.schedulerPriorityTitle")}</span>
-                          </div>
-                          <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                            {t("accounts.schedulerPriorityHint")}
-                          </p>
-                          <div className="mt-3">
-                            <Input
-                              inputMode="numeric"
-                              value={editSchedulerPriorityInput}
-                              placeholder={t(
-                                "accounts.schedulerPriorityPlaceholder",
-                              )}
-                              onChange={(event: ChangeEvent<HTMLInputElement>) =>
-                                setEditSchedulerPriorityInput(event.target.value)
-                              }
-                            />
-                            <div
-                              className={`mt-1.5 text-xs ${editSchedulerPriorityInvalid ? "text-red-500" : "text-muted-foreground"}`}
-                            >
-                              {editSchedulerPriorityInvalid
-                                ? t("accounts.schedulerPriorityRange")
-                                : t("accounts.schedulerPriorityDefault")}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* 分组 2: 熔断与限流 */}
-                    <div className="space-y-3">
-                      <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground/80 pt-1">
-                        <ShieldCheck className="size-3.5 text-primary" />
-                        <span>{t("accounts.categorySafety")}</span>
-                        <div className="h-px flex-1 bg-border/60" />
-                      </div>
-
-                      <div className="grid gap-4 md:grid-cols-2">
-                        {/* 跳过预热层级 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors">
-                          <div className="flex items-start justify-between gap-4">
-                            <div className="space-y-1">
-                              <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                                <Flame className="size-4 text-orange-500" />
-                                <span>{t("accounts.schedulerSkipWarmLabel")}</span>
-                              </div>
-                              <p className="text-xs text-muted-foreground leading-relaxed">
-                                {t("accounts.schedulerSkipWarmHint")}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-label={t("accounts.schedulerSkipWarmLabel")}
-                              aria-checked={skipWarmTier}
-                              onClick={() =>
-                                setSkipWarmTier((current) => !current)
-                              }
-                              className={`relative inline-flex h-5.5 w-10 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 focus-visible:ring-offset-2 ${skipWarmTier ? "bg-primary" : "bg-muted"}`}
-                            >
-                              <span
-                                className={`pointer-events-none block size-4.5 rounded-full bg-white shadow-xs transition-transform ${skipWarmTier ? "translate-x-4.5" : "translate-x-0"}`}
-                              />
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* 降级不降并发 (issue #772) */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors">
-                          <div className="flex items-start justify-between gap-4">
-                            <div className="space-y-1">
-                              <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                                <Gauge className="size-4 text-sky-500" />
-                                <span>{t("accounts.schedulerKeepConcurrencyLabel")}</span>
-                              </div>
-                              <p className="text-xs text-muted-foreground leading-relaxed">
-                                {t("accounts.schedulerKeepConcurrencyHint")}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-label={t("accounts.schedulerKeepConcurrencyLabel")}
-                              aria-checked={keepConcurrencyOnDegrade}
-                              onClick={() =>
-                                setKeepConcurrencyOnDegrade((current) => !current)
-                              }
-                              className={`relative inline-flex h-5.5 w-10 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 focus-visible:ring-offset-2 ${keepConcurrencyOnDegrade ? "bg-primary" : "bg-muted"}`}
-                            >
-                              <span
-                                className={`pointer-events-none block size-4.5 rounded-full bg-white shadow-xs transition-transform ${keepConcurrencyOnDegrade ? "translate-x-4.5" : "translate-x-0"}`}
-                              />
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* 请求次数限流 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors">
-                          <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                            <Timer className="size-4 text-purple-500" />
-                            <span>{t("accounts.dispatchCountLimitTitle")}</span>
-                          </div>
-                          <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                            {t("accounts.dispatchCountLimitHint")}
-                          </p>
-                          <div className="mt-3">
-                            <Input
-                              inputMode="numeric"
-                              value={editDispatchCountLimitInput}
-                              placeholder={t(
-                                "accounts.dispatchCountLimitPlaceholder",
-                              )}
-                              onChange={(event: ChangeEvent<HTMLInputElement>) =>
-                                setEditDispatchCountLimitInput(event.target.value)
-                              }
-                            />
-                            <div
-                              className={`mt-1.5 text-xs ${editDispatchCountLimitInvalid ? "text-red-500" : "text-muted-foreground"}`}
-                            >
-                              {editDispatchCountLimitInvalid
-                                ? t("accounts.dispatchCountLimitRange")
-                                : editDispatchCountLimitPreview
-                                  ? t("accounts.dispatchCountLimitStatus", {
-                                      used:
-                                        editingAccount.dispatch_count_used ?? 0,
-                                      limit: editDispatchCountLimitPreview,
-                                    })
-                                  : t("accounts.dispatchCountLimitDisabled")}
-                            </div>
-                            {editDispatchCountResetTime ? (
-                              <div
-                                className="mt-1 text-xs text-muted-foreground"
-                                title={editDispatchCountResetTime.title}
-                              >
-                                {t("accounts.dispatchCountLimitResetAt", {
-                                  time: editDispatchCountResetTime.label,
-                                })}
-                              </div>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        {/* 用量自动暂停 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
-                          <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                            <ShieldAlert className="size-4 text-rose-500" />
-                            <span>{t("accounts.autoPauseTitle")}</span>
-                          </div>
-                          <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                            {t("accounts.autoPauseHint")}
-                          </p>
-                          <div className="mt-3.5 flex flex-col gap-3 rounded-lg border border-border/50 bg-muted/20 p-3 sm:flex-row sm:items-center sm:justify-between">
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-foreground">
-                                {t("accounts.ignoreUsageLimitStatus")}
-                              </div>
-                              <div className="mt-0.5 text-xs text-muted-foreground">
-                                {t("accounts.ignoreUsageLimitStatusHint")}
-                              </div>
-                            </div>
-                            <div className="flex shrink-0 flex-wrap gap-2">
-                              <TogglePill
-                                active={editIgnoreUsageLimitStatusMode === "inherit"}
-                                onClick={() => setEditIgnoreUsageLimitStatusMode("inherit")}
-                                label={t("accounts.ignoreUsageLimitStatusInherit")}
-                              />
-                              <TogglePill
-                                active={editIgnoreUsageLimitStatusMode === "enabled"}
-                                onClick={() => setEditIgnoreUsageLimitStatusMode("enabled")}
-                                label={t("common.enabled")}
-                              />
-                              <TogglePill
-                                active={editIgnoreUsageLimitStatusMode === "disabled"}
-                                onClick={() => setEditIgnoreUsageLimitStatusMode("disabled")}
-                                label={t("common.disabled")}
-                              />
-                            </div>
-                          </div>
-                          <div className="mt-3.5 grid gap-4 md:grid-cols-2">
-                            <QuotaAutoPauseWindowEditor
-                              disabledLabel={t("accounts.autoPause5hDisabled")}
-                              disabledHint={t("accounts.autoPauseDisabledHint")}
-                              thresholdLabel={t(
-                                "accounts.autoPause5hThreshold",
-                              )}
-                              thresholdHint={t("accounts.autoPauseThresholdHint")}
-                              thresholdPlaceholder={t(
-                                "accounts.autoPauseThresholdPlaceholder",
-                              )}
-                              thresholdValue={editAutoPause5hThresholdInput}
-                              thresholdInvalid={editAutoPause5hThresholdInvalid}
-                              disabled={editAutoPause5hDisabled}
-                              invalidLabel={t("accounts.autoPauseThresholdRange")}
-                              onThresholdChange={setEditAutoPause5hThresholdInput}
-                              onDisabledChange={setEditAutoPause5hDisabled}
-                            />
-                            <QuotaAutoPauseWindowEditor
-                              disabledLabel={t("accounts.autoPause7dDisabled")}
-                              disabledHint={t("accounts.autoPauseDisabledHint")}
-                              thresholdLabel={t(
-                                "accounts.autoPause7dThreshold",
-                              )}
-                              thresholdHint={t("accounts.autoPauseThresholdHint")}
-                              thresholdPlaceholder={t(
-                                "accounts.autoPauseThresholdPlaceholder",
-                              )}
-                              thresholdValue={editAutoPause7dThresholdInput}
-                              thresholdInvalid={editAutoPause7dThresholdInvalid}
-                              disabled={editAutoPause7dDisabled}
-                              invalidLabel={t("accounts.autoPauseThresholdRange")}
-                              onThresholdChange={setEditAutoPause7dThresholdInput}
-                              onDisabledChange={setEditAutoPause7dDisabled}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* 分组 3: 网络、路由与身份 */}
-                    <div className="space-y-3">
-                      <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground/80 pt-1">
-                        <Globe className="size-3.5 text-primary" />
-                        <span>{t("accounts.categoryNetwork")}</span>
-                        <div className="h-px flex-1 bg-border/60" />
-                      </div>
-
-                      <div className="grid gap-4 md:grid-cols-2">
-                        {/* 允许绑定的 API Keys */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
-                          <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                            <KeyRound className="size-4 text-emerald-500" />
-                            <span>{t("accounts.allowedAPIKeysLabel")}</span>
-                          </div>
-                          <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                            {t("accounts.allowedAPIKeysHint")}
-                          </p>
-                          <div className="mt-3">
-                            <APIKeyMultiSelect
-                              key={editingAccount.id}
-                              options={editAPIKeyOptions}
-                              value={allowedAPIKeySelection}
-                              disabled={editSubmitting || apiKeys === null || editAPIKeyOptions.length === 0}
-                              onChange={setEditAPIKeyDraft}
-                              allLabel={t("accounts.allowedAPIKeysAll")}
-                              selectedLabel={t(
-                                "accounts.allowedAPIKeysSelected",
-                                {
-                                  count: allowedAPIKeySelection.length,
-                                },
-                              )}
-                              placeholder={t("accounts.allowedAPIKeysPlaceholder")}
-                              emptyLabel={t("accounts.allowedAPIKeysNoOptions")}
-                              emptyHint={t(apiKeys === null
-                                ? "accounts.allowedAPIKeysUnavailable"
-                                : editAPIKeyOptions.length === 0
-                                  ? "accounts.allowedAPIKeysNoOptionsHint"
-                                  : "accounts.allowedAPIKeysPlaceholder")}
-                            />
-                          </div>
-                        </div>
-
-                        {/* 代理服务器 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
-                          {renderProxyInput({
-                            value: editProxyUrl,
-                            onChange: setEditProxyUrl,
-                          })}
-                        </div>
-
-                        {/* 设备指纹收敛 */}
-                        {(
-                          <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
-                            <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                              <Fingerprint className="size-4 text-teal-500" />
-                              <span>{t("accounts.codexFingerprintModeTitle")}</span>
-                            </div>
-                            <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                              {t("accounts.codexFingerprintModeHint")}
-                            </p>
-                            <Select
-                              className="mt-3"
-                              value={editCodexFingerprintMode}
-                              onValueChange={(value) =>
-                                setEditCodexFingerprintMode(
-                                  value as CodexFingerprintMode,
-                                )
-                              }
-                              options={codexFingerprintModeOptions(t)}
-                            />
-                            <div className="mt-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-                              {codexFingerprintModeDetail(
-                                t,
-                                editCodexFingerprintMode,
-                              )}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* 绑定时区 */}
-                        {(
-                          <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
-                            <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                              <Globe className="size-4 text-sky-500" />
-                              <span>{t("accounts.codexTimezoneTitle")}</span>
-                            </div>
-                            <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                              {t("accounts.codexTimezoneHint")}
-                            </p>
-                            {renderTimezoneSelect({
-                              value: editTimezone,
-                              custom: editTimezoneCustom,
-                              onChange: setEditTimezone,
-                              onCustomChange: setEditTimezoneCustom,
-                            })}
-                          </div>
-                        )}
-
-                        {/* 自定义请求头 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
-                          {renderCustomHeadersTextarea({
-                            value: editCustomHeadersText,
-                            onChange: setEditCustomHeadersText,
-                          })}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* 分组 4: 组织与属性 */}
-                    <div className="space-y-3">
-                      <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground/80 pt-1">
-                        <Tag className="size-3.5 text-primary" />
-                        <span>{t("accounts.categoryOrg")}</span>
-                        <div className="h-px flex-1 bg-border/60" />
-                      </div>
-
-                      <div className="grid gap-4 md:grid-cols-2">
-                        {/* 标签 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors">
-                          <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                            <Tag className="size-4 text-violet-500" />
-                            <span>{t("accounts.tagsLabel")}</span>
-                          </div>
-                          <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                            {t("accounts.tagsHint")}
-                          </p>
-                          <ChipInput
-                            className="mt-3"
-                            value={editTags}
-                            onChange={setEditTags}
-                            placeholder={t("accounts.tagsPlaceholder")}
-                            maxVisible={3}
+                      <div className="grid gap-3.5 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.openaiNameLabel")}
+                          </label>
+                          <Input
+                            placeholder={t("accounts.openaiNamePlaceholder")}
+                            value={editOpenAIForm.name ?? ""}
+                            onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                name: event.target.value,
+                              }))
+                            }
                           />
                         </div>
+                        <div>
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.openaiBaseUrl")} *
+                          </label>
+                          <Input
+                            placeholder="https://api.openai.com"
+                            value={editOpenAIForm.base_url}
+                            onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                ignore_default_tier_downgrade: false,
+                                base_url: event.target.value,
+                              }))
+                            }
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.openaiApiKey")}
+                          </label>
+                          <Input
+                            type="password"
+                            placeholder={t("accounts.openaiApiKeyKeepPlaceholder")}
+                            value={editOpenAIForm.api_key ?? ""}
+                            onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                api_key: event.target.value,
+                              }))
+                            }
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.apiBalanceQueryUrl")}
+                          </label>
+                          <Input
+                            placeholder="/v1/usage"
+                            value={editOpenAIForm.balance_query_url ?? ""}
+                            onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                balance_query_url: event.target.value,
+                              }))
+                            }
+                          />
+                          <p className="mt-1 text-[11px] text-muted-foreground">
+                            {t("accounts.apiBalanceQueryUrlHint")}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
 
-                        {/* 分组 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors">
-                          <div className="flex items-start justify-between gap-3">
-                            <div>
-                              <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                                <Users className="size-4 text-blue-500" />
-                                <span>{t("accounts.groupsLabel")}</span>
-                              </div>
-                              <p className="mt-1 text-xs text-muted-foreground leading-relaxed">
-                                {t("accounts.groupsHint")}
-                              </p>
-                            </div>
-                            <Button
+                    <div className="space-y-3.5 rounded-xl border border-border/70 bg-card p-4 shadow-2xs">
+                      <div className="flex items-center gap-2 border-b border-border/60 pb-2.5 text-sm font-semibold text-foreground">
+                        <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                          <Sliders className="size-3.5" />
+                        </span>
+                        <span>{t("accounts.protocolTransport")}</span>
+                      </div>
+                      <div className="grid gap-3.5 sm:grid-cols-2">
+                        <RelayBillingOption
+                          baseURL={editOpenAIForm.base_url}
+                          checked={editOpenAIForm.ignore_default_tier_downgrade}
+                          onChange={(value) => setEditOpenAIForm((form) => ({
+                            ...form,
+                            ignore_default_tier_downgrade: value,
+                          }))}
+                        />
+                        <div className="sm:col-span-2">
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.responsesIdentityMode")}
+                          </label>
+                          <Select
+                            value={editOpenAIForm.responses_identity_mode ?? "codex"}
+                            onValueChange={(value) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                responses_identity_mode: value as ResponsesIdentityMode,
+                              }))
+                            }
+                            options={[
+                              {
+                                value: "codex",
+                                label: t("accounts.responsesIdentityCodex"),
+                              },
+                              {
+                                value: "api",
+                                label: t("accounts.responsesIdentityAPI"),
+                              },
+                            ]}
+                          />
+                          <p className="mt-1 text-[11px] text-muted-foreground">
+                            {t("accounts.responsesIdentityHint")}
+                          </p>
+                          {editOpenAIForm.responses_identity_mode === "api" && (
+                            <p className="mt-1 text-[11px] text-muted-foreground">
+                              {t("accounts.responsesIdentityAPIHint")}
+                            </p>
+                          )}
+                        </div>
+                        <div>
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.codexClientMetadataMode")}
+                          </label>
+                          <Select
+                            disabled={editOpenAIForm.responses_identity_mode === "api"}
+                            value={
+                              editOpenAIForm.codex_client_metadata_mode ?? "auto"
+                            }
+                            onValueChange={(value) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                codex_client_metadata_mode:
+                                  value as CodexClientMetadataMode,
+                              }))
+                            }
+                            options={[
+                              {
+                                value: "auto",
+                                label: t("accounts.codexClientMetadataAuto"),
+                              },
+                              {
+                                value: "always",
+                                label: t("accounts.codexClientMetadataAlways"),
+                              },
+                              {
+                                value: "off",
+                                label: t("accounts.codexClientMetadataOff"),
+                              },
+                            ]}
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.responsesUpstreamTransport")}
+                          </label>
+                          <Select
+                            value={editOpenAIForm.responses_upstream_transport ?? "http"}
+                            onValueChange={(value) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                responses_upstream_transport:
+                                  value as ResponsesUpstreamTransport,
+                              }))
+                            }
+                            options={[
+                              {
+                                value: "http",
+                                label: t("accounts.responsesUpstreamHTTP"),
+                              },
+                              {
+                                value: "websocket",
+                                label: t("accounts.responsesUpstreamWebsocket"),
+                              },
+                            ]}
+                          />
+                          <p className="mt-1 text-[11px] text-muted-foreground">
+                            {t("accounts.responsesUpstreamTransportHint")}
+                          </p>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.codexPassthroughMode")}
+                          </label>
+                          <Select
+                            disabled={editOpenAIForm.responses_identity_mode === "api"}
+                            value={editOpenAIForm.codex_passthrough_mode ?? "off"}
+                            onValueChange={(value) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                codex_passthrough_mode:
+                                  value as CodexPassthroughMode,
+                              }))
+                            }
+                            options={[
+                              {
+                                value: "off",
+                                label: t("accounts.codexPassthroughOff"),
+                              },
+                              {
+                                value: "auto",
+                                label: t("accounts.codexPassthroughAuto"),
+                              },
+                              {
+                                value: "always",
+                                label: t("accounts.codexPassthroughAlways"),
+                              },
+                            ]}
+                          />
+                          <p className="mt-1 text-[11px] text-muted-foreground">
+                            {t("accounts.codexPassthroughHint")}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-4 rounded-xl border border-border/70 bg-card p-4 shadow-2xs">
+                      <div>
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <label className="text-xs font-semibold text-muted-foreground">
+                            {t("accounts.openaiModels")} *
+                          </label>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => void handleFetchEditOpenAIModels()}
+                            disabled={editOpenAIModelsLoading}
+                          >
+                            <RefreshCw
+                              className={`size-3.5 ${editOpenAIModelsLoading ? "animate-spin" : ""}`}
+                            />
+                            {editOpenAIModelsLoading
+                              ? t("accounts.openaiModelsFetching")
+                              : t("accounts.openaiModelsFetch")}
+                          </Button>
+                        </div>
+                        <div className="mb-3 flex gap-2">
+                          <Input
+                            placeholder={t("accounts.openaiModelsPlaceholder")}
+                            value={editOpenAIModelDraft}
+                            onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                              setEditOpenAIModelDraft(event.target.value)
+                            }
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") {
+                                event.preventDefault();
+                                addEditOpenAIModelValues(editOpenAIModelDraft);
+                              }
+                            }}
+                            onPaste={(event) => {
+                              const pasted = event.clipboardData.getData("text");
+                              if (parseModelTokens(pasted).length > 1) {
+                                event.preventDefault();
+                                addEditOpenAIModelValues(pasted);
+                              }
+                            }}
+                          />
+                          <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() =>
+                              addEditOpenAIModelValues(editOpenAIModelDraft)
+                            }
+                            disabled={!editOpenAIModelDraft.trim()}
+                          >
+                            <Plus className="size-3.5" />
+                            {t("accounts.openaiModelsAdd")}
+                          </Button>
+                        </div>
+                        <ModelChipGrid
+                          models={editOpenAIForm.models}
+                          onRemove={removeEditOpenAIModel}
+                          emptyLabel={t("accounts.openaiModelsEmpty")}
+                        />
+                        <div className="mt-1.5 flex items-center justify-between gap-2">
+                          <p className="text-xs text-muted-foreground">
+                            {t("accounts.openaiModelsHint", {
+                              count: editOpenAIForm.models.length,
+                            })}
+                          </p>
+                          {editOpenAIForm.models.length > 0 && (
+                            <button
                               type="button"
-                              variant="outline"
-                              size="xs"
-                              onClick={() => setShowGroupManager(true)}
+                              className="shrink-0 text-xs text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                              disabled={editOpenAIModelsLoading || editSubmitting}
+                              onClick={clearEditOpenAIModels}
                             >
-                              <FolderOpen className="size-3" />
-                              {t("accounts.groupManage")}
-                            </Button>
+                              {t("accounts.supportedModelsClearAll")}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {renderModelMappingEditor({
+                        value: editOpenAIModelMappingText,
+                        onChange: setEditOpenAIModelMappingText,
+                        mode: editOpenAIModelMappingMode,
+                        onModeChange: setEditOpenAIModelMappingMode,
+                        entries: editOpenAIModelMappingEntries,
+                        onEntriesChange: setEditOpenAIModelMappingEntries,
+                      })}
+                    </div>
+
+                    <div className="space-y-4 rounded-xl border border-border/70 bg-card p-4 shadow-2xs">
+                      {renderProxyInput({
+                        value: editOpenAIForm.proxy_url,
+                        onChange: (value) =>
+                          setEditOpenAIForm((form) => ({
+                            ...form,
+                            proxy_url: value,
+                          })),
+                      })}
+                      {renderCustomHeadersTextarea({
+                        value: editCustomHeadersText,
+                        onChange: setEditCustomHeadersText,
+                      })}
+                    </div>
+                  </div>
+                ) : editTab === "account" && isOAuthAccount(editingAccount) ? (
+                  <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">
+                    <AccountReauthorizationForm
+                      accountName={formatAccountName(editingAccount)}
+                      step={editOAuthStep}
+                      session={editOAuthSession}
+                      callbackUrl={editOAuthCallbackUrl}
+                      onCallbackChange={setEditOAuthCallbackUrl}
+                      onCopy={handleEditOAuthCopyLink}
+                      onRestart={handleEditOAuthRestart}
+                      busy={editOAuthGenerating}
+                      extraSettings={
+                        editOAuthStep === "generate" &&
+                        renderProxyInput({
+                          value: editOAuthProxyUrl,
+                          label: t("accounts.oauthProxyUrl"),
+                          placeholder: t("accounts.oauthProxyUrlPlaceholder"),
+                          onChange: setEditOAuthProxyUrl,
+                        })
+                      }
+                    />
+                  </div>
+                ) : (() => {
+                  const dispatchInvalid =
+                    scoreInputInvalid ||
+                    concurrencyInputInvalid ||
+                    editSchedulerPriorityInvalid;
+                  const safetyInvalid =
+                    editDispatchCountLimitInvalid ||
+                    editAutoPause5hThresholdInvalid ||
+                    editAutoPause7dThresholdInvalid;
+                  const sectionItems: {
+                    id: "dispatch" | "safety" | "network" | "org";
+                    label: string;
+                    icon: typeof Gauge;
+                    invalid?: boolean;
+                  }[] = [
+                    {
+                      id: "dispatch",
+                      label: t("accounts.categoryDispatch"),
+                      icon: Gauge,
+                      invalid: dispatchInvalid,
+                    },
+                    {
+                      id: "safety",
+                      label: t("accounts.categorySafety"),
+                      icon: ShieldCheck,
+                      invalid: safetyInvalid,
+                    },
+                    {
+                      id: "network",
+                      label: t("accounts.categoryNetwork"),
+                      icon: Globe,
+                    },
+                    {
+                      id: "org",
+                      label: t("accounts.categoryOrg"),
+                      icon: Tag,
+                    },
+                  ];
+
+                  return (
+                    <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+                      {/* 左侧分类导航 + 固定实时预览（移动端折叠为横向胶囊） */}
+                      <aside className="flex shrink-0 flex-col border-b border-border/70 bg-muted/20 md:w-[224px] md:border-r md:border-b-0">
+                        <nav
+                          aria-label={t("accounts.configSections")}
+                          className="flex gap-1 overflow-x-auto px-4 py-2.5 md:flex-col md:overflow-visible md:p-3"
+                        >
+                          {sectionItems.map((item) => {
+                            const Icon = item.icon;
+                            const active = editSchedulerSection === item.id;
+                            return (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() => setEditSchedulerSection(item.id)}
+                                className={`flex shrink-0 items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium transition-all ${
+                                  active
+                                    ? "bg-background font-semibold text-foreground shadow-2xs ring-1 ring-border/70"
+                                    : "text-muted-foreground hover:bg-background/50 hover:text-foreground"
+                                }`}
+                              >
+                                <span className="flex items-center gap-2">
+                                  <Icon
+                                    className={`size-3.5 shrink-0 ${active ? "text-primary" : "text-muted-foreground"}`}
+                                  />
+                                  <span className="whitespace-nowrap">{item.label}</span>
+                                </span>
+                                {item.invalid ? (
+                                  <span
+                                    className="size-2 shrink-0 rounded-full bg-destructive"
+                                    title={t("accounts.sectionHasErrors")}
+                                  />
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </nav>
+
+                        {/* 桌面端左下角常驻实时调度预览 */}
+                        <div className="mt-auto hidden border-t border-border/70 p-3 md:block">
+                          <div className="rounded-xl border border-border/70 bg-card p-3 shadow-2xs">
+                            <div className="mb-2.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                              <Activity className="size-3.5 text-primary" />
+                              <span>{t("accounts.schedulerPreviewTitle")}</span>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              <PreviewItem
+                                label={t("accounts.schedulerPreviewRawScore")}
+                                value={String(editPreview.rawScore)}
+                              />
+                              <PreviewItem
+                                label={t("accounts.schedulerPreviewDispatchScore")}
+                                value={String(editPreview.dispatchScore)}
+                              />
+                              <PreviewItem
+                                label={t("accounts.schedulerPreviewHealthTier")}
+                                value={formatHealthTier(editPreview.healthTier, t)}
+                              />
+                              <PreviewItem
+                                label={t("accounts.schedulerPreviewDynamicConcurrency")}
+                                value={String(editPreview.dynamicConcurrency)}
+                              />
+                            </div>
                           </div>
-                          <div className="mt-3">
-                            <AccountGroupMultiSelect
-                              groups={codexGroups}
-                              value={editGroupIds}
-                              onChange={setEditGroupIds}
-                              allLabel={t("accounts.groupsUnbound")}
-                              selectedLabel={t("accounts.groupsSelected", {
-                                count: editGroupIds.length,
+                        </div>
+                      </aside>
+
+                      {/* 右侧分区表单内容 */}
+                      <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">
+                        {editSchedulerSection === "dispatch" ? (
+                          <div className="space-y-4">
+                            <div className="grid gap-4 sm:grid-cols-2">
+                              {/* 权重分 */}
+                              <div className="flex flex-col justify-between rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                                <div>
+                                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                      <Gauge className="size-3.5" />
+                                    </span>
+                                    <span>{t("accounts.schedulerScoreLabel")}</span>
+                                  </div>
+                                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                    {t("accounts.schedulerScoreHint")}
+                                  </p>
+                                </div>
+
+                                <div className="mt-4 space-y-2.5">
+                                  <div className="inline-flex w-full rounded-lg border border-border/70 bg-muted/40 p-0.5">
+                                    <TogglePill
+                                      className="flex-1"
+                                      active={scoreMode === "default"}
+                                      onClick={() => setScoreMode("default")}
+                                      label={t("accounts.schedulerScoreAuto")}
+                                    />
+                                    <TogglePill
+                                      className="flex-1"
+                                      active={scoreMode === "custom"}
+                                      onClick={() => setScoreMode("custom")}
+                                      label={t("accounts.schedulerCustom")}
+                                    />
+                                  </div>
+                                  {scoreMode === "default" ? (
+                                    <div className="flex items-center justify-between rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs">
+                                      <span className="text-muted-foreground">{t("accounts.currentDefaultScoreBias")}</span>
+                                      <span className="rounded-md bg-primary/10 px-2 py-0.5 font-mono font-semibold text-primary">
+                                        {formatSignedNumber(
+                                          getDefaultScoreBias(editingAccount.plan_type),
+                                        )}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-1.5">
+                                      <Input
+                                        inputMode="numeric"
+                                        value={scoreInput}
+                                        onChange={(
+                                          event: ChangeEvent<HTMLInputElement>,
+                                        ) => setScoreInput(event.target.value)}
+                                        placeholder={t(
+                                          "accounts.schedulerScorePlaceholder",
+                                        )}
+                                      />
+                                      <div
+                                        className={`text-[11px] ${scoreInputInvalid ? "text-destructive" : "text-muted-foreground"}`}
+                                      >
+                                        {scoreInputInvalid
+                                          ? t("accounts.schedulerScoreRange")
+                                          : t("accounts.schedulerCustomValuePreview", {
+                                              value: formatSignedNumber(
+                                                parsedScoreBias ??
+                                                  getEffectiveScoreBias(editingAccount),
+                                              ),
+                                            })}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* 基础并发 */}
+                              <div className="flex flex-col justify-between rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                                <div>
+                                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                      <Zap className="size-3.5" />
+                                    </span>
+                                    <span>{t("accounts.schedulerConcurrencyLabel")}</span>
+                                  </div>
+                                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                    {t("accounts.schedulerConcurrencyHint")}
+                                  </p>
+                                </div>
+
+                                <div className="mt-4 space-y-2.5">
+                                  <div className="inline-flex w-full rounded-lg border border-border/70 bg-muted/40 p-0.5">
+                                    <TogglePill
+                                      className="flex-1"
+                                      active={concurrencyMode === "default"}
+                                      onClick={() => setConcurrencyMode("default")}
+                                      label={t("accounts.schedulerConcurrencyAuto")}
+                                    />
+                                    <TogglePill
+                                      className="flex-1"
+                                      active={concurrencyMode === "custom"}
+                                      onClick={() => setConcurrencyMode("custom")}
+                                      label={t("accounts.schedulerCustom")}
+                                    />
+                                  </div>
+                                  {concurrencyMode === "default" ? (
+                                    <div className="flex items-center justify-between rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs">
+                                      <span className="text-muted-foreground">{t("accounts.currentBaseConcurrency")}</span>
+                                      <span className="rounded-md bg-primary/10 px-2 py-0.5 font-mono font-semibold text-primary">
+                                        {getEffectiveBaseConcurrency(editingAccount)}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-1.5">
+                                      <Input
+                                        inputMode="numeric"
+                                        value={concurrencyInput}
+                                        onChange={(
+                                          event: ChangeEvent<HTMLInputElement>,
+                                        ) => setConcurrencyInput(event.target.value)}
+                                        placeholder={t(
+                                          "accounts.schedulerConcurrencyPlaceholder",
+                                        )}
+                                      />
+                                      <div
+                                        className={`text-[11px] ${concurrencyInputInvalid ? "text-destructive" : "text-muted-foreground"}`}
+                                      >
+                                        {concurrencyInputInvalid
+                                          ? t("accounts.schedulerConcurrencyRange")
+                                          : t("accounts.schedulerCustomValuePreview", {
+                                              value:
+                                                parsedBaseConcurrency ??
+                                                getEffectiveBaseConcurrency(
+                                                  editingAccount,
+                                                ),
+                                            })}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* 调度优先级 */}
+                            <div className="rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                      <Sliders className="size-3.5" />
+                                    </span>
+                                    <span>{t("accounts.schedulerPriorityTitle")}</span>
+                                  </div>
+                                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                    {t("accounts.schedulerPriorityHint")}
+                                  </p>
+                                </div>
+                                <div className="w-full shrink-0 sm:w-44">
+                                  <Input
+                                    inputMode="numeric"
+                                    value={editSchedulerPriorityInput}
+                                    placeholder={t(
+                                      "accounts.schedulerPriorityPlaceholder",
+                                    )}
+                                    onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                                      setEditSchedulerPriorityInput(event.target.value)
+                                    }
+                                  />
+                                </div>
+                              </div>
+                              <div
+                                className={`mt-2 text-[11px] ${editSchedulerPriorityInvalid ? "text-destructive" : "text-muted-foreground"}`}
+                              >
+                                {editSchedulerPriorityInvalid
+                                  ? t("accounts.schedulerPriorityRange")
+                                  : t("accounts.schedulerPriorityDefault")}
+                              </div>
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {editSchedulerSection === "safety" ? (
+                          <div className="space-y-4">
+                            {/* 统一开关卡片：跳过预热 + 降级不降并发 */}
+                            <div className="divide-y divide-border/60 rounded-xl border border-border/75 bg-card shadow-2xs">
+                              <div className="flex items-start justify-between gap-4 p-4">
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                      <Flame className="size-3.5" />
+                                    </span>
+                                    <span>{t("accounts.schedulerSkipWarmLabel")}</span>
+                                  </div>
+                                  <p className="text-xs leading-relaxed text-muted-foreground">
+                                    {t("accounts.schedulerSkipWarmHint")}
+                                  </p>
+                                </div>
+                                <Switch
+                                  checked={skipWarmTier}
+                                  onCheckedChange={setSkipWarmTier}
+                                  aria-label={t("accounts.schedulerSkipWarmLabel")}
+                                />
+                              </div>
+
+                              <div className="flex items-start justify-between gap-4 p-4">
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                      <Gauge className="size-3.5" />
+                                    </span>
+                                    <span>
+                                      {t("accounts.schedulerKeepConcurrencyLabel")}
+                                    </span>
+                                  </div>
+                                  <p className="text-xs leading-relaxed text-muted-foreground">
+                                    {t("accounts.schedulerKeepConcurrencyHint")}
+                                  </p>
+                                </div>
+                                <Switch
+                                  checked={keepConcurrencyOnDegrade}
+                                  onCheckedChange={setKeepConcurrencyOnDegrade}
+                                  aria-label={t(
+                                    "accounts.schedulerKeepConcurrencyLabel",
+                                  )}
+                                />
+                              </div>
+                            </div>
+
+                            {/* 请求次数限流（整行对齐，消除孤立留白） */}
+                            <div className="rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                      <Timer className="size-3.5" />
+                                    </span>
+                                    <span>{t("accounts.dispatchCountLimitTitle")}</span>
+                                  </div>
+                                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                    {t("accounts.dispatchCountLimitHint")}
+                                  </p>
+                                </div>
+                                <div className="w-full shrink-0 sm:w-44">
+                                  <Input
+                                    inputMode="numeric"
+                                    value={editDispatchCountLimitInput}
+                                    placeholder={t(
+                                      "accounts.dispatchCountLimitPlaceholder",
+                                    )}
+                                    onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                                      setEditDispatchCountLimitInput(event.target.value)
+                                    }
+                                  />
+                                </div>
+                              </div>
+                              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                <span
+                                  className={
+                                    editDispatchCountLimitInvalid
+                                      ? "text-destructive"
+                                      : "text-muted-foreground"
+                                  }
+                                >
+                                  {editDispatchCountLimitInvalid
+                                    ? t("accounts.dispatchCountLimitRange")
+                                    : editDispatchCountLimitPreview
+                                      ? t("accounts.dispatchCountLimitStatus", {
+                                          used:
+                                            editingAccount.dispatch_count_used ?? 0,
+                                          limit: editDispatchCountLimitPreview,
+                                        })
+                                      : t("accounts.dispatchCountLimitDisabled")}
+                                </span>
+                                {editDispatchCountResetTime ? (
+                                  <span
+                                    className="text-muted-foreground"
+                                    title={editDispatchCountResetTime.title}
+                                  >
+                                    {t("accounts.dispatchCountLimitResetAt", {
+                                      time: editDispatchCountResetTime.label,
+                                    })}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            {/* 用量自动暂停 */}
+                            <div className="space-y-3.5 rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                              <div>
+                                <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                  <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                    <ShieldAlert className="size-3.5" />
+                                  </span>
+                                  <span>{t("accounts.autoPauseTitle")}</span>
+                                </div>
+                                <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                  {t("accounts.autoPauseHint")}
+                                </p>
+                              </div>
+
+                              <div className="flex flex-col gap-2.5 rounded-lg border border-border/60 bg-muted/20 p-3 sm:flex-row sm:items-center sm:justify-between">
+                                <div className="min-w-0">
+                                  <div className="text-xs font-semibold text-foreground">
+                                    {t("accounts.ignoreUsageLimitStatus")}
+                                  </div>
+                                  <div className="mt-0.5 text-[11px] text-muted-foreground">
+                                    {t("accounts.ignoreUsageLimitStatusHint")}
+                                  </div>
+                                </div>
+                                <div className="inline-flex shrink-0 rounded-lg border border-border/70 bg-muted/50 p-0.5">
+                                  <TogglePill
+                                    active={editIgnoreUsageLimitStatusMode === "inherit"}
+                                    onClick={() =>
+                                      setEditIgnoreUsageLimitStatusMode("inherit")
+                                    }
+                                    label={t("accounts.ignoreUsageLimitStatusInherit")}
+                                  />
+                                  <TogglePill
+                                    active={editIgnoreUsageLimitStatusMode === "enabled"}
+                                    onClick={() =>
+                                      setEditIgnoreUsageLimitStatusMode("enabled")
+                                    }
+                                    label={t("common.enabled")}
+                                  />
+                                  <TogglePill
+                                    active={editIgnoreUsageLimitStatusMode === "disabled"}
+                                    onClick={() =>
+                                      setEditIgnoreUsageLimitStatusMode("disabled")
+                                    }
+                                    label={t("common.disabled")}
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="grid gap-3.5 sm:grid-cols-2">
+                                <QuotaAutoPauseWindowEditor
+                                  disabledLabel={t("accounts.autoPause5hDisabled")}
+                                  disabledHint={t("accounts.autoPauseDisabledHint")}
+                                  thresholdLabel={t(
+                                    "accounts.autoPause5hThreshold",
+                                  )}
+                                  thresholdHint={t("accounts.autoPauseThresholdHint")}
+                                  thresholdPlaceholder={t(
+                                    "accounts.autoPauseThresholdPlaceholder",
+                                  )}
+                                  thresholdValue={editAutoPause5hThresholdInput}
+                                  thresholdInvalid={editAutoPause5hThresholdInvalid}
+                                  disabled={editAutoPause5hDisabled}
+                                  invalidLabel={t("accounts.autoPauseThresholdRange")}
+                                  onThresholdChange={setEditAutoPause5hThresholdInput}
+                                  onDisabledChange={setEditAutoPause5hDisabled}
+                                />
+                                <QuotaAutoPauseWindowEditor
+                                  disabledLabel={t("accounts.autoPause7dDisabled")}
+                                  disabledHint={t("accounts.autoPauseDisabledHint")}
+                                  thresholdLabel={t(
+                                    "accounts.autoPause7dThreshold",
+                                  )}
+                                  thresholdHint={t("accounts.autoPauseThresholdHint")}
+                                  thresholdPlaceholder={t(
+                                    "accounts.autoPauseThresholdPlaceholder",
+                                  )}
+                                  thresholdValue={editAutoPause7dThresholdInput}
+                                  thresholdInvalid={editAutoPause7dThresholdInvalid}
+                                  disabled={editAutoPause7dDisabled}
+                                  invalidLabel={t("accounts.autoPauseThresholdRange")}
+                                  onThresholdChange={setEditAutoPause7dThresholdInput}
+                                  onDisabledChange={setEditAutoPause7dDisabled}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {editSchedulerSection === "network" ? (
+                          <div className="space-y-4">
+                            {/* 允许绑定的 API Keys */}
+                            <div className="rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                  <KeyRound className="size-3.5" />
+                                </span>
+                                <span>{t("accounts.allowedAPIKeysLabel")}</span>
+                              </div>
+                              <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                {t("accounts.allowedAPIKeysHint")}
+                              </p>
+                              <div className="mt-3">
+                                <APIKeyMultiSelect
+                                  key={editingAccount.id}
+                                  options={editAPIKeyOptions}
+                                  value={allowedAPIKeySelection}
+                                  disabled={
+                                    editSubmitting ||
+                                    apiKeys === null ||
+                                    editAPIKeyOptions.length === 0
+                                  }
+                                  onChange={setEditAPIKeyDraft}
+                                  allLabel={t("accounts.allowedAPIKeysAll")}
+                                  selectedLabel={t(
+                                    "accounts.allowedAPIKeysSelected",
+                                    {
+                                      count: allowedAPIKeySelection.length,
+                                    },
+                                  )}
+                                  placeholder={t("accounts.allowedAPIKeysPlaceholder")}
+                                  emptyLabel={t("accounts.allowedAPIKeysNoOptions")}
+                                  emptyHint={t(
+                                    apiKeys === null
+                                      ? "accounts.allowedAPIKeysUnavailable"
+                                      : editAPIKeyOptions.length === 0
+                                        ? "accounts.allowedAPIKeysNoOptionsHint"
+                                        : "accounts.allowedAPIKeysPlaceholder",
+                                  )}
+                                />
+                              </div>
+                            </div>
+
+                            {/* 代理服务器 */}
+                            <div className="rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                              {renderProxyInput({
+                                value: editProxyUrl,
+                                onChange: setEditProxyUrl,
                               })}
-                              placeholder={t("accounts.groupsPlaceholder")}
-                              emptyLabel={t("accounts.groupsNone")}
-                              emptyHint={t("accounts.groupsSelectHint")}
-                              onCreateGroup={handleCreateGroupInline}
-                              createLabel={t("accounts.groupCreate")}
-                              createPlaceholder={t("accounts.groupNamePlaceholder")}
-                              creatingLabel={t("accounts.groupCreating")}
-                              createEmptyHint={t("accounts.groupCreateInlineEmptyHint")}
+                            </div>
+
+                            {/* 设备指纹 & 时区 */}
+                            {isCodexOfficialAccount(editingAccount) ? (
+                              <div className="grid gap-4">
+                                <div className="rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                      <Fingerprint className="size-3.5" />
+                                    </span>
+                                    <span>
+                                      {t("accounts.codexFingerprintModeTitle")}
+                                    </span>
+                                  </div>
+                                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                    {t("accounts.codexFingerprintModeHint")}
+                                  </p>
+                                  <Select
+                                    className="mt-3"
+                                    value={editCodexFingerprintMode}
+                                    onValueChange={(value) =>
+                                      setEditCodexFingerprintMode(
+                                        value as CodexFingerprintMode,
+                                      )
+                                    }
+                                    options={codexFingerprintModeOptions(t)}
+                                  />
+                                  <div className="mt-2 rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
+                                    {codexFingerprintModeDetail(
+                                      t,
+                                      editCodexFingerprintMode,
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                      <Globe className="size-3.5" />
+                                    </span>
+                                    <span>{t("accounts.codexTimezoneTitle")}</span>
+                                  </div>
+                                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                    {t("accounts.codexTimezoneHint")}
+                                  </p>
+                                  {renderTimezoneSelect({
+                                    value: editTimezone,
+                                    custom: editTimezoneCustom,
+                                    onChange: setEditTimezone,
+                                    onCustomChange: setEditTimezoneCustom,
+                                  })}
+                                </div>
+                              </div>
+                            ) : null}
+
+                            {/* 自定义请求头 */}
+                            <div className="rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                              {renderCustomHeadersTextarea({
+                                value: editCustomHeadersText,
+                                onChange: setEditCustomHeadersText,
+                              })}
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {editSchedulerSection === "org" ? (
+                          <div className="grid gap-4 sm:grid-cols-2">
+                            {/* 标签 */}
+                            <div className="flex flex-col justify-between rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                              <div>
+                                <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                  <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                    <Tag className="size-3.5" />
+                                  </span>
+                                  <span>{t("accounts.tagsLabel")}</span>
+                                </div>
+                                <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                  {t("accounts.tagsHint")}
+                                </p>
+                              </div>
+                              <ChipInput
+                                className="mt-3.5"
+                                value={editTags}
+                                onChange={setEditTags}
+                                placeholder={t("accounts.tagsPlaceholder")}
+                                maxVisible={3}
+                              />
+                            </div>
+
+                            {/* 分组 */}
+                            <div className="flex flex-col justify-between rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                                    <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                                      <Users className="size-3.5" />
+                                    </span>
+                                    <span>{t("accounts.groupsLabel")}</span>
+                                  </div>
+                                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                                    {t("accounts.groupsHint")}
+                                  </p>
+                                </div>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  className="shrink-0"
+                                  onClick={() => setShowGroupManager(true)}
+                                >
+                                  <FolderOpen className="size-3" />
+                                  {t("accounts.groupManage")}
+                                </Button>
+                              </div>
+                              <div className="mt-3.5">
+                                <AccountGroupMultiSelect
+                                  groups={codexGroups}
+                                  value={editGroupIds}
+                                  onChange={setEditGroupIds}
+                                  allLabel={t("accounts.groupsUnbound")}
+                                  selectedLabel={t("accounts.groupsSelected", {
+                                    count: editGroupIds.length,
+                                  })}
+                                  placeholder={t("accounts.groupsPlaceholder")}
+                                  emptyLabel={t("accounts.groupsNone")}
+                                  emptyHint={t("accounts.groupsSelectHint")}
+                                  onCreateGroup={handleCreateGroupInline}
+                                  createLabel={t("accounts.groupCreate")}
+                                  createPlaceholder={t(
+                                    "accounts.groupNamePlaceholder",
+                                  )}
+                                  creatingLabel={t("accounts.groupCreating")}
+                                  createEmptyHint={t(
+                                    "accounts.groupCreateInlineEmptyHint",
+                                  )}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {/* 移动端实时调度预览（桌面端已固定在左侧边栏底部） */}
+                        <div className="mt-4 rounded-xl border border-border/75 bg-card p-3.5 shadow-2xs md:hidden">
+                          <div className="mb-2.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                            <Activity className="size-3.5 text-primary" />
+                            <span>{t("accounts.schedulerPreviewTitle")}</span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <PreviewItem
+                              label={t("accounts.schedulerPreviewRawScore")}
+                              value={String(editPreview.rawScore)}
+                            />
+                            <PreviewItem
+                              label={t("accounts.schedulerPreviewDispatchScore")}
+                              value={String(editPreview.dispatchScore)}
+                            />
+                            <PreviewItem
+                              label={t("accounts.schedulerPreviewHealthTier")}
+                              value={formatHealthTier(editPreview.healthTier, t)}
+                            />
+                            <PreviewItem
+                              label={t("accounts.schedulerPreviewDynamicConcurrency")}
+                              value={String(editPreview.dynamicConcurrency)}
                             />
                           </div>
                         </div>
                       </div>
                     </div>
-
-                    {/* 实时调度预览栏 */}
-                    <div className="rounded-xl border border-border/80 bg-gradient-to-r from-muted/40 via-background to-muted/20 p-4.5 shadow-2xs">
-                      <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
-                        <Activity className="size-4 text-primary" />
-                        <span>{t("accounts.schedulerPreviewTitle")}</span>
-                      </div>
-                      <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                        <PreviewItem
-                          label={t("accounts.schedulerPreviewRawScore")}
-                          value={String(editPreview.rawScore)}
-                        />
-                        <PreviewItem
-                          label={t("accounts.schedulerPreviewDispatchScore")}
-                          value={String(editPreview.dispatchScore)}
-                        />
-                        <PreviewItem
-                          label={t("accounts.schedulerPreviewHealthTier")}
-                          value={formatHealthTier(editPreview.healthTier, t)}
-                        />
-                        <PreviewItem
-                          label={t(
-                            "accounts.schedulerPreviewDynamicConcurrency",
-                          )}
-                          value={String(editPreview.dynamicConcurrency)}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             ) : null}
           </Modal>
@@ -9939,9 +11485,29 @@ export default function Accounts() {
                               <span className="truncate text-sm font-semibold text-foreground">
                                 {group.name}
                               </span>
-                              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-sky-50 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-sky-950 dark:text-sky-300">
-                                <ChannelLogo channel="codex" size={11} />
-                                {t("accounts.providerViewCodex")}
+                              <span
+                                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${
+                                  group.channel === "grok"
+                                    ? "bg-violet-50 text-violet-700 dark:bg-violet-950 dark:text-violet-300"
+                                    : group.channel === "antigravity"
+                                      ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
+                                      : group.channel === "claude"
+                                        ? "bg-orange-50 text-orange-700 dark:bg-orange-950 dark:text-orange-300"
+                                        : group.channel === "kiro"
+                                          ? "bg-purple-50 text-purple-700 dark:bg-purple-950 dark:text-purple-300"
+                                          : "bg-sky-50 text-sky-700 dark:bg-sky-950 dark:text-sky-300"
+                                }`}
+                              >
+                                <ChannelLogo channel={group.channel} size={11} />
+                                {group.channel === "grok"
+                                  ? t("accounts.providerViewGrok")
+                                  : group.channel === "antigravity"
+                                    ? t("accounts.providerViewAntigravity")
+                                    : group.channel === "claude"
+                                      ? t("accounts.providerViewClaude")
+                                      : group.channel === "kiro"
+                                        ? t("accounts.providerViewKiro")
+                                        : t("accounts.providerViewCodex")}
                               </span>
                               <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-semibold text-muted-foreground">
                                 {t("accounts.groupMembers")}{" "}
@@ -10023,6 +11589,57 @@ export default function Accounts() {
                       maxLength={80}
                     />
                   </label>
+                  <div className="space-y-1.5">
+                    <span className="text-xs font-semibold text-muted-foreground">
+                      {t("accounts.groupChannelLabel")}
+                    </span>
+                    {(() => {
+                      const channelLocked =
+                        groupDraft.id !== null &&
+                        (allGroups.find((g) => g.id === groupDraft.id)
+                          ?.member_count ?? 0) > 0;
+                      return (
+                        <>
+                          <div className="flex gap-2">
+                            {(["codex", "grok", "antigravity", "claude", "kiro"] as const).map((channel) => (
+                              <button
+                                key={channel}
+                                type="button"
+                                disabled={channelLocked}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                  groupDraft.channel === channel
+                                    ? "border-primary bg-primary/10 text-primary"
+                                    : "border-border text-muted-foreground hover:bg-muted/50"
+                                }`}
+                                onClick={() =>
+                                  setGroupDraft((draft) => ({
+                                    ...draft,
+                                    channel,
+                                  }))
+                                }
+                              >
+                                <ChannelLogo channel={channel} size={14} />
+                                {channel === "grok"
+                                  ? t("accounts.providerViewGrok")
+                                  : channel === "antigravity"
+                                    ? t("accounts.providerViewAntigravity")
+                                    : channel === "claude"
+                                      ? t("accounts.providerViewClaude")
+                                      : channel === "kiro"
+                                        ? t("accounts.providerViewKiro")
+                                        : t("accounts.providerViewCodex")}
+                              </button>
+                            ))}
+                          </div>
+                          <p className="text-[11px] text-muted-foreground">
+                            {channelLocked
+                              ? t("accounts.groupChannelLocked")
+                              : t("accounts.groupChannelHint")}
+                          </p>
+                        </>
+                      );
+                    })()}
+                  </div>
                   <label className="block space-y-1.5">
                     <span className="text-xs font-semibold text-muted-foreground">
                       {t("accounts.groupDescription")}
@@ -11179,138 +12796,6 @@ function formatJSONText(text: string) {
   }
 }
 
-type APIKeyOption = Pick<APIKeyRow, "id"> & Partial<Pick<APIKeyRow, "name" | "key">>;
-
-function formatAPIKeyOptionLabel(apiKey: APIKeyOption): string {
-  const name = apiKey.name?.trim() || `API Key #${apiKey.id}`;
-  return apiKey.key ? `${name} · ${apiKey.key}` : name;
-}
-
-function APIKeyMultiSelect({
-  options,
-  value,
-  disabled,
-  onChange,
-  allLabel,
-  selectedLabel,
-  placeholder,
-  emptyLabel,
-  emptyHint,
-}: {
-  options: APIKeyOption[];
-  value: number[];
-  disabled: boolean;
-  onChange: (value: number[]) => void;
-  allLabel: string;
-  selectedLabel: string;
-  placeholder: string;
-  emptyLabel: string;
-  emptyHint: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-      }
-    };
-
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleEscape);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleEscape);
-    };
-  }, [open]);
-
-  const summary = value.length === 0 ? allLabel : selectedLabel;
-
-  const toggleOption = (id: number) => {
-    if (disabled) return;
-    if (value.includes(id)) {
-      onChange(value.filter((item) => item !== id));
-      return;
-    }
-    onChange([...value, id].sort((a, b) => a - b));
-  };
-
-  return (
-    <div ref={rootRef} className="relative">
-      <button
-        type="button"
-        disabled={disabled}
-        className={`flex w-full items-center justify-between gap-3 rounded-md border border-input bg-background px-3.5 py-3 text-left shadow-xs transition-[border-color,box-shadow] ${
-          disabled
-            ? "cursor-not-allowed opacity-70"
-            : "hover:border-primary/30 hover:bg-accent/40"
-        } ${open ? "border-primary/35 ring-[3px] ring-primary/10" : ""}`}
-        onClick={() => {
-          if (!disabled) {
-            setOpen((current) => !current);
-          }
-        }}
-      >
-        <div className="min-w-0">
-          <div className="truncate text-[15px] text-foreground">{summary}</div>
-          <div className="mt-0.5 truncate text-xs text-muted-foreground">
-            {disabled ? emptyHint : placeholder}
-          </div>
-        </div>
-        <ChevronDown
-          className={`size-4 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-180" : ""}`}
-        />
-      </button>
-
-      {open ? (
-        <div className="absolute left-0 right-0 top-[calc(100%+0.5rem)] z-50 overflow-hidden rounded-lg border border-border bg-popover shadow-[0_18px_40px_hsl(222_30%_18%/0.12)] backdrop-blur-sm">
-          {options.length === 0 ? (
-            <div className="px-4 py-3 text-sm text-muted-foreground">
-              {emptyLabel}
-            </div>
-          ) : (
-            <div className="max-h-72 space-y-1 overflow-auto p-2">
-              {options.map((option) => {
-                const checked = value.includes(option.id);
-                return (
-                  <button
-                    key={option.id}
-                    type="button"
-                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-left transition-colors ${
-                      checked
-                        ? "bg-primary/10 text-primary"
-                        : "text-foreground hover:bg-accent/70"
-                    }`}
-                    onClick={() => toggleOption(option.id)}
-                  >
-                    <span
-                      className={`flex size-4 items-center justify-center rounded border ${checked ? "border-primary bg-primary text-primary-foreground" : "border-border bg-background text-transparent"}`}
-                    >
-                      <Check className="size-3" />
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-sm">
-                      {formatAPIKeyOptionLabel(option)}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 type ModelProbeStatus =
   | "pending"
   | "testing"
@@ -11501,10 +12986,10 @@ function TogglePill({
     <button
       type="button"
       onClick={onClick}
-      className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all duration-150 ${
+      className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-all duration-150 ${
         active
-          ? "bg-primary text-primary-foreground shadow-2xs ring-1 ring-primary/20"
-          : "bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground"
+          ? "bg-background font-semibold text-foreground shadow-2xs ring-1 ring-border/70"
+          : "text-muted-foreground hover:text-foreground"
       } ${className ?? ""}`}
     >
       {label}
@@ -11514,11 +12999,11 @@ function TogglePill({
 
 function PreviewItem({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg border border-border bg-muted/20 px-3 py-3">
-      <div className="text-[11px] font-semibold text-muted-foreground">
+    <div className="rounded-lg border border-border/70 bg-muted/25 px-2.5 py-2">
+      <div className="truncate text-[10px] font-medium text-muted-foreground">
         {label}
       </div>
-      <div className="mt-1 text-base font-semibold text-foreground">
+      <div className="mt-0.5 truncate font-mono text-sm font-semibold tabular-nums text-foreground">
         {value}
       </div>
     </div>
@@ -11551,49 +13036,44 @@ function QuotaAutoPauseWindowEditor({
   onDisabledChange: (value: boolean) => void;
 }) {
   return (
-    <div className="rounded-lg border border-border bg-muted/10 p-3">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <div className="text-sm font-semibold text-foreground">
+    <div className="flex flex-col justify-between rounded-xl border border-border/70 bg-muted/15 p-3.5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-xs font-semibold text-foreground">
             {disabledLabel}
           </div>
-          <div className="mt-1 text-xs text-muted-foreground">
+          <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
             {disabledHint}
           </div>
         </div>
-        <button
-          type="button"
-          role="switch"
+        <Switch
+          checked={disabled}
+          onCheckedChange={onDisabledChange}
           aria-label={disabledLabel}
-          aria-checked={disabled}
-          onClick={() => onDisabledChange(!disabled)}
-          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 focus-visible:ring-offset-2 ${disabled ? "bg-primary" : "bg-muted"}`}
-        >
-          <span
-            className={`pointer-events-none block size-4 rounded-full bg-white shadow transition-transform ${disabled ? "translate-x-4" : "translate-x-0"}`}
-          />
-        </button>
+        />
       </div>
-      <label className="mt-4 block text-sm font-semibold text-muted-foreground">
-        {thresholdLabel}
-      </label>
-      <Input
-        className="mt-2"
-        type="number"
-        min={0}
-        max={100}
-        step={0.1}
-        inputMode="decimal"
-        value={thresholdValue}
-        placeholder={thresholdPlaceholder}
-        onChange={(event: ChangeEvent<HTMLInputElement>) =>
-          onThresholdChange(event.target.value)
-        }
-      />
-      <div
-        className={`mt-1.5 text-xs ${thresholdInvalid ? "text-red-500" : "text-muted-foreground"}`}
-      >
-        {thresholdInvalid ? invalidLabel : thresholdHint}
+      <div className="mt-3.5 border-t border-border/50 pt-3">
+        <label className="block text-xs font-medium text-muted-foreground">
+          {thresholdLabel}
+        </label>
+        <Input
+          className="mt-1.5"
+          type="number"
+          min={0}
+          max={100}
+          step={0.1}
+          inputMode="decimal"
+          value={thresholdValue}
+          placeholder={thresholdPlaceholder}
+          onChange={(event: ChangeEvent<HTMLInputElement>) =>
+            onThresholdChange(event.target.value)
+          }
+        />
+        <div
+          className={`mt-1.5 text-[11px] ${thresholdInvalid ? "text-destructive" : "text-muted-foreground"}`}
+        >
+          {thresholdInvalid ? invalidLabel : thresholdHint}
+        </div>
       </div>
     </div>
   );
@@ -12162,6 +13642,16 @@ function AccountRowActionsMenu({
             label: t("accounts.detectorOpen"),
             icon: <ShieldCheck className="size-3.5" />,
             onSelect: onDetect,
+          },
+        ]
+      : []),
+    ...(account.openai_responses_api && !account.grok_api && onChannelMonitor
+      ? [
+          {
+            key: "channel-monitor",
+            label: t("nav.channelMonitor"),
+            icon: <RadioTower className="size-3.5" />,
+            onSelect: onChannelMonitor,
           },
         ]
       : []),
@@ -12752,6 +14242,7 @@ function AccountMobileCard({
               >
                 <BilledCell
                   account={account}
+                  channelMonitorBilling={channelMonitorBilling}
                   onOpenOfficial={onOpenOfficialUsage}
                 />
               </AccountCardMetric>
@@ -13290,6 +14781,134 @@ function UsageCell({
 // 超过这个时间还没有数据说明上游拉不到(鉴权失败/官方统计滞后),
 // 再转下去只会让用户以为一直在加载。
 const OFFICIAL_PENDING_SPIN_TIMEOUT_MS = 100_000;
+
+function formatAPIAccountBalance(data: OpenAIResponsesBalanceResponse): string {
+  if (data.unlimited) return "∞";
+  const unit = data.unit.trim().toUpperCase();
+  if (unit === "USD" || unit === "$") return formatOfficialUSD(data.balance);
+  if (unit === "CNY" || unit === "RMB" || unit === "¥") {
+    return `¥${data.balance.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  }
+  const value = data.balance.toLocaleString(undefined, {
+    maximumFractionDigits: 4,
+  });
+  return unit && unit !== "QUOTA" ? `${value} ${data.unit}` : `${value} quota`;
+}
+
+function APIAccountBalanceBadge({ accountId }: { accountId: number }) {
+  const { t } = useTranslation();
+  const cached = apiBalanceCache.get(accountId);
+  const [state, setState] = useState<APIBalanceLoadState>(() =>
+    cached && cached.expiresAt > Date.now()
+      ? cached.state
+      : { loading: false },
+  );
+  const [visible, setVisible] = useState(false);
+  const badgeRef = useRef<HTMLButtonElement>(null);
+
+  const refresh = useCallback((force = false) => {
+    setState({ loading: true });
+    void loadAPIAccountBalance(accountId, force).then(setState);
+  }, [accountId]);
+
+  useEffect(() => {
+    const element = badgeRef.current;
+    if (!element || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "120px" },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    let active = true;
+    setState((current) => (current.data || current.error ? current : { loading: true }));
+    void loadAPIAccountBalance(accountId).then((next) => {
+      if (active) setState(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [accountId, visible]);
+
+  const title = state.data
+    ? t("accounts.apiBalanceTooltip", {
+        source: state.data.source,
+        time: formatRelativeTime(state.data.queried_at),
+      })
+    : state.error
+      ? t("accounts.apiBalanceFailed", { error: state.error })
+      : t("accounts.apiBalanceLoading");
+
+  return (
+    <button
+      type="button"
+      ref={badgeRef}
+      onClick={(event) => {
+        event.stopPropagation();
+        refresh(true);
+      }}
+      className={cn(
+        "inline-flex items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums ring-1 ring-inset transition-colors",
+        state.error
+          ? "bg-red-500/10 text-red-700/70 ring-red-500/20 hover:bg-red-500/20 dark:text-red-400/70"
+          : "bg-emerald-500/10 text-emerald-700 ring-emerald-500/20 hover:bg-emerald-500/20 dark:text-emerald-400",
+      )}
+      title={title}
+    >
+      {state.loading ? (
+        <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden />
+      ) : (
+        <Wallet className="size-3 shrink-0" aria-hidden />
+      )}
+      {t("accounts.apiBalanceLabel")}: {state.data ? formatAPIAccountBalance(state.data) : "—"}
+    </button>
+  );
+}
+
+function ChannelMonitorRateBadge({
+  billing,
+}: {
+  billing?: ChannelMonitorBillingSnapshot;
+}) {
+  const { t } = useTranslation();
+  const rate = resolveChannelMonitorRate(billing?.data, Date.now());
+  if (rate == null) return null;
+
+  const current = billing?.status === "ok";
+  const lastSuccess = billing?.success_at
+    ? formatRelativeTime(billing.success_at)
+    : t("accounts.unknown");
+  const title = current
+    ? t("accounts.monitorRateCurrent", { time: lastSuccess })
+    : t("accounts.monitorRateLastSuccess", { time: lastSuccess, status: billing?.status ?? "unknown" });
+
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums ring-1 ring-inset",
+        current
+          ? "bg-sky-500/10 text-sky-700 ring-sky-500/20 dark:text-sky-300"
+          : "bg-amber-500/10 text-amber-700 ring-amber-500/20 dark:text-amber-300",
+      )}
+      title={title}
+    >
+      <Gauge className="size-3 shrink-0" aria-hidden />
+      {t("accounts.monitorRateLabel", { rate: formatChannelMonitorMultiplier(rate) })}
+    </span>
+  );
+}
 
 // 成本列并排两套账,颜色区分口径:
 // 上行(石板色)是网关自己的日志算出来的,只含经由本网关转发的请求;

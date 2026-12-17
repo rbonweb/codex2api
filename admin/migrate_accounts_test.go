@@ -23,11 +23,11 @@ func TestParseMigrateRemoteURL(t *testing.T) {
 		{name: "loopback http ipv4", raw: "http://127.0.0.1:1455"},
 		{name: "loopback http localhost", raw: "http://localhost:3000"},
 		{name: "loopback http ipv6", raw: "http://[::1]:8080"},
-		{name: "rejects plaintext non-loopback", raw: "http://example.com", wantErr: "plaintext http is only allowed for loopback addresses"},
-		{name: "rejects private non-loopback http", raw: "http://192.168.1.10:8080", wantErr: "plaintext http is only allowed for loopback addresses"},
-		{name: "rejects ftp", raw: "ftp://example.com", wantErr: "url must be a complete https address"},
-		{name: "rejects missing host", raw: "https://", wantErr: "url must be a complete https address"},
-		{name: "rejects empty", raw: "   ", wantErr: "url must be a complete https address"},
+		{name: "rejects plaintext non-loopback", raw: "http://example.com", wantErr: "明文 http 仅允许用于本机回环地址"},
+		{name: "rejects private non-loopback http", raw: "http://192.168.1.10:8080", wantErr: "明文 http 仅允许用于本机回环地址"},
+		{name: "rejects ftp", raw: "ftp://example.com", wantErr: "url 必须是完整的 https 地址"},
+		{name: "rejects missing host", raw: "https://", wantErr: "url 必须是完整的 https 地址"},
+		{name: "rejects empty", raw: "   ", wantErr: "url 必须是完整的 https 地址"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -80,19 +80,19 @@ func TestValidateMigrateRedirectURL(t *testing.T) {
 			name:      "cross origin host",
 			original:  "https://example.com/export",
 			next:      "https://evil.example/steal",
-			wantError: "refused cross-origin redirect",
+			wantError: "拒绝跨源重定向",
 		},
 		{
 			name:      "https downgrade",
 			original:  "https://example.com/export",
 			next:      "http://example.com/export",
-			wantError: "refused to redirect from https to http",
+			wantError: "拒绝将 https 重定向到 http",
 		},
 		{
 			name:      "https downgrade to other host",
 			original:  "https://example.com/export",
 			next:      "http://127.0.0.1/steal",
-			wantError: "refused to redirect from https to http",
+			wantError: "拒绝将 https 重定向到 http",
 		},
 		{
 			name:     "loopback http same origin",
@@ -103,19 +103,19 @@ func TestValidateMigrateRedirectURL(t *testing.T) {
 			name:      "loopback http different port",
 			original:  "http://127.0.0.1:1455/export",
 			next:      "http://127.0.0.1:1456/export",
-			wantError: "refused cross-origin redirect",
+			wantError: "拒绝跨源重定向",
 		},
 		{
 			name:      "greek sigma vs final sigma are different hosts",
 			original:  "https://σ.example/export",
 			next:      "https://ς.example/export",
-			wantError: "refused cross-origin redirect",
+			wantError: "拒绝跨源重定向",
 		},
 		{
 			name:      "sigma punycode vs final sigma punycode are different hosts",
 			original:  "https://xn--4xa.example/export",
 			next:      "https://xn--3xa.example/export",
-			wantError: "refused cross-origin redirect",
+			wantError: "拒绝跨源重定向",
 		},
 		{
 			name:     "sigma unicode and punycode are the same host",
@@ -201,8 +201,8 @@ func TestMigrateAccountsClientCrossOriginRedirectDoesNotCarryAdminKey(t *testing
 	if err == nil {
 		t.Fatal("expected cross-origin redirect to fail")
 	}
-	if !strings.Contains(err.Error(), "refused cross-origin redirect") {
-		t.Fatalf("error = %v, want refused cross-origin redirect", err)
+	if !strings.Contains(err.Error(), "拒绝跨源重定向") {
+		t.Fatalf("error = %v, want 拒绝跨源重定向", err)
 	}
 	if !originGotKey.Load() {
 		t.Fatal("original host should still receive the admin key")
@@ -240,8 +240,8 @@ func TestMigrateAccountsClientRejectsHTTPSDowngrade(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected HTTPS downgrade redirect to fail")
 	}
-	if !strings.Contains(err.Error(), "refused to redirect from https to http") {
-		t.Fatalf("error = %v, want refused to redirect from https to http", err)
+	if !strings.Contains(err.Error(), "拒绝将 https 重定向到 http") {
+		t.Fatalf("error = %v, want 拒绝将 https 重定向到 http", err)
 	}
 	if destHits.Load() != 0 || destGotKey.Load() {
 		t.Fatalf("downgrade target was contacted (hits=%d key=%v)", destHits.Load(), destGotKey.Load())

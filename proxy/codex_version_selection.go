@@ -78,10 +78,9 @@ func selectCodexClientPair(spec *codexUAKindSpec, target, floor string) (codexUA
 	for _, cached := range codexClientVersionTarget(string(spec.Kind), target).Pairs {
 		cachedPairs = append(cachedPairs, codexUAVersionPair{CLIVersion: cached.CLIVersion, AppVersion: cached.AppVersion})
 	}
-	// The cache comes first; when it has no pair that meets the floor, fall back to the built-in
-	// spec.VersionPairs so an unsynchronized deployment still gets a built-in higher-version pair
-	// after the floor is raised, instead of returning codex_client_version_unavailable
-	// (HTTP 503, not retryable).
+	// 缓存优先；缓存里没有满足 floor 的配对时，回退内置 spec.VersionPairs，
+	// 保证未同步的部署在 floor 提高后仍能拿到内置的更高版本配对，而不是直接
+	// 返回 codex_client_version_unavailable（HTTP 503、不可重试）。
 	if pair, ok := firstCodexPairMeetingFloor(cachedPairs, floor); ok {
 		return pair, true
 	}
@@ -91,8 +90,8 @@ func selectCodexClientPair(spec *codexUAKindSpec, target, floor string) (codexUA
 	return codexUAVersionPair{}, false
 }
 
-// firstCodexPairMeetingFloor picks the newest pair that meets the minimum version from the given
-// pairs (sorted by app build number, newest first). A false result means no pair meets the floor.
+// firstCodexPairMeetingFloor 从给定配对里挑出满足最低版本的最新配对（按应用构建号
+// 新→旧排序）。返回 false 表示没有满足 floor 的配对。
 func firstCodexPairMeetingFloor(pairs []codexUAVersionPair, floor string) (codexUAVersionPair, bool) {
 	if len(pairs) == 0 {
 		return codexUAVersionPair{}, false

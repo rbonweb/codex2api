@@ -170,6 +170,7 @@ type imageCallResult struct {
 	Background         string
 	Quality            string
 	Model              string
+	ResponseModel      string // response.model on the outer Responses call.
 	ReportedImageModel string // model on an image_generation_call output item.
 }
 
@@ -186,6 +187,7 @@ type imageUsageLogInfo struct {
 	Bytes              int
 	Format             string
 	Size               string
+	ResponseModel      string
 	ReportedImageModel string
 }
 
@@ -360,7 +362,8 @@ func imageUsageLogInfoFromImage(image imageCallResult) imageUsageLogInfo {
 		Bytes:  image.ByteSize,
 		Format: strings.TrimSpace(image.OutputFormat),
 		Size:   strings.TrimSpace(image.Size),
-
+		// 上游自报模型跟随本次结果传递给用量日志观测。
+		ResponseModel:      strings.TrimSpace(image.ResponseModel),
 		ReportedImageModel: image.ReportedImageModel,
 	}
 	return info
@@ -391,6 +394,9 @@ func mergeImageUsageLogInfo(current imageUsageLogInfo, next imageUsageLogInfo) i
 	}
 	if current.ReportedImageModel == "" {
 		current.ReportedImageModel = next.ReportedImageModel
+	}
+	if current.ResponseModel == "" {
+		current.ResponseModel = next.ResponseModel
 	}
 	return current
 }
@@ -449,13 +455,19 @@ func applyImageUsageLogInfo(input *database.UsageLogInput, info imageUsageLogInf
 
 // A Responses model describes the outer call. The nested tool declaration is
 // request metadata; only an image output can separately report its model.
-// Adapted: the fork does not record the outer response.model or infer an
-// effective model from it (that only served New API relays), so only the three
-// image model roles are stored.
 func applyImageUpstreamModelObservation(input *database.UsageLogInput, info imageUsageLogInfo, sentModel, driverModel string) {
 	input.ImageSentModel = sentModel
 	input.ImageDriverModel = driverModel
 	input.ImageReportedModel = info.ReportedImageModel
+	input.UpstreamResponseModel = strings.TrimSpace(info.ResponseModel)
+	if driverModel != "" {
+		input.UpstreamModelMismatch = upstreamModelMismatch(driverModel, input.UpstreamResponseModel)
+	}
+	// Keep image-family relay mapping in billing and aggregate views (#882).
+	if input.EffectiveModel == "" && isImageOnlyModel(input.UpstreamResponseModel) &&
+		!strings.EqualFold(input.UpstreamResponseModel, strings.TrimSpace(input.Model)) {
+		input.EffectiveModel = input.UpstreamResponseModel
+	}
 }
 
 func applyNativeImageModelObservation(input *database.UsageLogInput, sentModel string, body []byte) {
@@ -1141,7 +1153,7 @@ func mediaOnlyModelEndpoints(model string) string {
 func sendImageOnlyModelError(c *gin.Context, model string) {
 	c.JSON(http.StatusServiceUnavailable, gin.H{
 		"error": gin.H{
-			"message": fmt.Sprintf("model %s is only supported on %s", strings.TrimSpace(model), mediaOnlyModelEndpoints(model)),
+			"message": clientMessage(c, fmt.Sprintf("model %s is only supported on %s", strings.TrimSpace(model), mediaOnlyModelEndpoints(model))),
 			"type":    "server_error",
 		},
 	})
@@ -1238,7 +1250,7 @@ func (h *Handler) imagesGenerations(c *gin.Context, native bool) {
 	defer releaseImage()
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 		return
 	}
 	h.capturePromptRequestIngress(c, rawBody)
@@ -1266,7 +1278,7 @@ func (h *Handler) imagesGenerations(c *gin.Context, native bool) {
 	}
 	logEffectiveModel := usageEffectiveModelForMapping(requestModel, imageModel, !strings.EqualFold(requestModel, imageModel))
 	if err := validateImagesModel(imageModel); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 		return
 	}
 
@@ -1295,6 +1307,10 @@ func (h *Handler) imagesGenerations(c *gin.Context, native bool) {
 		h.handleNativeImagesJSON(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, rawBody)
 		return
 	}
+	if native {
+		h.handleNativeImagesJSON(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, rawBody)
+		return
+	}
 	tool := []byte(`{"type":"image_generation","action":"generate","model":""}`)
 	toolModel, defaultSize := normalizeImageToolModelForPrompt(imageModel, promptForRequest)
 	tool, _ = sjson.SetBytes(tool, "model", toolModel)
@@ -1310,10 +1326,8 @@ func (h *Handler) imagesGenerations(c *gin.Context, native bool) {
 	}
 	tool = setDefaultImageToolSize(tool, defaultSize)
 
-	requestedSize := explicitImageSize(gjson.GetBytes(rawBody, "size").String())
-	setImageExactSize(c, imageExactSizeFor(requestedSize, imageStrictSizeField(gjson.GetBytes(rawBody, "strict_size")), gjson.GetBytes(rawBody, "upscale_fit").String()))
-	responsesBody := addImageSizeDirective(buildImagesResponsesRequest(promptForRequest, nil, tool), requestedSize)
-	h.forwardImagesRequest(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_generation", stream)
+	responsesBody := buildImagesResponsesRequest(promptForRequest, nil, tool)
+	h.forwardImagesRequest(c, "/v1/images/generations", imageModel, requestModel, logEffectiveModel, responsesBody, gjson.GetBytes(rawBody, "upscale_fit").String(), responseFormat, "image_generation", stream)
 }
 
 func (h *Handler) ImagesEdits(c *gin.Context) {
@@ -1343,12 +1357,12 @@ func (h *Handler) imagesEdits(c *gin.Context, native bool) {
 
 func (h *Handler) imagesEditsFromMultipart(c *gin.Context, native bool) {
 	if err := h.captureSignedMultipartIngress(c); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 		return
 	}
 	form, err := c.MultipartForm()
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 		return
 	}
 	defer func() { _ = form.RemoveAll() }()
@@ -1387,7 +1401,7 @@ func (h *Handler) imagesEditsFromMultipart(c *gin.Context, native bool) {
 	}
 	logEffectiveModel := usageEffectiveModelForMapping(requestModel, imageModel, !strings.EqualFold(requestModel, imageModel))
 	if err := validateImagesModel(imageModel); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 		return
 	}
 
@@ -1410,6 +1424,11 @@ func (h *Handler) imagesEditsFromMultipart(c *gin.Context, native bool) {
 		return
 	}
 
+	if native && !isGrokImageModel(imageModel) {
+		h.handleNativeMultipartEdit(c, form, imageFiles, imageModel, requestModel, logEffectiveModel)
+		return
+	}
+
 	// Multipart parsing may have used bounded temporary storage before the
 	// prompt field was known, but image bytes must not be decoded or expanded to
 	// Base64 until the current-user prompt has passed the guard.
@@ -1417,7 +1436,7 @@ func (h *Handler) imagesEditsFromMultipart(c *gin.Context, native bool) {
 	for _, fileHeader := range imageFiles {
 		dataURL, err := multipartFileToDataURL(fileHeader, false)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 			return
 		}
 		images = append(images, dataURL)
@@ -1427,7 +1446,7 @@ func (h *Handler) imagesEditsFromMultipart(c *gin.Context, native bool) {
 	if maskFiles := form.File["mask"]; len(maskFiles) > 0 && maskFiles[0] != nil {
 		dataURL, err := multipartFileToDataURL(maskFiles[0], false)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 			return
 		}
 		maskDataURL = dataURL
@@ -1440,10 +1459,8 @@ func (h *Handler) imagesEditsFromMultipart(c *gin.Context, native bool) {
 		defer releaseAPIKeyConcurrency()
 	}
 	tool := buildImagesEditToolFromForm(c, imageModel, maskDataURL)
-	requestedSize := explicitImageSize(c.PostForm("size"))
-	setImageExactSize(c, imageExactSizeFor(requestedSize, c.PostForm("strict_size"), c.PostForm("upscale_fit")))
-	responsesBody := addImageSizeDirective(buildImagesResponsesRequest(promptForRequest, images, tool), requestedSize)
-	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream)
+	responsesBody := buildImagesResponsesRequest(promptForRequest, images, tool)
+	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, c.PostForm("upscale_fit"), responseFormat, "image_edit", stream)
 }
 
 // captureSignedMultipartIngress preserves the exact wire body for NewAPI HMAC
@@ -1492,7 +1509,7 @@ func buildImagesEditToolFromForm(c *gin.Context, imageModel, maskDataURL string)
 func (h *Handler) imagesEditsFromJSON(c *gin.Context, native bool) {
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 		return
 	}
 	h.capturePromptRequestIngress(c, rawBody)
@@ -1551,7 +1568,7 @@ func (h *Handler) imagesEditsFromJSON(c *gin.Context, native bool) {
 	}
 	logEffectiveModel := usageEffectiveModelForMapping(requestModel, imageModel, !strings.EqualFold(requestModel, imageModel))
 	if err := validateImagesModel(imageModel); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 		return
 	}
 
@@ -1580,6 +1597,10 @@ func (h *Handler) imagesEditsFromJSON(c *gin.Context, native bool) {
 		h.handleNativeImagesJSON(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, rawBody)
 		return
 	}
+	if native {
+		h.handleNativeImagesJSON(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, rawBody)
+		return
+	}
 	tool := []byte(`{"type":"image_generation","action":"edit","model":""}`)
 	toolModel, defaultSize := normalizeImageToolModelForPrompt(imageModel, promptForRequest)
 	tool, _ = sjson.SetBytes(tool, "model", toolModel)
@@ -1598,10 +1619,8 @@ func (h *Handler) imagesEditsFromJSON(c *gin.Context, native bool) {
 	}
 	tool = setDefaultImageToolSize(tool, defaultSize)
 
-	requestedSize := explicitImageSize(gjson.GetBytes(rawBody, "size").String())
-	setImageExactSize(c, imageExactSizeFor(requestedSize, imageStrictSizeField(gjson.GetBytes(rawBody, "strict_size")), gjson.GetBytes(rawBody, "upscale_fit").String()))
-	responsesBody := addImageSizeDirective(buildImagesResponsesRequest(promptForRequest, images, tool), requestedSize)
-	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, responseFormat, "image_edit", stream)
+	responsesBody := buildImagesResponsesRequest(promptForRequest, images, tool)
+	h.forwardImagesRequest(c, "/v1/images/edits", imageModel, requestModel, logEffectiveModel, responsesBody, gjson.GetBytes(rawBody, "upscale_fit").String(), responseFormat, "image_edit", stream)
 }
 
 // buildImagesResponsesRequest builds the shared Images envelope, leaving reasoning
@@ -1633,9 +1652,18 @@ func buildImagesResponsesRequest(prompt string, images []string, toolJSON []byte
 	return req
 }
 
-// imageCapableAccountFilter 生图上游目前只有 Codex 官方账号支持。
+// imageCapableAccountFilter 生图上游支持 Codex 官方账号与 OpenAI Responses 中转
+// 账号（issue #820）：后者走同一 /responses 协议，中转开启生图时携带 image_generation
+// 工具即可正常生图，执行器会按请求体自动保持 HTTP 出站。Grok/Antigravity/Claude
+// 账号拿到 image_generation 请求只会对上游 401/404,还会把自己误标成 unauthorized。
 func imageCapableAccountFilter(account *auth.Account) bool {
-	return account != nil
+	if account == nil {
+		return false
+	}
+	if account.IsOpenAIResponsesAPI() {
+		return true
+	}
+	return !account.IsRelayStyle()
 }
 
 func imagePreferredAccountFilter(account *auth.Account) bool {
@@ -1673,12 +1701,12 @@ func (h *Handler) nextImageAccountWithFilters(apiKeyID int64, exclude map[int64]
 }
 
 // forwardImagesRequest 执行 Images 请求的账号调度、上游重试、响应聚合和下游输出。
-func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestModel, logModel, logEffectiveModel string, responsesBody []byte, responseFormat, streamPrefix string, stream bool) {
+func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestModel, logModel, logEffectiveModel string, responsesBody []byte, upscaleFit, responseFormat, streamPrefix string, stream bool) {
 	if strings.TrimSpace(logModel) == "" {
 		logModel = requestModel
 	}
 	if err := validateResponsesImageGenerationSizes(responsesBody); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 		return
 	}
 
@@ -1717,7 +1745,10 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 	if persister != nil {
 		urlFor = persister.buildURL
 	}
-	upscalePlan := imageUpscalePlanForRequest(requestModel, responsesBody).withExactSize(imageExactSizeFromContext(c))
+	upscalePlan := imageUpscalePlanForRequest(requestModel, responsesBody)
+	if upscalePlan.RequestedSize != "" {
+		upscalePlan.Fit = imageproc.NormalizeResizeFit(upscaleFit, true)
+	}
 
 	// The spool keeps only the retryable driver in memory. Capture the actual
 	// tool model before dropping the original body (including size-alias normalization).
@@ -1810,13 +1841,13 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 					if stream && writeCommittedResponsesRetryError(c, concurrencySaturatedMessageZH) {
 						return
 					}
-					c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+					c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 					return
 				}
 				if stream && writeCommittedResponsesRetryError(c, noAvailableAccountMessage("")) {
 					return
 				}
-				c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 				return
 			}
 		}
@@ -1832,6 +1863,16 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 
 		driverModel := gjson.GetBytes(responsesBody, "model").String()
 		resp, reqErr := executeHTTPWithContinuousRetryKeepalive(c.Request.Context(), func() (*http.Response, error) {
+			// OpenAI Responses 中转账号走自己的 /responses 出站（issue #820）；
+			// 生图请求体由执行器强制保持 HTTP，不受账号 WebSocket 出站设置影响。
+			if account.IsOpenAIResponsesAPI() {
+				if replay != nil {
+					return executePipelineImage(c.Request.Context(), replay, gjson.GetBytes(responsesBody, "model").String(), func(body []byte) (*http.Response, error) {
+						return ExecuteOpenAIResponsesRequest(c.Request.Context(), account, body, proxyURL, c.Request.Header.Clone())
+					})
+				}
+				return ExecuteOpenAIResponsesRequest(c.Request.Context(), account, responsesBody, proxyURL, c.Request.Header.Clone())
+			}
 			if replay != nil {
 				return executePipelineImage(c.Request.Context(), replay, gjson.GetBytes(responsesBody, "model").String(), func(body []byte) (*http.Response, error) {
 					return ExecuteRequest(c.Request.Context(), account, body, "", proxyURL, apiKey, deviceCfg, c.Request.Header.Clone(), false)
@@ -1881,7 +1922,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 			file, err := pipeline.collectResponse(c.Request.Context(), resp.Body)
 			if err != nil {
 				h.store.Release(account)
-				c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "image response spool failed; upstream result may be unknown: " + err.Error()}})
+				c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "image response spool failed; upstream result may be unknown: " + clientMessage(c, err.Error())}})
 				return
 			}
 			defer removePipelineFile(file)
@@ -2069,7 +2110,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 					return
 				}
 				statusCode, payload := imageErrorResponse(readErr)
-				c.JSON(statusCode, payload)
+				c.JSON(statusCode, clientErrorH(c, payload))
 				return
 			}
 		}
@@ -2149,7 +2190,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 			} else if !c.Writer.Written() {
 				if claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
 					clientStatus, payload := imageErrorResponse(readErr)
-					c.JSON(clientStatus, payload)
+					c.JSON(clientStatus, clientErrorH(c, payload))
 				}
 			}
 			return
@@ -2240,13 +2281,13 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 		if stream && writeCommittedResponsesRetryError(c, concurrencySaturatedMessageZH) {
 			return
 		}
-		c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+		c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 		return
 	}
 	if stream && writeCommittedResponsesRetryError(c, noAvailableAccountMessage("")) {
 		return
 	}
-	c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+	c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 }
 
 // buildImageErrorUsageLog builds a usage log entry for a failed image request
@@ -3030,6 +3071,13 @@ func collectImagesResponse(ctx context.Context, body io.Reader, responseFormat, 
 			}
 			out, readErr = buildImagesAPIResponse(ctx, results, createdAt, usageRaw, firstMeta, responseFormat, urlFor)
 			imageLogInfo = imageUsageLogInfoFromImages(results)
+			// response.created 已自报 model 而 response.completed 未带时，
+			// extractImagesFromResponsesCompleted 返回的结果集不携带该观察，
+			// 会把模型信息丢在 firstMeta 里；这里把生命周期累积的观察合入
+			// 用量日志，保证成功日志仍能记录 upstream_response_model。
+			if imageLogInfo.ResponseModel == "" {
+				imageLogInfo.ResponseModel = strings.TrimSpace(firstMeta.ResponseModel)
+			}
 			return false
 		case "error":
 			readErr = newImageSSEFailureError("error", data)
@@ -3200,6 +3248,7 @@ func (h *Handler) streamImagesResponse(c *gin.Context, body io.Reader, responseF
 		collectImageModelText(&modelText, data)
 		if firstTokenMs == 0 {
 			firstTokenMs = int(time.Since(start).Milliseconds())
+			noteUpstreamFirstToken(c)
 		}
 		if meta, eventCreatedAt, ok := extractImageMetaFromLifecycleEvent(data); ok {
 			mergeImageMeta(&streamMeta, meta)
@@ -3454,11 +3503,13 @@ func writeImageStreamErrorEvent(c *gin.Context, err error) {
 	frame.WriteString("event: error\n")
 	frame.WriteString("data: ")
 	if localFailure {
-		frame.Write(buildImagesStreamLocalErrorPayload(message))
+		frame.Write(buildImagesStreamLocalErrorPayload(clientMessage(c, message)))
 	} else if imageNoOutputDetails(err) != nil || len(imageResponseFailedPayload(err)) > 0 {
-		frame.Write(imageErrorResponseBody(err))
+		_, payload := imageErrorResponse(err)
+		body, _ := json.Marshal(clientErrorH(c, payload))
+		frame.Write(body)
 	} else {
-		frame.Write(buildImagesStreamErrorPayload(message))
+		frame.Write(buildImagesStreamErrorPayload(clientMessage(c, message)))
 	}
 	frame.WriteString("\n\n")
 	if _, writeErr := c.Writer.Write(frame.Bytes()); writeErr != nil {
@@ -3633,6 +3684,8 @@ func extractImageMetaFromLifecycleEvent(payload []byte) (imageCallResult, int64,
 		Background:   strings.TrimSpace(response.Get("tools.0.background").String()),
 		Quality:      strings.TrimSpace(response.Get("tools.0.quality").String()),
 		Model:        strings.TrimSpace(response.Get("tools.0.model").String()),
+		// tools.0.model echoes the tool declaration; response.model describes the outer call.
+		ResponseModel: strings.TrimSpace(response.Get("model").String()),
 	}
 	return meta, response.Get("created_at").Int(), true
 }
@@ -3664,6 +3717,9 @@ func mergeImageMeta(target *imageCallResult, source imageCallResult) {
 	}
 	if target.Model == "" {
 		target.Model = source.Model
+	}
+	if target.ResponseModel == "" {
+		target.ResponseModel = source.ResponseModel
 	}
 }
 

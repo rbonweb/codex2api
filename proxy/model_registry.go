@@ -43,11 +43,18 @@ type ModelInfo struct {
 
 // ModelCatalog is the admin-facing model list plus registry metadata.
 type ModelCatalog struct {
-	Models       []string    `json:"models"`
-	Items        []ModelInfo `json:"items"`
-	LastSyncedAt *time.Time  `json:"last_synced_at,omitempty"`
-	SourceURL    string      `json:"source_url"`
-	Warning      string      `json:"warning,omitempty"`
+	Models []string    `json:"models"`
+	Items  []ModelInfo `json:"items"`
+	// GrokModels 是全部 Grok 账号声明模型的并集（由 admin 层填充），
+	// 供前端在渠道选 grok 时切换模型下拉选项；注册表本身仍只管 Codex 模型。
+	GrokModels        []string   `json:"grok_models,omitempty"`
+	AntigravityModels []string   `json:"antigravity_models,omitempty"`
+	ClaudeModels      []string   `json:"claude_models,omitempty"`
+	KiroModels        []string   `json:"kiro_models,omitempty"`
+	OpenCodeModels    []string   `json:"opencode_models,omitempty"`
+	LastSyncedAt      *time.Time `json:"last_synced_at,omitempty"`
+	SourceURL         string     `json:"source_url"`
+	Warning           string     `json:"warning,omitempty"`
 }
 
 // ModelSyncResult is returned after a manual upstream sync.
@@ -64,11 +71,16 @@ type ModelSyncResult struct {
 	SourceURL    string      `json:"source_url"`
 }
 
+const (
+	astra63Model    = "gpt-6.3-astra"
+	astra63Snapshot = "gpt-6.3-astra-2026-12-11"
+)
+
 var builtinModelInfos = []ModelInfo{
-	// gpt-6.2 series (Astra/Sol): the flagships of generation 6.2, built in as a fallback so a
-	// cold-started or unsynchronized deployment can call them without waiting for a sync or a
-	// request that carries a manifest. The official docs sync and manifest learning find them
-	// as well (major 6 > 5 passes).
+	modelInfoForID(astra63Model, ModelSourceBuiltin),
+	// gpt-6.2 系列（Astra/Sol）：6.2 代旗舰，先内置兜底，保证冷启动 / 未同步的
+	// 部署也能直接调用，不必等一次同步或一次带清单的请求。官方文档同步与
+	// manifest 学习同样能发现它们（major 6 > 5 放行）。
 	modelInfoForID("gpt-6.2-astra", ModelSourceBuiltin),
 	modelInfoForID("gpt-6.2-sol", ModelSourceBuiltin),
 	// gpt-6-astra：官方模型页与定价页均已收录（$10/$50，长上下文 $20/$75）。
@@ -441,6 +453,20 @@ func appendReasoningEffortModelInfos(items []ModelInfo, settingsJSON string) []M
 // SupportedModelIDs returns enabled runtime model IDs.
 func SupportedModelIDs(ctx context.Context, db *database.DB) []string {
 	catalog, _ := ListModelCatalog(ctx, db)
+	return catalog.supportedIDs()
+}
+
+func (catalog ModelCatalog) supportedIDs() []string {
+	// Accept a pinned snapshot without advertising another menu item. Explicit
+	// registry entries (including a disabled snapshot) always take precedence.
+	if modelIDInList(astra63Model, catalog.Models) {
+		for _, item := range catalog.Items {
+			if strings.EqualFold(item.ID, astra63Snapshot) {
+				return catalog.Models
+			}
+		}
+		return append(catalog.Models, astra63Snapshot)
+	}
 	return catalog.Models
 }
 

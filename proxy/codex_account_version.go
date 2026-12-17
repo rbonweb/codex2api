@@ -13,11 +13,10 @@ const CodexCLIVersionPlaceholder = "{{codex_cli_version}}"
 
 // CodexAccountCustomHeaders returns a copy resolved from one version snapshot,
 // so User-Agent and Version cannot observe different versions during a sync.
-// Literal overrides keep their original values. This fork serves Codex accounts only,
-// so unlike upstream there is no non-Codex account type to exclude here.
+// Literal overrides and non-Codex upstream headers keep their original values.
 func CodexAccountCustomHeaders(account *auth.Account) map[string]string {
 	headers := account.GetCustomHeaders()
-	if account == nil {
+	if account == nil || account.IsRelayStyle() || account.IsOpenAIResponsesAPI() || account.IsAntigravityAPI() || account.IsClaudeOAuth() {
 		return headers
 	}
 	version := effectiveLatestCodexCLIVersion()

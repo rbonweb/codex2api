@@ -157,11 +157,11 @@ func TestGPT62UltrafastMultiplierResolvesByTime(t *testing.T) {
 	for _, model := range []string{"gpt-6.2-sol", "gpt-6.2-astra"} {
 		p := GetModelPricing(model)
 
-		// Inside the promo period (before 2027-03-01 00:00 Pacific time): 3x
+		// 促销期内（2027-03-01 00:00 太平洋时间前）：3×
 		ultrafastNow = func() time.Time { return time.Date(2027, 2, 28, 23, 59, 0, 0, time.UTC) }
 		assertFloatEqual(t, resolveUltrafastMultiplier(p), 3)
 
-		// After the promo period (from 2027-03-01 00:00 Pacific time): 6x
+		// 促销期后（2027-03-01 00:00 太平洋时间起）：6×
 		ultrafastNow = func() time.Time { return time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC) }
 		assertFloatEqual(t, resolveUltrafastMultiplier(p), 6)
 	}
@@ -175,22 +175,22 @@ func TestUsageLogHistoricalUltrafastUsesRecordTime(t *testing.T) {
 	prevNow := ultrafastNow
 	t.Cleanup(func() { ultrafastNow = prevNow })
 
-	// The current clock is already past the promo period; historical logs must still resolve the multiplier at their recorded billing time.
+	// 当前时钟已在促销期之后；历史日志仍应按记录的计费时间解析倍率。
 	ultrafastNow = func() time.Time { return time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC) }
 
-	// Record billed inside the promo period (2027-02-28): 3x
+	// 促销期内（2027-02-28）计费的记录：3×
 	early := &UsageLogInput{Model: "gpt-6.2-sol", BillingServiceTier: "ultrafast", InputTokens: 1000, CreatedAt: time.Date(2027, 2, 28, 0, 0, 0, 0, time.UTC)}
 	gotEarly := UsageLogCostBreakdown(early)
 	assertFloatEqual(t, gotEarly.ServiceTierCostMultiplier, 3)
 	assertFloatEqual(t, gotEarly.TotalCost, 1000.0/1e6*2*3)
 
-	// Record billed after the promo period (2027-06-01): 6x
+	// 促销期后（2027-06-01）计费的记录：6×
 	late := &UsageLogInput{Model: "gpt-6.2-sol", BillingServiceTier: "ultrafast", InputTokens: 1000, CreatedAt: time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)}
 	gotLate := UsageLogCostBreakdown(late)
 	assertFloatEqual(t, gotLate.ServiceTierCostMultiplier, 6)
 	assertFloatEqual(t, gotLate.TotalCost, 1000.0/1e6*2*6)
 
-	// Live request with a zero CreatedAt: falls back to the current clock (6x)
+	// CreatedAt 为零值的实时请求：回退当前时钟（6×）
 	live := &UsageLogInput{Model: "gpt-6.2-sol", BillingServiceTier: "ultrafast", InputTokens: 1000}
 	assertFloatEqual(t, UsageLogCostBreakdown(live).ServiceTierCostMultiplier, 6)
 }

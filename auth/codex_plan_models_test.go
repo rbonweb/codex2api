@@ -45,6 +45,11 @@ func TestCodexPlanModelInheritance(t *testing.T) {
 	if account.SupportsCodexModel("model-c") {
 		t.Fatal("reclassification should pick up the current pro rule")
 	}
+	relay := &Account{DBID: 2, UpstreamType: UpstreamOpenAIResponses, BaseURL: "https://example.org", APIKey: "test", PlanType: "pro"}
+	store.AddAccount(relay)
+	if relay.HasCodexModelAllowlist() || !relay.SupportsCodexModel("other") {
+		t.Fatal("relay accounts must not inherit Codex rules")
+	}
 	store.SetCodexPlanModelAllowlists(nil)
 	if store.HasCodexPlanModelRules() || account.HasCodexModelAllowlist() || !account.SupportsCodexModel("other") {
 		t.Fatal("clearing the rules should restore unrestricted matching")

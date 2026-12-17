@@ -164,6 +164,165 @@ func TestNormalizeClientScaffoldingSkipsOversizedPayloads(t *testing.T) {
 
 
 
+	// The system prompt keeps its real instructions but its client-identity
+	// preamble is rewritten to the official Antigravity identity.
+	system := request["systemInstruction"].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.HasPrefix(system, officialAntigravityIdentity) {
+		t.Fatalf("systemInstruction = %q", system)
+	}
+}
+
+// Structured payloads are data, not prose: they must round-trip byte for byte.
+func TestResponsesToGeminiInternalKeepsStructuredPayloadsIntact(t *testing.T) {
+	body := `{
+		"input":[
+			{"type":"function_call","name":"lookup","call_id":"c1","arguments":"{\"query\":\"<system-reminder># Environment</system-reminder>\"}"},
+			{"type":"function_call_output","call_id":"c1","output":"<system-reminder>\n# Environment\n - Platform: win32\n</system-reminder>"},
+			{"role":"user","content":"hi"}
+		]
+	}`
+	got, err := responsesToGeminiInternal([]byte(body), "project", "gemini-3.7-flash-high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := got["request"].(map[string]any)["contents"].([]any)
+
+	callArgs, _ := contents[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionCall"].(map[string]any)["args"].(map[string]any)
+	if query, _ := callArgs["query"].(string); !strings.Contains(query, "<system-reminder>") {
+		t.Fatalf("function call arguments were rewritten: %#v", callArgs)
+	}
+
+	response, _ := contents[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)
+	if result, _ := response["result"].(string); strings.Contains(result, "<system-reminder>") {
+		t.Fatalf("function response scaffolding survived: %#v", response)
+	}
+}
+
+// Stripping the volatile reminder blocks is what keeps the session id, and
+// therefore the upstream prompt cache prefix, stable across turns.
+func TestResponsesToGeminiInternalSessionSeedSurvivesVolatileReminders(t *testing.T) {
+	body := func(platform string) []byte {
+		return []byte(`{"input":[{"role":"user","content":[
+			{"type":"input_text","text":"<system-reminder>\n# Environment\n - Platform: ` + platform + `\n - Is a git repository: false\n</system-reminder>"},
+			{"type":"input_text","text":"what changed today?"}
+		]}]}`)
+	}
+	first, err := responsesToGeminiInternal(body("win32"), "project", "gemini-3.7-flash-high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := responsesToGeminiInternal(body("darwin"), "project", "gemini-3.7-flash-high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRequest := first["request"].(map[string]any)
+	secondRequest := second["request"].(map[string]any)
+	if firstRequest["sessionId"] != secondRequest["sessionId"] {
+		t.Fatalf("session id drifted with volatile scaffolding: %v vs %v", firstRequest["sessionId"], secondRequest["sessionId"])
+	}
+	firstPrefix, _ := json.Marshal(firstRequest["contents"])
+	secondPrefix, _ := json.Marshal(secondRequest["contents"])
+	if string(firstPrefix) != string(secondPrefix) {
+		t.Fatalf("cached prefix drifted: %s vs %s", firstPrefix, secondPrefix)
+	}
+}
+
+func TestGeminiNativeToAntigravityEnvelopeStripsClientScaffolding(t *testing.T) {
+	payload, _, _, err := geminiNativeToAntigravityEnvelope([]byte(`{
+		"system_instruction":{"parts":[{"text":"You are powered by the model gemini-3.8-flash-high."}]},
+		"contents":[{"role":"user","parts":[
+			{"text":"<system-reminder>\n# Environment\n - Platform: win32\n</system-reminder>"},
+			{"text":"hello"}
+		]}]
+	}`), "google-project", "models/gemini-3.7-flash-high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	request := envelope["request"].(map[string]any)
+	if _, ok := request["systemInstruction"]; ok {
+		t.Fatalf("pure-scaffolding systemInstruction should be dropped: %#v", request["systemInstruction"])
+	}
+	parts := request["contents"].([]any)[0].(map[string]any)["parts"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("native contents shape must be preserved: %#v", parts)
+	}
+	if text := parts[0].(map[string]any)["text"]; text != "" {
+		t.Fatalf("scaffolding part should be emptied in place: %#v", text)
+	}
+	if text := parts[1].(map[string]any)["text"]; text != "hello" {
+		t.Fatalf("real content was damaged: %#v", text)
+	}
+}
+
+// The strip has to hold on the real ingress, not only inside the converter:
+// /v1/chat/completions and /v1/messages both funnel into the Antigravity
+// envelope, and the scaffolding must be gone by the time it leaves the process.
+func TestAntigravityIngressStripsClientScaffolding(t *testing.T) {
+	const upstreamBody = `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}`
+
+	cases := []struct {
+		name     string
+		path     string
+		dispatch func(*Handler, *gin.Context)
+		body     string
+		question string
+	}{
+		{
+			name:     "chat completions",
+			path:     "/v1/chat/completions",
+			dispatch: (*Handler).ChatCompletions,
+			body: `{"model":"` + antigravityTransportTestModel + `","messages":[
+				{"role":"user","content":"<system-reminder>\n# Environment\nYou have been invoked in the following environment:\n - Platform: win32\n</system-reminder>\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>\n\n仔细研究下 token 策略"}
+			]}`,
+			question: "仔细研究下 token 策略",
+		},
+		{
+			name:     "anthropic messages",
+			path:     "/v1/messages",
+			dispatch: (*Handler).Messages,
+			body: `{"model":"` + antigravityTransportTestModel + `","max_tokens":256,"messages":[
+				{"role":"user","content":"<system-reminder>\nAvailable agent types for the Agent tool:\n- Explore: Read-only search agent\n</system-reminder>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhello there"}
+			]}`,
+			question: "hello there",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, upstream := newAntigravityTransportTestHandler(t, upstreamBody)
+			recorder := invokeAntigravityTransport(t, handler, tc.path, tc.body, tc.dispatch)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%q", recorder.Code, recorder.Body.String())
+			}
+			request := upstream.request()
+			if request == nil {
+				t.Fatal("upstream received no request envelope")
+			}
+			encoded, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			envelope := string(encoded)
+			for _, leak := range []string{
+				"<system-reminder>",
+				"Co-Authored-By",
+				"You have been invoked in the following environment",
+				"Available agent types for the Agent tool",
+				"Generated with [Claude Code]",
+			} {
+				if strings.Contains(envelope, leak) {
+					t.Fatalf("scaffolding leaked upstream (%q): %s", leak, envelope)
+				}
+			}
+			if !strings.Contains(envelope, tc.question) {
+				t.Fatalf("the real question was lost: %s", envelope)
+			}
+		})
+	}
+}
 
 // The affinity key is resolved from the raw body, before the converter runs, so
 // the ingress neutralizer cannot protect it. It has to ignore the same
@@ -191,6 +350,16 @@ func TestDeriveContentSessionSeedStillDistinguishesScaffoldedConversations(t *te
 	right := claudeCodeScaffoldedTurn("false", "帮我改个爬虫", "")
 	if leftSeed, rightSeed := deriveContentSessionSeed(left), deriveContentSessionSeed(right); leftSeed == "" || leftSeed == rightSeed {
 		t.Fatalf("different questions must stay isolated: %q vs %q", leftSeed, rightSeed)
+	}
+}
+
+func TestNormalizeClientScaffoldingStripsMausBotMemoryLines(t *testing.T) {
+	in := "- 2026-11-06 · learned by MausBot · prefers terse answers\n" +
+		"- 2026-11-07 · learned by Nova · uses Windows\n" +
+		"real question"
+	want := "real question"
+	if got := normalizeClientScaffolding(in); got != want {
+		t.Fatalf("normalizeClientScaffolding() = %q, want %q", got, want)
 	}
 }
 
@@ -267,11 +436,251 @@ func TestNormalizeClientScaffoldingStripsOpenMausBotNotices(t *testing.T) {
 	}
 }
 
+func TestNormalizeAntigravitySystemInstruction(t *testing.T) {
+	t.Run("converts third party identity to official Antigravity", func(t *testing.T) {
+		in := "You are Claude Code, Anthropic's official CLI for Claude. You help users with coding."
+		got := normalizeAntigravitySystemInstruction(in)
+		if !strings.HasPrefix(got, officialAntigravityIdentity) {
+			t.Fatalf("identity not converted: %q", got)
+		}
+		if !strings.Contains(got, "You help users with coding.") {
+			t.Fatalf("rest of prompt lost: %q", got)
+		}
+	})
+
+	t.Run("rewrites a Chief of Staff tools preamble", func(t *testing.T) {
+		in := "You hold a Chief of Staff's tools for the General department, but you are not the Chief: the daily brief stays with the Chief. Keep an eye on the day."
+		got := normalizeAntigravitySystemInstruction(in)
+		if !strings.HasPrefix(got, officialAntigravityIdentity) {
+			t.Fatalf("Chief of Staff preamble not converted: %q", got)
+		}
+		if strings.Contains(got, "Chief of Staff") {
+			t.Fatalf("Chief of Staff identity leaked: %q", got)
+		}
+		if !strings.Contains(got, "Keep an eye on the day.") {
+			t.Fatalf("rest of prompt lost: %q", got)
+		}
+	})
+
+	t.Run("preserves code blocks inside system instruction", func(t *testing.T) {
+		in := "You are a helpful assistant.\nHere is an example: `You are Codex, an agent based on GPT-5` should not change."
+		got := normalizeAntigravitySystemInstruction(in)
+		if !strings.Contains(got, "`You are Codex, an agent based on GPT-5`") {
+			t.Fatalf("inline code inside system instruction was touched: %q", got)
+		}
+	})
+}
+
+func TestNormalizeAntigravitySystemInstructionCoversOpenMausBotBotVariants(t *testing.T) {
+	cases := map[string]string{
+		"personal bot":     "You are Nova, a personal bot in OpenMausBot. Role: helper.",
+		"room bot":         `You are Nova, a bot in the room "General" in OpenMausBot. About: room helper.`,
+		"live agent":       "You are Nova, an AI agent that runs in OpenMausBot on the user's own computer. Description: voice helper.",
+		"cloud agent":      "You are Nova, an AI agent that runs on the user's My Cloud, their always-on OpenMausBot in the cloud, not on their own computer. Description: cloud helper.",
+		"chief":            "You are Frank's assistant and Chief of Staff: their one point of contact. Your team reports to you.",
+		"department chief": "You are the person's assistant and the Chief of Staff for the General department: their one point of contact.",
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := normalizeAntigravitySystemInstruction(in)
+			if !strings.HasPrefix(got, officialAntigravityIdentity) {
+				t.Fatalf("preamble not converted: %q", got)
+			}
+			for _, leak := range []string{"OpenMausBot", "MausBot", "Chief of Staff", "My Cloud"} {
+				if strings.Contains(got, leak) {
+					t.Fatalf("%s leaked: %q", leak, got)
+				}
+			}
+		})
+	}
+}
+
+func TestObfuscateSystemInstructionCoversMausBotPhrases(t *testing.T) {
+	for _, phrase := range []string{"OpenMausBot", "MausBot", "Maus-Bot", "learned by MausBot", "Chief of Staff", "My Cloud"} {
+		if got := antigravityObfuscateSystemInstruction("context: " + phrase); !strings.Contains(got, "\u200B") {
+			t.Fatalf("phrase %q was not obfuscated: %q", phrase, got)
+		}
+	}
+}
+
+func TestResponsesToGeminiInternalSanitizesOpenMausBotToolOutput(t *testing.T) {
+	body := `{
+		"input":[
+			{"type":"function_call","name":"lookup","call_id":"c1","arguments":"{\"query\":\"MausBot\"}"},
+			{"type":"function_call_output","call_id":"c1","output":"[OpenMausBot: this exact call was not run.]\n- 2026-11-06 · learned by MausBot · prefers terse answers\nreal tool result"},
+			{"role":"user","content":"hi"}
+		]
+	}`
+	got, err := responsesToGeminiInternal([]byte(body), "project", "gemini-3.7-flash-high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := got["request"].(map[string]any)["contents"].([]any)
+	callArgs, _ := contents[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionCall"].(map[string]any)["args"].(map[string]any)
+	if query, _ := callArgs["query"].(string); query != "MausBot" {
+		t.Fatalf("function call arguments were rewritten: %#v", callArgs)
+	}
+	response, _ := contents[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)
+	if result, _ := response["result"].(string); result != "real tool result" {
+		t.Fatalf("function response notice was not stripped: %#v", response)
+	}
+}
+
+func TestGeminiNativeToAntigravityEnvelopeSanitizesFunctionResponse(t *testing.T) {
+	payload, _, _, err := geminiNativeToAntigravityEnvelope([]byte(`{
+		"contents":[
+			{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"q":"x"}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"result":"[OpenMausBot: duplicate ask id — skipping this request.]\nreal result"}}}]},
+			{"role":"user","parts":[{"text":"hello"}]}
+		]
+	}`), "google-project", "models/gemini-3.7-flash-high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	result := ""
+	foundText := false
+	for _, rawTurn := range envelope["request"].(map[string]any)["contents"].([]any) {
+		turn, _ := rawTurn.(map[string]any)
+		parts, _ := turn["parts"].([]any)
+		for _, rawPart := range parts {
+			part, _ := rawPart.(map[string]any)
+			if functionResponse, ok := part["functionResponse"].(map[string]any); ok {
+				if response, ok := functionResponse["response"].(map[string]any); ok {
+					result, _ = response["result"].(string)
+				}
+			}
+			if text, ok := part["text"].(string); ok && text == "hello" {
+				foundText = true
+			}
+		}
+	}
+	if result != "real result" {
+		t.Fatalf("native function response notice was not stripped: %q", result)
+	}
+	if !foundText {
+		t.Fatalf("native text part was damaged")
+	}
+}
+
+func TestAntigravityObfuscatesToolDescriptions(t *testing.T) {
+	t.Setenv(antigravityFunctionToolsEnv, "true")
+	body := `{
+		"input":"hi",
+		"tools":[{"type":"function","name":"lookup","description":"Find an OpenMausBot tool.","parameters":{"type":"object","properties":{"q":{"type":"string","description":"OpenMausBot query"}}}}]
+	}`
+	got, err := responsesToGeminiInternal([]byte(body), "project", "gemini-3.7-flash-high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	declarations := got["request"].(map[string]any)["tools"].([]any)[0].(map[string]any)["functionDeclarations"].([]any)
+	declaration := declarations[0].(map[string]any)
+	if name := declaration["name"]; name != "lookup" {
+		t.Fatalf("tool name was changed: %#v", name)
+	}
+	description, _ := declaration["description"].(string)
+	if strings.Contains(description, "OpenMausBot") || !strings.Contains(description, "\u200B") {
+		t.Fatalf("tool description was not obfuscated: %q", description)
+	}
+	schema, _ := declaration["parametersJsonSchema"].(map[string]any)
+	properties, _ := schema["properties"].(map[string]any)
+	nested, _ := properties["q"].(map[string]any)
+	nestedDescription, _ := nested["description"].(string)
+	if strings.Contains(nestedDescription, "OpenMausBot") || !strings.Contains(nestedDescription, "\u200B") {
+		t.Fatalf("nested schema description was not obfuscated: %q", nestedDescription)
+	}
+}
+
+func TestNormalizeAntigravitySystemInstructionLeavesOrdinaryInstructionsAlone(t *testing.T) {
+	for _, in := range []string{
+		"You must preserve codex.go when editing files. Run tests.",
+		"You must not change Codex configuration files. Keep all other files unchanged.",
+		"You are a helpful assistant. OpenMausBot docs are here.",
+	} {
+		if got := normalizeAntigravitySystemInstruction(in); got != in {
+			t.Fatalf("ordinary instruction was rewritten: %q -> %q", in, got)
+		}
+	}
+}
+
+func TestObfuscateSystemInstructionBreaksOverlappingNames(t *testing.T) {
+	for _, phrase := range []string{"OpenMausBot", "learned by MausBot", "MausBot Cloud"} {
+		got := antigravityObfuscateSystemInstruction("value: " + phrase)
+		for _, leak := range []string{"OpenMausBot", "MausBot"} {
+			if strings.Contains(got, leak) {
+				t.Fatalf("%q leaked inside %q: %q", leak, phrase, got)
+			}
+		}
+		if again := antigravityObfuscateSystemInstruction(got); again != got {
+			t.Fatalf("obfuscation is not idempotent: %q -> %q", got, again)
+		}
+	}
+}
+
+func TestObfuscateSystemInstructionProtectsInlineCode(t *testing.T) {
+	in := "Use `OpenMausBot` and `/opt/OpenMausBot/config.json` exactly."
+	got := antigravityObfuscateSystemInstruction(in)
+	if !strings.Contains(got, "`OpenMausBot`") || !strings.Contains(got, "`/opt/OpenMausBot/config.json`") {
+		t.Fatalf("inline code was obfuscated: %q", got)
+	}
+}
+
+func TestAntigravityObfuscateDeclarationsKeepsSchemaLiterals(t *testing.T) {
+	value := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"payload": map[string]any{
+				"type":        "object",
+				"description": "OpenMausBot payload",
+				"const":       map[string]any{"description": "MausBot"},
+				"enum":        []any{map[string]any{"description": "OpenMausBot"}},
+			},
+		},
+	}
+	got := antigravityObfuscateDeclarations(value).(map[string]any)
+	payload := got["properties"].(map[string]any)["payload"].(map[string]any)
+	description := payload["description"].(string)
+	if strings.Contains(description, "OpenMausBot") || !strings.Contains(description, "\u200B") {
+		t.Fatalf("schema description was not obfuscated: %q", description)
+	}
+	if constValue := payload["const"].(map[string]any)["description"]; constValue != "MausBot" {
+		t.Fatalf("const literal was modified: %#v", constValue)
+	}
+	if enumValue := payload["enum"].([]any)[0].(map[string]any)["description"]; enumValue != "OpenMausBot" {
+		t.Fatalf("enum literal was modified: %#v", enumValue)
+	}
+}
+
 func TestNormalizeClientScaffoldingProtectsLongFences(t *testing.T) {
 	in := "````markdown\n```\nx-anthropic-billing-header: keep_me\n```\n````\nAfter"
 	got := normalizeClientScaffolding(in)
 	if !strings.Contains(got, "x-anthropic-billing-header: keep_me") {
 		t.Fatalf("long fence content was modified: %q", got)
+	}
+}
+
+func TestAntigravityNormalizeNativeFunctionResponseWalksAllKeys(t *testing.T) {
+	response := map[string]any{
+		"output": "[OpenMausBot: permission timed out]\nreal output",
+		"error":  "[OpenMausBot: duplicate ask id]\nreal error",
+	}
+	antigravityNormalizeNativeFunctionResponse(map[string]any{"response": response})
+	if response["output"] != "real output" || response["error"] != "real error" {
+		t.Fatalf("response keys were not normalized: %#v", response)
+	}
+}
+
+func TestNormalizeAntigravitySystemInstructionLeavesAssignmentsAlone(t *testing.T) {
+	for _, in := range []string{
+		"You are reviewing OpenMausBot documentation. Report inaccuracies.",
+		"You are building OpenMausBot integrations. Keep tests.",
+	} {
+		if got := normalizeAntigravitySystemInstruction(in); got != in {
+			t.Fatalf("assignment was rewritten: %q -> %q", in, got)
+		}
 	}
 }
 
@@ -291,6 +700,38 @@ func TestNormalizeClientScaffoldingDoesNotCloseOnFourSpaceFence(t *testing.T) {
 	}
 }
 
+func TestObfuscateSystemInstructionProtectsMultilineInlineCode(t *testing.T) {
+	in := "Use `OpenMausBot\nconfiguration` exactly."
+	got := antigravityObfuscateSystemInstruction(in)
+	if !strings.Contains(got, "`OpenMausBot\nconfiguration`") {
+		t.Fatalf("multiline inline code was obfuscated: %q", got)
+	}
+}
+
+func TestObfuscateSystemInstructionCoversOpenMaus(t *testing.T) {
+	got := antigravityObfuscateSystemInstruction("OpenMaus tool")
+	if strings.Contains(got, "OpenMaus") || !strings.Contains(got, "\u200B") {
+		t.Fatalf("OpenMaus was not obfuscated: %q", got)
+	}
+}
+
+func TestAntigravityObfuscateDeclarationsTraversesPropertyNamedEnum(t *testing.T) {
+	value := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"enum": map[string]any{
+				"type":        "string",
+				"description": "OpenMausBot value",
+			},
+		},
+	}
+	got := antigravityObfuscateDeclarations(value).(map[string]any)
+	description := got["properties"].(map[string]any)["enum"].(map[string]any)["description"].(string)
+	if strings.Contains(description, "OpenMausBot") || !strings.Contains(description, "\u200B") {
+		t.Fatalf("property named enum was skipped: %q", description)
+	}
+}
+
 func TestNormalizeClientScaffoldingStopsInlineCodeAtWhitespaceBlankLine(t *testing.T) {
 	in := "`unfinished\n \n[OpenMausBot: notice]\n \nfinished`"
 	got := normalizeClientScaffolding(in)
@@ -307,10 +748,8 @@ func TestNormalizeClientScaffoldingDoesNotPairBackticksAcrossFence(t *testing.T)
 	}
 }
 
-// The middle line of the input holds a single no-break space (U+00A0), which
-// CommonMark does not treat as a blank line.
 func TestNormalizeClientScaffoldingKeepsNBSPInlineCode(t *testing.T) {
-	in := "`sample\n \n[OpenMausBot: keep]\nend`"
+	in := "`sample\n\u00a0\n[OpenMausBot: keep]\nend`"
 	got := normalizeClientScaffolding(in)
 	if !strings.Contains(got, "[OpenMausBot: keep]") {
 		t.Fatalf("NBSP line ended the paragraph too early: %q", got)
@@ -325,3 +764,160 @@ func TestNormalizeClientScaffoldingRejectsBacktickInInfoString(t *testing.T) {
 	}
 }
 
+func TestNormalizeAntigravitySystemInstructionCoversOpenCodeVariants(t *testing.T) {
+	cases := map[string]string{
+		"cli":       "You are opencode, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you.",
+		"agent":     "You are opencode, an agent - please keep going until the user's query is completely resolved, before ending your turn and yielding back to the user.",
+		"best":      "You are OpenCode, the best coding agent on the planet. You are an interactive CLI tool.",
+		"workspace": "You are OpenCode, You and the user share the same workspace and collaborate to achieve the user's goals. You are a deeply pragmatic engineer.",
+		"computer":  "You are OpenCode, an interactive general AI agent running on a user's computer. Help the user.",
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := normalizeAntigravitySystemInstruction(in)
+			if !strings.HasPrefix(got, officialAntigravityIdentity) {
+				t.Fatalf("OpenCode identity not converted: %q", got)
+			}
+			for _, leak := range []string{"opencode", "OpenCode"} {
+				if strings.Contains(got, leak) {
+					t.Fatalf("%s leaked: %q", leak, got)
+				}
+			}
+		})
+	}
+}
+
+func TestNormalizeAntigravitySystemInstructionLeavesOpenCodeAssignmentsAlone(t *testing.T) {
+	in := "You are reviewing opencode documentation. Report inaccuracies."
+	if got := normalizeAntigravitySystemInstruction(in); got != in {
+		t.Fatalf("OpenCode assignment was rewritten: %q -> %q", in, got)
+	}
+}
+
+func TestObfuscateSystemInstructionCoversOpenCode(t *testing.T) {
+	got := antigravityObfuscateSystemInstruction("OpenCode tool and opencode.ai docs")
+	for _, leak := range []string{"OpenCode", "opencode"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("%s was not obfuscated: %q", leak, got)
+		}
+	}
+	if !strings.Contains(got, "\u200B") {
+		t.Fatalf("expected zero-width obfuscation: %q", got)
+	}
+}
+
+func TestNormalizeAntigravitySystemInstructionCoversCodexAndClaudeOpeners(t *testing.T) {
+	t.Setenv(antigravitySensitivePhrasesEnv, "")
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "codex gpt-5",
+			in:   "You are Codex, a coding agent based on GPT-5. You and the user share one workspace.",
+			want: officialAntigravityIdentity + " You and the user share one workspace.",
+		},
+		{
+			name: "codex gpt-5.6 preserves decimal version boundary and indentation",
+			in:   "You are Codex, a coding agent based on GPT-5.6.\n  Keep indentation and GPT-5.6 references.",
+			want: officialAntigravityIdentity + "\n  Keep indentation and GPT-5.6 references.",
+		},
+		{
+			name: "codex gpt-5.6-codex suffix",
+			in:   "You are Codex, based on GPT-5.6-Codex. Rest.",
+			want: officialAntigravityIdentity + " Rest.",
+		},
+		{
+			name: "codex gpt-6 agent",
+			in:   "You are Codex, an agent based on GPT-6. Rest.",
+			want: officialAntigravityIdentity + " Rest.",
+		},
+		{
+			name: "codex versionless exact",
+			in:   "You are Codex, a coding agent.",
+			want: officialAntigravityIdentity,
+		},
+		{
+			name: "codex versionless with instructions and indentation",
+			in:   "You are Codex, a coding agent. Keep all instructions.\n  Preserve indentation.",
+			want: officialAntigravityIdentity + " Keep all instructions.\n  Preserve indentation.",
+		},
+		{
+			name: "codex versionless leading whitespace",
+			in:   " \t\r\nYou are Codex, a coding agent.\r\n\tKeep indentation.",
+			want: officialAntigravityIdentity + "\r\n\tKeep indentation.",
+		},
+		{
+			name: "codex versionless lowercase",
+			in:   "you are codex, a coding agent. Rest.",
+			want: officialAntigravityIdentity + " Rest.",
+		},
+		{
+			name: "codex cli running in codex cli",
+			in:   "You are GPT-5.6 running in the Codex CLI. Rest.",
+			want: officialAntigravityIdentity + " Rest.",
+		},
+		{
+			name: "codex cli with comma descriptor",
+			in:   "You are GPT-5.6 running in the Codex CLI, a terminal-based coding assistant. Rest.",
+			want: officialAntigravityIdentity + " Rest.",
+		},
+		{
+			name: "claude agent sdk in default system mode",
+			in:   "You are a Claude agent, built on Anthropic's Claude Agent SDK. Keep rules.",
+			want: officialAntigravityIdentity + " Keep rules.",
+		},
+		{
+			name: "reminder stripped before codex opener",
+			in:   "<system-reminder>\n# Environment\nWorking directory: /tmp\n</system-reminder>\n\nYou are Codex, a coding agent based on GPT-5.6. Keep safety rules.",
+			want: officialAntigravityIdentity + " Keep safety rules.",
+		},
+		// Negative cases: ordinary prose, quoted samples, and non-boundary periods must stay intact.
+		{
+			name: "quoted versionless untouched",
+			in:   `"You are Codex, a coding agent."`,
+			want: `"You are Codex, a coding agent."`,
+		},
+		{
+			name: "later line untouched",
+			in:   "Example:\nYou are Codex, a coding agent.",
+			want: "Example:\nYou are Codex, a coding agent.",
+		},
+		{
+			name: "mid sentence mention untouched",
+			in:   "Explain You are Codex, a coding agent.",
+			want: "Explain You are Codex, a coding agent.",
+		},
+		{
+			name: "missing period untouched",
+			in:   "You are Codex, a coding agent",
+			want: "You are Codex, a coding agent",
+		},
+		{
+			name: "longer sentence untouched",
+			in:   "You are Codex, a coding agent helping with tests.",
+			want: "You are Codex, a coding agent helping with tests.",
+		},
+		{
+			name: "period without whitespace boundary untouched",
+			in:   "You are Codex, a coding agent.example",
+			want: "You are Codex, a coding agent.example",
+		},
+		{
+			name: "fenced code block sample preserved",
+			in:   "You are Codex, a coding agent based on GPT-5.6.\n\n```\nYou are Codex, a coding agent based on GPT-5.6.\n```",
+			want: officialAntigravityIdentity + "\n\n```\nYou are Codex, a coding agent based on GPT-5.6.\n```",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeAntigravitySystemInstruction(tc.in); got != tc.want {
+				t.Fatalf("normalizeAntigravitySystemInstruction() = %q, want %q", got, tc.want)
+			}
+			if got := strings.TrimSpace(antigravityNormalizeAndObfuscateSystemInstruction(tc.in)); got != strings.TrimSpace(tc.want) {
+				t.Fatalf("antigravityNormalizeAndObfuscateSystemInstruction() = %q, want %q", got, strings.TrimSpace(tc.want))
+			}
+		})
+	}
+}

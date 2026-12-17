@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 )
@@ -217,7 +218,7 @@ func (h *Handler) CreateAccountGroup(c *gin.Context) {
 	if h.store != nil {
 		h.store.SetGroupName(id, name)
 	}
-	c.JSON(http.StatusOK, gin.H{"id": id, "message": "分组已创建"})
+	c.JSON(http.StatusOK, gin.H{"id": id, "message": i18n.ForRequest(c.Request, "分组已创建")})
 }
 
 type updateAccountGroupReq struct {
@@ -468,8 +469,23 @@ func dedupeInt64(ids []int64) []int64 {
 	return out
 }
 
-// accountRowGroupChannel 返回账号所属的分组渠道。移除其它上游后，所有账号都属于 Codex 渠道。
-func accountRowGroupChannel(_ *database.AccountRow) string {
+// accountRowGroupChannel 返回账号所属的分组渠道。
+func accountRowGroupChannel(row *database.AccountRow) string {
+	if row != nil && strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamAntigravity) {
+		return database.AccountGroupChannelAntigravity
+	}
+	if row != nil && strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamClaude) {
+		return database.AccountGroupChannelClaude
+	}
+	if row != nil && strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamKiro) {
+		return database.AccountGroupChannelKiro
+	}
+	if row != nil && strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamOpenCode) {
+		return database.AccountGroupChannelOpenCode
+	}
+	if isGrokAccountRow(row) {
+		return database.AccountGroupChannelGrok
+	}
 	return database.AccountGroupChannelCodex
 }
 

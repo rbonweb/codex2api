@@ -66,6 +66,23 @@ func connectionTestEndpoint(account *auth.Account) string {
 	return "/v1/responses"
 }
 
+func usageChannelForAccount(account *auth.Account) string {
+	switch {
+	case account == nil:
+		return database.UpstreamChannelCodex
+	case account.IsGrokAPI():
+		return database.UpstreamChannelGrok
+	case account.IsAntigravityAPI():
+		return database.UpstreamChannelAntigravity
+	case account.IsKiro():
+		return database.UpstreamChannelKiro
+	case account.IsClaudeOAuth():
+		return database.UpstreamChannelClaude
+	default:
+		return database.UpstreamChannelCodex
+	}
+}
+
 // rememberConnectionTestError 记下最后一条推给客户端的错误文案,收尾记账时作为
 // error_message 落库,让用量页的"仅错误"筛选也能看到失败的探针。
 func rememberConnectionTestError(c *gin.Context, event testEvent) {

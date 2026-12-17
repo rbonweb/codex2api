@@ -10,24 +10,34 @@
   - [Chat Completions](#1-chat-completions)
   - [Responses](#2-responses)
   - [Images](#3-images)
-  - [Real-time audio (ChatGPT Live)](#real-time-audio-chatgpt-live)
-  - [List Models](#4-list-models)
-  - [Health Check](#5-health-check)
+  - [Videos (Grok 生视频)](#4-videos-grok-生视频)
+  - [List Models](#5-list-models)
+  - [Health Check](#6-health-check)
+  - [Token 估算与上下文压缩](#token-估算与上下文压缩)
 - [管理 API](#管理-api)
   - [统计接口](#统计接口)
+  - [降智检测](#降智检测) — 固定账号检测、自动处置、自适应退避与逐次历史
   - [账号管理](#账号管理) — 添加 RT / AT 账号、批量导入、导出、迁移
-  - [降智检测](#降智检测) — 固定账号检测、自动处置和逐次历史
+  - [Claude 凭据与原生 Messages](#claude-凭据与原生-messages) — 导入、采样、模型与指纹配置
+  - [Antigravity 凭据与状态管理](#antigravity-凭据与状态管理) — 凭据导出、脱敏状态与能力探测
+  - [Kiro 账号与渠道设置](#kiro-账号与渠道设置) — 导入导出、Social / 设备码登录、额度与模型同步
+  - [OpenCode 渠道](#opencode-渠道) — 账号配置、模型同步与用量查询
   - [用量统计](#用量统计)
+  - [模型价格同步](#模型价格同步)
+  - [模型生图计费设置](#模型生图计费设置)
   - [API Key 管理](#api-key-管理)
+  - [账号分组管理](#账号分组管理)
   - [系统设置](#系统设置)
   - [代理池管理](#代理池管理)
   - [运维监控](#运维监控)
   - [模型管理](#模型管理)
-  - [生图工作台](#生图工作台) — 文生图、图生图任务与图库管理
+  - [生图工作台](#生图工作台) — 文生图、图生图任务、持久化队列与图库管理
   - [OAuth 授权](#oauth-授权) — PKCE 流程获取 Token
 - [支持模型](#支持模型)
 - [错误码](#错误码)
+  - [Responses 上下文不可用](#responses-上下文不可用)
 - [限流说明](#限流说明)
+  - [API Key 模型周请求次数预算](#api-key-模型周请求次数预算)
 
 ---
 
@@ -35,7 +45,37 @@
 
 Codex2API 提供兼容 OpenAI 风格的 API 接口，同时包含完整的管理后台 API。
 
-**Service Tier 语义说明**：请求侧 `fast` / `priority` 会统一以 `priority` 转发上游，其余取值（`auto`/`default`/`flex`/`scale` 等）不转发。用量日志区分三个字段：`requested_service_tier`（客户端请求意图）、`actual_service_tier`（上游回传 Tier，原样取自 `response.completed.response.service_tier`）、`billing_service_tier`（计费采用值，由 Tier 计费策略 `BillingTierPolicy` 决定）。默认 `actual` 以请求 Tier 为上限：上游只可用更便宜档位降低计费，不能把未请求 Fast 的调用抬升为 Fast，也不能用未知档位改变计费；`requested` 始终按请求意图计费。注意：在 ChatGPT OAuth / Codex backend 路径上，Fast 由上游服务端路由处理，`service_tier` 不是端到端可校验字段——上游回传 `default` 并不代表 Fast 未生效（openai/codex#14204 官方说明；#494 的交错 A/B 实测在回传 `default` 时仍有约 1.5× 生成吞吐提升）。因此"上游回传 Tier"仅反映上游申报值，不能单独用于判断加速是否生效。
+Anthropic `/v1/messages` 在没有可用 Claude OAuth 账号时，才将官方 `speed:"fast"` 映射为上游 Codex `service_tier:"priority"`；Claude OAuth 账号优先走原生 Anthropic Messages 透传，不经过该转换。Anthropic 请求侧 `service_tier`（Priority Tier）不在此映射范围内。用量日志的 `service_tier` / `fast` 过滤反映该解析结果。
+
+Claude 原生请求的显式会话来源依次为 `X-Claude-Code-Session-Id`、JSON 字符串形式的
+`metadata.user_id.session_id`、已有通用会话头/`prompt_cache_key`。最终会话仍按 API Key
+隔离，并在同一次请求的换号重试中保持不变；缺少显式会话时遵守现有请求隔离配置。
+出站会话头与 Claude 结构化身份中的 `session_id` 使用同一值，`device_id` 和
+`account_uuid` 则跟随实际选中账号；其他 metadata 字段及普通业务字符串 `user_id` 保留。
+system 前导块整理为计费标识、CLI 声明、其余原始块，保留原块属性及其余内容顺序。
+
+Messages→Codex 映射将工具结果中的 `tool_reference` 保留为含工具名称的 JSON 文本，
+`search_result`（用户消息或工具结果）及 `browser_state`（工具结果）也以原始 JSON 文本保留，
+避免丢失搜索来源、正文、标签页和状态变化；这些数据提供上下文，不提供 Claude 原生引用渲染。
+工具参数仍按增量发送；完成事件携带完整参数时仅补齐缺失后缀，内容冲突或非法 JSON 会明确报错。
+工具表超过现有 128 项容量时，优先保留未延迟加载、历史调用、已发现和 `tool_choice` 指定的工具，
+再按原顺序填充剩余容量；满容量时不会额外注入默认图片工具挤掉已选定义。
+必须同时保留的工具超过 128 项时明确报错，调用方需减少活跃工具
+或使用 `defer_loading`，避免静默截断所需定义。Grok 路径继续使用其原有工具表处理。
+
+Messages→Codex 的服务端 `web_search` 使用官方 Codex `/alpha/search`，复用当前账号、
+出口和客户端身份；搜索由网关执行，结果交回模型生成回答，并转换为配对的
+`server_tool_use` / `web_search_tool_result`。不切换第三方搜索服务。流式与非流式请求
+均支持，并累计搜索前后模型请求的实际 token 用量。支持 `allowed_domains`，遵守
+`max_uses`，每个请求最多执行 8 次搜索；耗尽后移除搜索工具，让模型基于已有结果回答。
+目前独立搜索适配不支持 `user_location` 和 `blocked_domains`，显式设置时返回错误，
+避免静默忽略限制。OpenAI Responses 中转账号继续转发原有 hosted `web_search`。
+
+用量日志 API 的 Claude `input_tokens` 使用包含缓存读写的总输入口径，供统一统计和计费。
+管理后台明细中的 `↓` 则显示未缓存输入（总输入减去缓存读取及 5 分钟／1 小时缓存写入），
+悬浮说明展示完整拆分；缓存列分别用读取和创建图标显示对应数量。汇总卡仍显示含缓存的总输入。
+
+**Service Tier 语义说明**：Codex 路径会将 `fast` / `priority` 统一为 `priority`，对支持的模型保留 `ultrafast`，省略 `auto`、`default`、`flex`、`scale`。原生 OpenAI Responses 中转按其协议转发。用量日志区分三个字段：`requested_service_tier`（客户端请求意图）、`actual_service_tier`（上游回传 Tier，原样取自 `response.completed.response.service_tier`）、`billing_service_tier`（计费采用值，由 Tier 计费策略 `BillingTierPolicy` 决定）。默认 `actual` 以请求 Tier 为上限：上游只可用更便宜档位降低计费，不能把未请求 Fast 的调用抬升为 Fast，也不能用未知档位改变计费；`requested` 始终按请求意图计费。注意：在 ChatGPT OAuth / Codex backend 路径上，Fast 由上游服务端路由处理，`service_tier` 不是端到端可校验字段——上游回传 `default` 并不代表 Fast 未生效（openai/codex#14204 官方说明；#494 的交错 A/B 实测在回传 `default` 时仍有约 1.5× 生成吞吐提升）。因此"上游回传 Tier"仅反映上游申报值，不能单独用于判断加速是否生效。
 
 **Base URL:** `http://localhost:8080` (默认端口)
 
@@ -45,6 +85,53 @@ Codex2API 提供兼容 OpenAI 风格的 API 接口，同时包含完整的管理
 - 认证头: `Authorization: Bearer <api_key>`
 
 ---
+
+## GPT-6.3 Astra
+
+直接请求 `gpt-6.3-astra`，或用 `gpt-6.3-astra-2026-12-11` 固定快照。模型列表、可用账号和权限仍受账号声明、套餐和 API Key 范围约束。模型名末尾可以加 `-low`、`-medium`、`-high`、`-xhigh` 或 `-max`。例如 `gpt-6.3-astra-2026-12-11-max` 会保留日期并设置 `reasoning.effort=max`。中转账号已经声明的同名模型优先按原名处理。
+
+- 固定强度可用 `low`、`medium`、`high`、`xhigh`、`max`。该模型不支持 `none`、`minimal` 或 Ultrafast，显式请求这些选项会返回 HTTP 400。Fast 可用。网关按最终转发模型移除不兼容的采样参数及 `include` 中的 `message.output_text.logprobs`。
+- [持久推理](https://developers.openai.com/api/docs/guides/persistent-reasoning)使用 Responses 协议。发送下面的请求体并省略固定强度。Codex CLI 的 `reasoning.effort="disabled"` 保留原值。用量日志将这两种模式记作 `persistent`，并考虑会话中最后一个有效的 `configuration_update`。客户端和反向代理的连接超时仍须足以覆盖请求时长。
+- [音频输入](https://developers.openai.com/api/docs/guides/audio-understanding)可放在用户消息的 `content` 数组中。Responses 接受 `input_audio` 的 `file_id` 或 `audio_url`。Chat Completions 转 Responses 时将 `input_audio.data` 的 Base64 和 `input_audio.format`（`wav` 或 `mp3`）转为音频数据 URL。模型清单只在可用路由支持时声明音频。
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "input": "检查这份迁移方案，验证关键假设并列出风险。",
+  "tools": [{"type": "clock"}],
+  "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}}
+}
+```
+
+每轮都应携带需要的推理配置和 `clock` 工具。网关保留 `configuration_update`，不会代加时钟或重置上游的截止时间。显式传入的 `deadline` 仅接受 `"24h"`。设置固定强度时请移除 `experimental.persistent`。直接发送 `reasoning.effort="persistent"` 会报错。
+
+当 Astra 在原生 Codex 路径上使用无状态续接时，网关尽量从原有响应缓存重建完整输入，包括加密推理、助手的 `phase`、工具调用及 `reasoning_deadline`、`current_time_reminder`、`clock_call`、`clock_call_output`。缓存受写入策略、容量、TTL 和原账号凭据约束。客户端应保留完整历史以便缓存缺失时重发。收到 `response.incomplete` 且 `incomplete_details.reason` 为 `reasoning_deadline_exceeded` 表示已到期，即使没有输出也不会自动重试。
+
+## Responses 后台任务
+
+管理员可在 [持久推理与后台任务](CONFIGURATION.md#持久推理与后台任务) 中开启创建权限。需要数据库中启用的下游 API Key 和支持 [Background mode](https://developers.openai.com/api/docs/guides/background) 的 OpenAI Responses API Key 中转。持久推理可单独使用，不会自动转入后台。以下示例在上面的请求体中增添 `background` 和 `stream`。
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "input": "复核迁移计划，按影响程度列出风险。",
+  "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}},
+  "tools": [{"type": "clock"}],
+  "background": true,
+  "stream": true
+}
+```
+
+| 操作 | 请求 | 行为 |
+| --- | --- | --- |
+| 创建 | `POST /v1/responses` | 不需要流式时省略 `stream`。保存返回的 `id` 或 `response.created` 中的 `response.id` |
+| 查询 | `GET /v1/responses/{id}` | 使用创建任务的同一把 Key 获取上游的当前 JSON |
+| 断流续读 | `GET /v1/responses/{id}?stream=true&starting_after=42` | 仅限创建时已开启流式的任务。将 42 替换为最后已收到的 `sequence_number`，从头读取时省略游标 |
+| 取消 | `POST /v1/responses/{id}/cancel` | 返回上游确认的真实状态。客户端断开连接不会自动取消已受理的后台任务 |
+
+以上路径也支持省略 `/v1`。外部调度 Key 仍需携带指向原账号的绑定头。收到 `queued` 或 `in_progress` 后请查询同一 ID，重复创建可能产生额外费用。完成后可用 `previous_response_id` 继续会话。正在运行、已取消、失败或账号不匹配的已知任务不能续接。查询其他 Key 的任务、绑定过期或上游凭据已更换时返回 404。
+
+创建固定使用 HTTP，账号已配置上游 WebSocket 时也一样。原生 Codex OAuth、下游 WebSocket、压缩端点及 `store:false` 不支持后台任务。若提交时连接中断且未取得 ID，网关无法确认是否已受理，避免盲目重发。上游必须支持状态查询、取消和相应的数据保留时间。
 
 ## 认证
 
@@ -179,9 +266,9 @@ data: [DONE]
 
 完整的分阶段边界与后续实现顺序见 [Responses 兼容性说明](RESPONSES_COMPATIBILITY.md)。
 
-When a request is forwarded to the Codex upstream, both the HTTP body and every WebSocket `response.create` frame accept a top-level `request_country`. By default an omitted field lets the upstream decide where the request came from, an explicit `null` means the country is unknown and asks the upstream to skip origin inference, and a two-letter uppercase country code (such as `"JP"`) is passed through unchanged. Later frames on the same WebSocket may change or omit the field. See [default country code configuration](CONFIGURATION.md#default-country-code-for-codex-responses-requests).
+转发到 Codex 上游时，HTTP 请求体和 WebSocket 的每个 `response.create` 帧都支持顶层 `request_country`。默认情况下，省略字段会让上游自行判断请求来源，显式 `null` 表示国家未知并要求上游跳过来源推断，两位大写国家码（如 `"JP"`）会原样传递。同一 WebSocket 上的后续帧可更改或省略该字段。[默认国家码配置](CONFIGURATION.md#codex-responses-请求的默认国家码)
 
-默认模式保持现有兼容行为。若客户端需要检查已知有损转换，可发送 `X-Codex2API-Strict-Compatibility: true`，或设置 `CODEX_STRICT_RESPONSES_COMPAT=true`。网关按实际选中的原生 Codex 账号检查字段及 schema，无法保留时，尚未提交的 HTTP 请求返回 `400 unsupported_feature` 和字段列表，已提交的 SSE 返回 `response.failed`，WebSocket 返回 `status:400` 错误帧。`background:false/null` 等空操作可通过，`background:true`、非空 `conversation` 和 `store:true` 会拒绝；reasoning、格式别名、服务档位按实际转换语义校验。工具或输出 schema 约束会被清洗改变时同样拒绝。完整范围与限制见 [Responses 兼容性说明](RESPONSES_COMPATIBILITY.md)。
+默认模式保持现有兼容行为。若客户端需要检查已知有损转换，可发送 `X-Codex2API-Strict-Compatibility: true`，或设置 `CODEX_STRICT_RESPONSES_COMPAT=true`。网关按实际选中的原生 Codex 账号检查字段及 schema，无法保留时，尚未提交的 HTTP 请求返回 `400 unsupported_feature` 和字段列表，已提交的 SSE 返回 `response.failed`，WebSocket 返回 `status:400` 错误帧；Responses 中转不受 Codex 专用限制。`background:false/null` 等空操作可通过，`background:true`、非空 `conversation` 和 `store:true` 会拒绝；reasoning、格式别名、服务档位按实际转换语义校验。工具或输出 schema 约束会被清洗改变时同样拒绝。完整范围与限制见 [Responses 兼容性说明](RESPONSES_COMPATIBILITY.md)。
 
 **请求示例:**
 
@@ -217,7 +304,9 @@ When a request is forwarded to the Codex upstream, both the HTTP body and every 
 
 对于原生 WebSocket 的结构化输出，`gpt-6-astra` 和 `gpt-5.6-luna` 在显式启用 Responses Lite 时保留 JSON Schema 的 `minLength` / `maxLength`。Lite 信号可来自 `client_metadata.ws_request_header_x_openai_internal_codex_responses_lite=true`、`X-OpenAI-Internal-Codex-Responses-Lite: true` 请求头，或由 Payload Rules 注入该元数据标记。该放行仅用于结构化输出；已有工具参数清洗继续使用保守规则。长度约束在入口准备阶段暂时保留，最终出站前才根据最终模型、规则改写后的 Lite 信号、账号 Lite 能力和实际传输统一处理。其他模型、最终未启用 Lite、HTTP 和 Compact 请求沿用原有清洗策略，HTTP 降级请求不会携带不适用的约束。
 
-原生 WebSocket 入口为 `GET /v1/responses`。客户端每轮发送 `response.create`；生成期间可发送带 `response_id` 和 `mode: "discard_partial_items"` 的 `response.interrupt`，网关将其路由到当前 WebSocket 上游租约，并保留确认与终态的原始顺序，详见 [Responses 兼容性](RESPONSES_COMPATIBILITY.md#websocket-流与续链)。当前网关明确拒绝 `response.append` 和官方 GPT-6 `response.steer`，返回 `status:400` 的 `unsupported_feature` WebSocket 错误帧，不会伪装成已完成的 steer。需要中途改向时，应等待当前轮结束后用 `previous_response_id` 发起新的 `response.create`。通过校验与 API Key 限制后，较新的同 API Key、同渠道/分组路由作用域、同会话请求会抢占仍在运行的旧请求，并先取消旧上游以释放账号与并发位。相同 `stream_id`（含缺省流）内 FIFO，不同独立流可并行；每连接最多 16 个活动轮次、32 个命名流。每个 API Key 最多保留 64 条并发下游 WebSocket 连接，全局 4096 条；显式启用匿名访问时，匿名连接另按 IP 限制 16 条，超出返回 `503` 和 `Retry-After: 5`。命名流事件和请求级错误带回 `stream_id`，命名流请求错误或抢占不会关闭其他健康流，缺省流保留原有协议错误关闭行为。上游连接池按流隔离；同一客户端连接可从另一流已提交的 `store:false` 响应分叉，仍须命中完整缓存并满足授权范围，且指向同一父响应时仍可能等待上游原连接租约。不同 API Key 或不同路由作用域不会互相取消。只有 `prompt_cache_key`、显式会话头、`previous_response_id`、turn state、专用 affinity key 或可稳定派生的内容会话存在时才启用，纯 API Key 兜底身份不会把无关请求合并。Redis 模式支持跨实例抢占，Memory 模式仅在当前进程内生效。
+OpenAI Responses 中转账号默认仍用 HTTP POST `/v1/responses`。账号设置 `responses_upstream_transport=websocket` 后，这个账号的 Responses 出站改为 WebSocket：地址由 Base URL 换成 `ws`/`wss`，路径仍是 `/v1/responses`，握手使用该账号的 API Key 和 `OpenAI-Beta: responses_websockets=2026-02-06`，上行帧为 `response.create`。这个开关只作用于 OpenAI Responses 中转账号，和全局 `codex_force_websocket` 无关；Grok、Antigravity、Claude 不会走这条连接。握手失败返回上游状态或传输错误，不会改回 HTTP。生图请求仍走 HTTP。连接按账号、Base URL 和 API Key 隔离；带 `previous_response_id` 时优先复用产出该响应的连接。客户端 `GET /v1/responses` 也会选中已打开该开关的中转账号。
+
+原生 WebSocket 入口为 `GET /v1/responses`。客户端每轮发送 `response.create`；生成期间可发送带 `response_id` 和 `mode: "discard_partial_items"` 的 `response.interrupt`，网关将其路由到当前 WebSocket 上游租约，并保留确认与终态的原始顺序，详见 [Responses 兼容性](RESPONSES_COMPATIBILITY.md#websocket-流与续链)。实时单代理 GPT-6 WebSocket 轮次可用 `response.steer` 追加用户文字。涉及客户端工具或整轮缓冲时请等待当前轮结束，再用 `previous_response_id` 发起新的 `response.create`。`response.append` 仍不支持。通过校验与 API Key 限制后，较新的同 API Key、同渠道/分组路由作用域、同会话请求会抢占仍在运行的旧请求，并先取消旧上游以释放账号与并发位。相同 `stream_id`（含缺省流）内 FIFO，不同独立流可并行；每连接最多 16 个活动轮次、32 个命名流。每个 API Key 最多保留 64 条并发下游 WebSocket 连接，全局 4096 条；显式启用匿名访问时，匿名连接另按 IP 限制 16 条，超出返回 `503` 和 `Retry-After: 5`。命名流事件和请求级错误带回 `stream_id`，命名流请求错误或抢占不会关闭其他健康流，缺省流保留原有协议错误关闭行为。上游连接池按流隔离；同一客户端连接可从另一流已提交的 `store:false` 响应分叉，仍须命中完整缓存并满足授权范围，且指向同一父响应时仍可能等待上游原连接租约。不同 API Key 或不同路由作用域不会互相取消。只有 `prompt_cache_key`、显式会话头、`previous_response_id`、turn state、专用 affinity key 或可稳定派生的内容会话存在时才启用，纯 API Key 兜底身份不会把无关请求合并。Redis 模式支持跨实例抢占，Memory 模式仅在当前进程内生效。
 
 **响应示例:**
 
@@ -277,13 +366,16 @@ When a request is forwarded to the Codex upstream, both the HTTP body and every 
 
 **端点:** `POST /v1/images/generations`
 
-**Description:** OpenAI Images compatible endpoint. External requests use `gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` or `gpt-image-2.6` (dated snapshots and the `-2k` / `-4k` tier suffixes are supported). By default the request is converted to the Codex `/responses` flow along the `CLIProxyAPI/` and `sub2api/` path (the Responses bridge): the main model defaults to `gpt-5.6-luna` (the text model under System settings, Codex, Image generation is used first, then the environment variable `CODEX_IMAGES_MAIN_MODEL`; when the upstream rejects it the gateway retries with the drivers `gpt-5.5`, `gpt-5.6-terra`, `gpt-5.6-sol`, `gpt-6-astra` in that order), and the image model is written to `tools[0].model`. With `codex_images_native_enabled` on, synchronous requests use the native mode described below instead.
+**说明:** OpenAI Images 兼容入口。外部请求使用 `gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare`、`gpt-image-2.6-sunburst` 或 `gpt-image-2.6`（支持日期快照及 `-2k` / `-4k` 档位后缀），默认按 `CLIProxyAPI/` 与 `sub2api/` 的链路转换为 Codex `/responses`：主模型默认 `gpt-5.6-luna`（优先使用「系统设置 → Codex → 生图设置」中的文本模型，未配置时沿用环境变量 `CODEX_IMAGES_MAIN_MODEL`；被上游拒绝时按 `gpt-5.5` → `gpt-5.6-terra` → `gpt-5.6-sol` → `gpt-6-astra` 顺序换驱动重试），图像模型写入 `tools[0].model`。
 
-In the default Responses bridge mode, the Codex requests that the Images endpoints and background image jobs build do not set `reasoning.effort`: the upstream picks its default, because an explicit effort is now rejected as an unsupported image complexity ("Complexity 'medium' is not supported for this image model."). `reasoning.summary`, encrypted reasoning metadata and the image tool's `quality` keep their meaning.
+桥接模式和后台生图自动构造的 Codex 请求不强制 `reasoning.effort`，由上游选择默认值，避免显式 effort 被作为图片 complexity 拒绝。`reasoning.summary`、加密 reasoning 元数据及图片工具的 `quality` 参数保持原有语义。
 
-Codex/GPT 图片生成与编辑在 `stream=false` 或省略 `stream` 时，只返回最终 JSON，不发送 HTTP `102 Processing` 或提前提交 HTTP 200；`stream=true` 仍使用原有 SSE 心跳。`DOWNSTREAM_HTTP_KEEPALIVE_INTERVAL` 不再为这两个入口的 Codex/GPT 非流式分支提供保活。客户端和反向代理仍需给完整生成时长足够的等待/空闲超时；需要异步调用时可使用下文的图片任务接口。
+桥接模式下，Codex/GPT 图片生成与编辑在 `stream=false` 或省略 `stream` 时，只返回最终 JSON，不发送 HTTP `102 Processing` 或提前提交 HTTP 200；`stream=true` 仍使用原有 SSE 心跳。`DOWNSTREAM_HTTP_KEEPALIVE_INTERVAL` 不再为这两个入口的 Codex/GPT 非流式分支提供保活。客户端和反向代理仍需给完整生成时长足够的等待/空闲超时；需要异步调用时可使用下文的图片任务接口。Grok 图片分支不受此例外影响，仍保留既有 102 行为。
 
 GPT Image 2.5 / 2.6 支持 `auto`、`low`、`medium`、`high`、`xhigh`、`max`。质量参数原样传给图片工具；工作台切回旧型号时会将 `xhigh` / `max` 调整为 `high`。省略模型仍默认使用 `gpt-image-2`。`-2k` / `-4k` 是本项目的尺寸与超分别名，发往上游前会剥掉该后缀。
+
+桥接模式下，公共 Images 生图和编辑接口对有明确目标宽高的 `-2k` / `-4k` 输出支持 `upscale_fit`（JSON 字段或编辑表单字段）。默认 `pad` 保留完整构图并按需补透明边。传 `cover` 时居中裁剪并铺满目标画布。该参数仅用于网关后处理。
+
 
 直接使用 `/v1/responses` 时，文本主控放在顶层 `model`，图片模型放在 `tools[].model`；显式文本主控优先于后台生图设置及 `CODEX_IMAGES_MAIN_MODEL`。顶层 `model` 直接填图像模型时，则使用后台配置的文本主控。工具模型省略时仍补为 `gpt-image-2`。
 
@@ -301,7 +393,16 @@ Images 入口的 2.5/2.6 token 计费区分文本输入、图片输入与各自�
 }
 ```
 
-**精确尺寸:** 上游 Codex 把 `size` 当作提示，图片形状由驱动模型根据提示词决定，可能返回与请求不同的宽高比（例如请求 `1024x1024` 返回 `1536x1024`）。当 `size` 为显式 `WIDTHxHEIGHT` 时，`/v1/images/generations` 与 `/v1/images/edits`（JSON 和 multipart）会在上游请求中附加目标像素、方向和宽高比说明，并把每张结果图定稿为请求的精确尺寸。
+#### Codex 原生图片模式
+
+管理员开启 `codex_images_native_enabled` 后，外部 GPT 图片生成和编辑使用官方 Codex OAuth 账号池。网关分别向 `/backend-api/codex/images/generations` 和 `/backend-api/codex/images/edits` 发送 HTTP POST。API Key、预算、并发限制和显式模型映射仍然生效。工作台及异步任务使用原有桥接流程。协议依据为 [Codex rust-v0.173.0 的 Images 客户端](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/codex-api/src/endpoint/images.rs)。
+
+- 生成接受 JSON。编辑接受 JSON 的 `images[].image_url`，或 multipart 文件字段 `image` / `image[]`；上传文件按顺序转成 JSON 图片引用。原始提示词和显式的 `quality`、`size`、`output_format` 等参数发往上游。
+- 同步响应使用 `data[].b64_json`。`stream=false` 和 `response_format=b64_json` 可以省略，这两个参数由网关处理。流式、`partial_images`、`response_format=url`、遮罩、`file_id`、网关尺寸别名 `-2k` / `-4k` 和 `upscale_fit` 在此模式下会返回 HTTP 400。指定尺寸请使用基础图片模型并填写 `size`。
+- 上游最终响应保留状态码、响应体及上游返回的 `x-request-id` 和 `x-codex-imagegen-request-id`。没有符合条件的账号时返回 503；上游不支持请求时，调用方会收到错误。连接中断且处理结果不明时，网关结束此次调用，避免重复生成。
+- 用量详情分别展示请求模型、实际发送的图片模型和上游报告的图片模型。通用响应字段 `model` 单独展示；上游省略专用图片模型字段时显示“未报告”，省略 token 用量时仅记录可观察到的图片数量。桥接请求另外记录调用图片工具的文本模型。
+
+#### Grok 生图（grok-imagine 系列）
 
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -323,7 +424,7 @@ When an administrator turns on `codex_images_native_enabled` (System settings, C
 
 **端点:** `POST /v1/images/edits`
 
-**说明:** 支持 JSON `images[].image_url` 和 multipart `image` / `image[]` 上传。`mask.image_url` 或 multipart `mask` 可用于遮罩编辑(only for the gpt-image models in bridge mode; masks are rejected in native mode).
+**说明:** 支持 JSON `images[].image_url` 和 multipart `image` / `image[]` 上传。`mask.image_url` 或 multipart `mask` 可用于遮罩编辑（适用于 gpt-image 桥接模式）。
 
 **JSON 请求示例:**
 
@@ -870,7 +971,18 @@ How it works and what to expect:
 
 **端点:** `GET /v1/models`
 
-**说明:** 获取支持的模型列表。
+**说明:** 获取当前 API Key 可见的模型。第三方客户端可读取每个 `data[]` 条目上的两个可选字段来生成推理强度菜单，无需额外参数。
+
+| 字段 | 含义 |
+| --- | --- |
+| `supported_reasoning_levels` | 可选档位，例如 `[{"effort":"low","description":"Low reasoning"},{"effort":"high","description":"High reasoning"}]`。客户端将选中的 `effort` 用于 Chat Completions 的 `reasoning_effort` 或 Responses 的 `reasoning.effort`。 |
+| `default_reasoning_level` | 已公布档位中的默认项。字段缺失时，客户端可保留“上游默认”，并在调用时省略 Effort。 |
+
+对 Codex 和 Grok，同一模型能路由到多个账号时，只公布各账号共同声明、且网关可按所选值转发的档位。默认值也须一致。若有可路由账号缺少档位记录、凭据已更换或没有共同档位，条目仍然可见，两个字段省略。省略表示网关无法为这个 Key 给出可选菜单。`none` 只有被明确列出时才是可选档位。
+
+Antigravity 按该 Key 能访问的实际变体生成菜单。对新出现的 Gemini 和 Claude 系列，单个 OAuth 账号的目录须能确认至少两个档位，网关才会按基础模型名合并展示。权限过滤后即使只剩一个档位，也仍可用基础名调用。动态分组优先选用可访问的 `high`，否则按 `low`、`medium`、`high`、`xhigh` 的顺序选择第一个可用档位。原有固定档位 ID 仍可使用。详见 [Antigravity 动态分档](ANTIGRAVITY.md#discovering-new-reasoning-tiers)。
+
+普通列表只读取已有的账号能力记录。升级前的 Codex 快照可能合并了多次观察，需等待各候选账号重新获取清单；也可使用后台已有的逐账号模型同步。之后客户端重新加载模型即可读取已确认的档位。带 `client_version` 的请求继续返回 Codex 专用的 `models[]` 清单。
 
 **响应示例:**
 
@@ -971,7 +1083,46 @@ How it works and what to expect:
 
 任务详情包含配置版本、题目快照、请求及响应模型、推理强度、判定模式、最终输出、耗时、token 用量、错误、发起来源及自动处置。`source` 为 `manual` 或 `automatic`，时间使用 RFC3339。状态条只返回最近 20 条终态摘要及 `enabled`、`quality_paused`、`action`，存在运行中或当前可执行的排队任务时附带 `active_run_id` 和 `active_status`。关闭自动检测后，不可执行的自动排队任务不占用按钮的活动状态，仍可提交手动检测。
 
+#### 自适应降智检测配置
+
+`PUT /api/admin/intelligence-check/settings` 支持 `adaptive_enabled`、`pause_initial_seconds`、`pause_max_seconds`、`recovery_initial_seconds`、`recovery_min_seconds`。仍需提交当前 `revision` 和完整设置。字段语义、边界与兼容规则见 [自适应降智检测](INTELLIGENCE_BACKOFF.md)。检测 bars 增加 `probe_phase`、`next_interval_seconds`、`passed_streak`、`next_due_at`，用于展示退避或恢复确认进度。账号限流或额度耗尽、自动检测正在等待恢复时，`probe_phase` 为 `quota_wait` 且不返回 `next_due_at`。
+
 ### 账号管理
+
+#### OpenAI Responses 中转账号
+
+- `POST /api/admin/accounts/openai-responses`：创建 API Key 中转账号。
+- `PATCH /api/admin/accounts/:id/openai-responses`：更新该账号的连接配置。
+- `POST /api/admin/accounts/openai-responses/models`：预览上游模型列表，不保存账号配置。
+
+创建和更新请求支持以下账号设置。
+
+| 字段 | 允许值 | 说明 |
+|------|------|------|
+| `ignore_default_tier_downgrade` | 布尔值 | 仅用于自定义中转，默认关闭。上游回显 `default` 时，保留实际发出的 Fast / Ultrafast 计费档位。账号地址改变时省略该字段会清除旧选择。详见[中转计费设置](CONFIGURATION.md#中转账号的档位计费) |
+| `responses_identity_mode` | `codex`、`api` | `codex` 保持已有 Codex 兼容行为；`api` 不注入网关生成的 Codex 身份头和安装标识 metadata。创建时省略默认为 `codex`；更新时省略保留已有值；非法值返回 `400` |
+| `codex_client_metadata_mode` | `auto`、`always`、`off` | Codex 安装标识策略，仅在 `codex` 身份模式生效；`api` 模式仍保存原值 |
+| `codex_passthrough_mode` | `off`、`auto`、`always` | Codex 兼容模式的客户端身份透传策略；`api` 模式不使用该策略，仍保留实际调用方的身份信息 |
+| `responses_upstream_transport` | `http`、`websocket` | 上游传输方式，默认 `http`，独立于身份模式 |
+
+创建普通 API 中转账号的请求示例：
+
+```json
+{
+  "name": "Standard API",
+  "base_url": "https://api.openai.com",
+  "api_key": "YOUR_UPSTREAM_API_KEY",
+  "models": ["your-model"],
+  "proxy_url": "",
+  "responses_identity_mode": "api"
+}
+```
+
+账号详情（含 `include_details=true` 的列表）返回 `responses_identity_mode`，可按原值保存和读回。升级前没有此字段的账号继续使用 `codex`。
+
+模型列表预览请求也接受 `responses_identity_mode`。传入 `account_id` 时，省略该字段会继承账号已保存的值；新账号预览省略时使用 `codex`。预览显式指定的模式仅作用于此次模型获取，不修改现有账号。
+
+普通 API 模式保留实际调用方携带的身份头和 metadata，已有的调用方身份优先于账号身份类自定义头。它适用于 HTTP/SSE、上游 WebSocket、compact、账号测试和模型获取；从 Chat Completions 转入该账号的请求同样适用。此选项不改变 Codex OAuth 流程、上游授权或计费规则，也不代表全字段原样透传。界面和设置交互见[配置说明](CONFIGURATION.md#openai-responses-中转账号的请求身份)。
 
 #### HTML 动画降智检测
 
@@ -1283,6 +1434,26 @@ How it works and what to expect:
 
 #### POST /api/admin/accounts/codex/batch-models
 
+批量设置 Codex 账号的文本模型白名单。`ids` 和 `selector` 任选其一。用 `ids` 操作指定账号，用 `selector` 操作服务端按当前条件筛出的全部账号，可跨页。
+
+下面的请求给两个账号设置同一份手工名单。
+
+```json
+{ "action": "set", "ids": [12, 34], "models": ["gpt-5.4"] }
+```
+
+下面的请求逐个拉取所有 Free 账号的上游清单并保存。
+
+```json
+{ "action": "sync", "selector": { "channel": "codex", "plan": "free" } }
+```
+
+`set` 需要提供 `models`，空数组表示清空账号名单并恢复套餐继承。`sync` 可替换目标账号已有的手工名单，上游失败或返回空清单时保留原名单。添加 `?stream=true` 可通过 SSE 获取进度、逐号结果与成功/失败计数。
+
+单账号可通过 `POST /api/admin/accounts/:id/models/sync-upstream` 拉取清单。Codex 账号返回 `models` 和 `saved`。`saved: true` 表示已按自动同步设置保存。使用 `PATCH /api/admin/accounts/:id/models` 显式保存非空名单后，来源为 `manual`，后续自动同步将保留它。账号详情中的 `models_source` 区分 `manual` 和 `upstream`，清空账号名单后恢复套餐继承。
+
+#### POST /api/admin/accounts/grok/batch-models
+
 Sets the text model allowlist of Codex accounts in bulk. Provide either `ids` or `selector`. `ids` targets the listed accounts; `selector` targets every account the server matches with the current filter, across pages.
 
 The request below sets the same manual list on two accounts.
@@ -1319,6 +1490,247 @@ A single account can fetch its list through `POST /api/admin/accounts/:id/models
 此批量操作时，再次调用返回 409；客户端断开后取消查询和待处理任务。完成事件
 发出前会使账号列表与分析缓存失效，随后读取即可更新用量进度条。
 
+### Claude 凭据与原生 Messages
+
+Claude Code OAuth 账号使用原生 Anthropic Messages 上游，不会进入 Codex WHAM
+或 Responses 探针。以下端点均受现有 `X-Admin-Key` 管理鉴权保护；请求示例中的
+Token、授权码和账号 ID 仅为占位符，服务端不会在响应或日志中回显 access/refresh
+token。
+
+Claude 账号有三种凭据形态，记录在 `credentials.claude_auth_kind`，列表/详情响应以
+`claude_auth_kind` 回传，账号列表 `auth_kind` 筛选与 `summary.oauth / summary.setup_token / summary.api_key`
+按此区分：
+
+- `oauth`：完整 Claude Code OAuth，`access_token + refresh_token`，AT 临期自动续期，
+  可读 profile / 官方 usage 端点；历史账号未写该键时一律视为 `oauth`。
+- `setup_token`：官方 `claude setup-token` 同款长效令牌（`sk-ant-oat01-…`），仅
+  `user:inference` scope，有效期 1 年，没有 refresh token，到期只能重新授权；用量改由
+  原生 Messages 探针采样，套餐信息缺省。适合批量号池。
+- `api_key`：Anthropic 或 Messages 兼容服务的 API Key，必填 `api_key` 与 `base_url`；
+  无 OAuth 刷新和订阅用量采样。`base_url` 支持路径前缀和末尾 `/v1`，移除尾部斜杠，
+  已含 `/v1` 时不重复追加。拒绝 URL 中的用户名/密码、query 和 fragment；允许 HTTP 和私网服务。
+  列表/详情返回 `claude_base_url`，按 `auth_kind=api_key` 筛选。
+
+API Key 请求体原样转发，不应用 Claude Code 指纹、客户端平台/版本策略或 OAuth 的
+`ClaudeSecurityConfig` 请求上限与字段净化；网关通用鉴权、限流和提示词过滤仍生效。
+
+#### POST /api/admin/accounts/claude/oauth/auth-url
+
+创建一次性 PKCE 登录会话，返回授权地址与 `state`。请求体可选 `{"mode":"oauth"|"setup_token"}`，
+默认 `oauth`；`setup_token` 只申请 `user:inference` 并在交换时请求 1 年有效期。回调地址
+为托管页 `https://platform.claude.com/oauth/code/callback`，授权后页面直接展示 `code#state`
+供复制（响应同时回传 `mode` 与 `redirect_uri`）。`state` 默认 15 分钟有效且只能兑换一次。
+
+#### POST /api/admin/accounts/claude/oauth/exchange-code
+
+使用 `state` 与回调 `code`（接受 `code#state`、纯 code 或整条回调 URL）换取 Claude
+凭据并入库，形态沿用生成链接时的 `mode`。可选 `proxy_url`、`use_proxy_pool`、
+`timezone` 和 `name`；入库后会异步执行一次受控原生 Messages 用量采样。
+
+#### POST /api/admin/accounts/claude/oauth/exchange-session-key
+
+用从已登录 claude.ai 浏览器复制的 `session_key`（sessionKey cookie，接受
+`sessionKey=...` 整段）一键换号：服务端代替浏览器完成组织选择、PKCE 授权与 token
+交换后直接入库，`mode` 同上决定换出 OAuth 凭据或 Setup Token。sessionKey 不落库、
+不回显，换号成功后即可作废。前两步打 claude.ai 网页端，走账号代理并使用浏览器指纹
+客户端；401/403 表示 sessionKey 失效，3xx 视为被 Cloudflare 拦截。
+OAuth 刷新省略 `scope`，沿用最初授予的权限，避免把网页授权的较窄范围扩成完整 CLI 范围。
+
+#### POST /api/admin/accounts/claude/import
+
+直接导入 `cmd/claude_login -out` 生成的 JSON，或下面导出端点生成的 version 1
+Claude 凭据。同时接受单对象、对象数组和 `{"accounts":[...]}`。单对象保持历史
+`{message,id,email}` 响应，批量导入返回 `total`、`imported`、`failed` 与逐账号
+`items/warnings`。`auth_kind` 允许 `oauth`（默认，`refresh_token` 必填，`access_token` 可缺省——
+缺省时服务端先用 RT 走 refresh 授权换出 AT 并补齐邮箱/账号 UUID/套餐，RT 无效返回
+502）、`setup_token`（只需 `access_token`，`expires_at` 缺省为 1 年）或 `api_key`；未声明
+`auth_kind` 且没有 `refresh_token` 的文档仅当 `access_token` 形如 `sk-ant-oat01-`
+才按 `setup_token` 接受。模型列表仅允许 `claude-*`；API Key 自动发现会过滤兼容网关返回的其他模型。
+
+API Key 导入示例：
+
+```json
+{"auth_kind":"api_key","api_key":"example-key","base_url":"https://gateway.example/v1","name":"Messages gateway"}
+```
+
+API Key 账号还可选配置两项客户端请求特征（默认都不启用，出站保持"按原始内容转发"）：
+
+- `custom_headers`：账号级自定义出站请求头（对象），附加到该账号的每个上游请求
+  （含 `/v1/models` 模型发现），可显式指定 `User-Agent`。模型请求中的同名头会被全局请求头配置覆盖。
+  `Authorization`、`x-api-key`、`Content-Type`、`Content-Length`、`Host`、`Accept`、
+  `Accept-Encoding`、`Transfer-Encoding`、`Connection` 为网关保留头，出现即返回 400。
+  `PATCH /api/admin/accounts/:id/scheduler` 的 `custom_headers` 对 API Key 账号执行同样校验，
+  传 `null` 清空。
+- `claude_fingerprint_mode`：Claude Code 客户端身份仿真。空（默认）= 透传，只保留下游
+  `User-Agent`（缺失时为 `Codex2API`）；`force` = 始终携带 Claude Code CLI 的基础身份头
+  （`User-Agent: claude-cli/<版本> (external, cli)`、`X-App`、`X-Stainless-*`、
+  `X-Stainless-Retry-Count/Timeout`、`anthropic-dangerous-direct-browser-access`）；
+  `preserve` = 下游是真实 Claude Code CLI 时保留其身份头、缺失才补齐，非 CLI 客户端按 `force` 处理。
+  只改请求头，不复制 OAuth 会话状态、系统提示词或 `metadata` 身份，也不改变 `x-api-key` 鉴权；
+  `custom_headers` 中的同名头优先于仿真值。该字段对 API Key 账号不继承 OAuth 的全局默认。
+
+```json
+{"auth_kind":"api_key","api_key":"example-key","base_url":"https://gateway.example/v1","claude_fingerprint_mode":"force","custom_headers":{"X-Gateway-Tenant":"team-a"}}
+```
+
+裸 RT 导入在刷新前检查已存凭据，命中直接返回 409；有运行时账号池时，与后台刷新使用同一刷新租约。
+
+#### POST /api/admin/accounts/claude/import-tokens
+
+（旧名 `/import-setup-tokens` 仍可用。）批量粘贴令牌：`text`（任意分隔的自由文本）
+与 `tokens` 数组都会按前缀抽取、保序去重，单次最多 200 枚。`sk-ant-oat01-` 按
+`setup_token` 长效令牌入库；`sk-ant-ort01-` 是 OAuth refresh token，入库前先刷新换出
+AT，按 `oauth` 形态保存，备注默认取邮箱。可选 `name`（Setup Token 的备注前缀，默认
+`claude`，按现有 `<prefix>-N` 最大序号继续编号；单枚且给了 `name` 时直接用作备注）、
+`proxy_url` / `use_proxy_pool`（代理池模式下每枚令牌各取一条）、`timezone`、
+`group_refs`。返回与批量导入相同的 `total/imported/failed/items`；同一令牌（Setup
+Token 按 AT、Refresh Token 刷新前按原 RT，刷新后再按账号 UUID/RT）已存在返回 409（多枚时逐项失败）。
+
+导入文件可恢复账号名称、代理、时区、标签、启用状态、账号级指纹模式和受限身份头。
+分组使用 `group_refs: [{"name":"...","channel":"claude"}]` 按名称映射；不会复用
+另一实例的数字分组 ID，不存在的组会作为 warning 返回且不会自动创建。锁定、冷却和
+历史用量属于目标实例运行状态，不随凭据迁移。
+
+#### GET /api/admin/accounts/claude/export
+
+导出管理员专用的完整 Claude 凭据。`ids=1,2` 可精确选择账号，省略时导出全部；
+`filter=all|healthy` 控制是否只包含当前健康账号；`format=auto|json|zip` 控制输出格式
+（默认 auto：单条 JSON、多条 ZIP；`format=json` 可得到可直接再次导入的对象数组）。响应设置 `Content-Disposition`、实际数量
+`X-Export-Count`、`Cache-Control: no-store, max-age=0`、`Pragma: no-cache` 和
+`X-Content-Type-Options: nosniff`。
+
+version 1 文档包含 `type=claude`、`auth_kind`（`oauth`、`setup_token` 或 `api_key`，后两者 `refresh_token` 为空）、access/refresh token、账号 ID、
+过期时间、套餐、模型、代理、时区、`claude_fingerprint_mode`、标签、启用状态及
+`group_refs`。`fingerprint_headers` 允许 `User-Agent`、`X-App` 和
+`X-Stainless-*` 身份头，以及可选的 `claude_device_id` 账号身份元数据；后者兼容键名大小写，
+在导入、导出及时区指纹重建时保留，仅用于请求体中的设备身份，不作为 HTTP 头发送。
+`fingerprint_headers` 不包含 `Authorization`、Cookie、API Key 或其它自定义头。
+`api_key` 形态会在凭据字段中导出 `api_key` 和 `base_url`，用于完整恢复账号。下载内容为明文高敏凭据，下载后应立即加密保存或在迁移完成后删除。
+
+#### POST /api/admin/accounts/:id/claude/models
+
+刷新单个 Claude 账号的上游模型目录并保存到账号凭据。该操作只接受 Claude OAuth
+账号，返回 `models` 与 `count`。
+
+#### POST /api/admin/accounts/claude/models/refresh
+
+批量刷新启用的 Claude 账号模型目录，返回 `refreshed`、`failed` 和去重后的
+`model_count`。单账号失败不会回滚其他成功结果。
+
+#### POST /api/admin/accounts/:id/models/sync-upstream
+
+只读拉取指定 Claude 账号的上游模型目录，不覆盖账号白名单。确认后可用下面的
+PATCH 端点保存。
+
+#### PATCH /api/admin/accounts/:id/models
+
+设置账号级 Claude 模型白名单。非空数组只能包含 `claude-*` 模型；传空数组清除
+覆盖，恢复按账号目录/默认目录准入。服务端会拒绝跨 provider 的模型名。
+
+```json
+{
+  "models": ["claude-haiku-4-5", "claude-sonnet-4-5"]
+}
+```
+
+#### POST /api/admin/accounts/:id/usage/refresh
+
+执行一次有界的原生 Messages 用量探针，返回 5 小时/7 天窗口、重置时间和
+`claude_usage_probe_at` / `claude_usage_probe_error`。缺少上游用量头时仍记录采样
+时间；失败不会把未知用量伪造成 `0%`。
+
+Claude 账号详情还会返回脱敏的 `claude_user_agent` 指纹摘要；不会返回 OAuth token，
+也不会把任意自定义请求头暴露给管理页面。
+
+#### POST /api/admin/accounts/:id/models/probe
+
+只读并发探测账号可见的 `claude-*` 文本模型，返回 `available` 与逐模型
+`outcome`（`available`、`unsupported`、`throttled`、`error`）。模型探测不会写入
+账号冷却、错误或调度状态；追加 `?stream=true` 可接收 SSE 进度。
+
+#### GET /api/admin/accounts/:id/test
+
+执行一次手动原生 Messages 测连并以 SSE 返回 `test_start`、`content`、`diagnostics`、
+`error`、`test_complete`。与只读模型探测不同，手动测连会同步真实账号的用量/限流与错误
+状态；上游明确 rejected/耗尽时不会被“成功”结果清除。
+
+Claude 测连的 `diagnostics` 对象包含本次上游 HTTP 状态、响应头耗时、首段文本/思考
+内容耗时、总耗时（均为毫秒）、请求/响应模型、实际使用的指纹模式，以及可观测到的
+Request ID、Organization ID、Message ID、结束原因和错误类型。`usage` 保留原生
+`input_tokens`（未缓存输入）、`output_tokens`、缓存读取/写入及 5m/1h 缓存写入明细；
+流式累计用量按最新值更新，不重复相加。未观测到的字段省略，不以零代替。
+
+`response_headers` 是经过白名单筛选的诊断响应头（限流、请求标识等，不含 Cookie 或
+认证头），`response_body` 是已读取的 JSON/SSE 脱敏预览，最多 64 KiB；截断时
+`body_truncated=true`。成功和失败均可携带诊断信息。最终 `diagnostics` 事件可能位于
+`test_complete`/`error` 之后，客户端应读到 SSE 关闭再刷新账号快照。
+
+Claude 模型探测和连接测试的输出预算默认 4096；配置了正数 `max_output_tokens` 时取两者
+较小值，`0` 表示不设应用层上限。完整响应只有 thinking 时也可通过；流式响应仍要求终止
+事件，空响应或错误不能算成功。测试预算不等于实际消耗，实际输出可能包含 thinking token。
+
+#### GET/PUT /api/admin/settings/claude-config
+
+读取或更新 Claude 全局默认配置：`fingerprint_mode`（`preserve`/`force`）、
+`default_timezone` 与 `session_window_limit`。账号级调度设置可覆盖这些默认值；
+更新会热应用到运行时且不会改变 OAuth token。`force` 会把最终 User-Agent 与
+X-Stainless 身份头收敛为账号绑定指纹；显式修改账号时区会轮换该账号的身份指纹，
+最终上游 User-Agent 会写入 UsageLog 审计字段。
+
+### Antigravity 凭据与状态管理
+
+Every endpoint in this section is registered under the existing `/api/admin` authentication middleware and requires the configured admin secret.
+
+#### GET /api/admin/accounts/antigravity/export
+
+Downloads active Antigravity credentials. Optional `ids=1,2` selects accounts; omitting it exports all active Antigravity accounts. A single match returns `application/json; charset=utf-8`; multiple matches return `application/zip`, one sanitized-name JSON member per account. Responses set `Content-Disposition: attachment`, `X-Export-Count` to the actual number of exported credentials, `Cache-Control: no-store, max-age=0`, `Pragma: no-cache`, and `X-Content-Type-Options: nosniff`. No match (including a wrong-channel-only selection) returns `404`.
+
+The response is intentionally secret-bearing and is accepted by the Antigravity batch importer for backup restoration. OAuth JSON includes usable access/refresh/ID tokens and OAuth client metadata. API-key JSON explicitly includes `auth_kind: "api_key"`, `api_key`, declared models, model mapping, and the exported enabled state. Never log, cache, or expose this download to non-admin callers.
+
+Unlike the other export endpoints, `include_proxy` defaults to **enabled** here: this channel has always emitted the account's bound `proxy_url`, and dropping it would silently break the round-trip of existing backups. Pass `include_proxy=0` to exclude it. When enabled, entries also carry `proxy_label` and `proxy_enabled`; proxy URLs frequently embed credentials, so treat the download accordingly. The importer registers those proxies into the proxy table only when its own `import_proxy` flag is set — see [proxy_pool.md](proxy_pool.md#随账号导出导入迁移代理绑定).
+
+#### POST /api/admin/accounts/antigravity/models
+
+Pass `{"auth_kind":"api_key"}` to preview the local [Gemini Interactions catalog](ANTIGRAVITY.md#gemini-interactions-with-an-api-key). An optional `models` array narrows the preview. The response lists callable gateway IDs. An API Key account detail also includes `antigravity_declared_models` when explicit declarations exist. Saving these declarations preserves fixed-tier restrictions. This preview does not call Google.
+
+#### GET /api/admin/accounts/:id/antigravity/state
+
+Returns persisted sanitized state without an upstream call:
+
+```json
+{
+  "account_id": 42,
+  "credential_generation": 3,
+  "credential_kind": "api_key",
+  "catalog": {
+    "models": ["gemini-3.5-flash-lite"],
+    "source": "declared",
+    "verified": false,
+    "synchronized": true
+  },
+  "identity": {
+    "status": "not_applicable",
+    "email_verified": false,
+    "subject_known": false,
+    "project_status": "not_applicable"
+  },
+  "capabilities": [],
+  "warnings": ["API-key catalog is local and unverified; run an explicit capability probe before claiming Interactions compatibility"]
+}
+```
+
+OAuth state can additionally include sanitized `permissions`, `quota`, project status/ID, synchronization timestamps, and explicit capability observations. Tokens, client secrets, and API keys are never returned.
+
+#### POST /api/admin/accounts/:id/antigravity/sync
+
+OAuth accounts refresh/synchronize the read-only Google identity, project, entitlement, quota, and model control plane. API-key accounts perform no remote catalog/control-plane verification; the response uses `remote: false`, `verified: false`, and `catalog_source: "declared"` or `"default"`.
+
+#### POST /api/admin/accounts/:id/antigravity/capabilities/probe
+
+Explicitly performs one bounded non-stream generation request against the first configured/default model and persists the result under the current credential generation. This action consumes minimal generation quota and never runs during ordinary state reads or sync. API Key Interactions compatibility is `verified: true` only for a completed JSON response containing nonempty output text. The probe never follows continuation tokens. A truncated response can remain unverified even with a valid credential. Error responses return a sanitized observation/warning without tokens or keys.
+
+Wrong-channel accounts return `400`; missing accounts return `404`; a concurrent credential generation change returns `409`.
+
 #### POST /api/admin/accounts
 
 添加 Refresh Token 账号（支持批量）。
@@ -1343,10 +1755,10 @@ A single account can fetch its list through `POST /api/admin/accounts/:id/models
 | name          | string | 否   | 账号名称，批量时自动追加序号，默认 `account-{n}`       |
 | refresh_token | string | 是   | Refresh Token，多个用 `\n` 换行分隔（单次最多 100 个） |
 | proxy_url     | string | 否   | 代理 URL                                               |
-| timezone | string | 否 | IANA time zone for newly created accounts, such as `Asia/Tokyo`. Empty means no binding; new accounts of the same batch share the value. |
+| timezone | string | 否 | 新建账号的 IANA 时区，如 `Asia/Tokyo`。留空表示不绑定，同批次的新账号共用该值。 |
 | custom_headers | object | 否   | 自定义上游请求头；`Chatgpt-Account-Id` 用于指定目标工作区 |
 
-The time zone takes effect before the account first enters the pool. Repeated imports and re-authorization keep the time zone of an existing account. The single and batch Agent Identity creation endpoints accept the same `timezone` field.
+时区在账号首次入池前生效。重复导入和重新授权会保留已有账号的时区。Agent Identity 单条及批量新增接口也接受相同的 `timezone` 字段。
 
 同一份 RT 可以分别以“默认工作区”和多个 `Chatgpt-Account-Id` 路由加入账号池。额度、冷却、调度和统计按账号记录独立维护；同一登录身份下的相同目标工作区仍会去重。
 
@@ -1416,7 +1828,7 @@ curl -X POST http://localhost:8080/api/admin/accounts \
 | name         | string | 否   | 账号名称，批量时自动追加序号，默认 `at-account-{n}`   |
 | access_token | string | 是   | Access Token，多个用 `\n` 换行分隔（单次最多 100 个） |
 | proxy_url    | string | 否   | 代理 URL                                              |
-| timezone | string | 否 | IANA time zone for newly created accounts, such as `Asia/Tokyo`. Empty means no binding; new accounts of the same batch share the value. |
+| timezone | string | 否 | 新建账号的 IANA 时区，如 `Asia/Tokyo`。留空表示不绑定，同批次的新账号共用该值。 |
 | custom_headers | object | 否 | 自定义上游请求头；`Chatgpt-Account-Id` 用于指定目标工作区 |
 
 同一个 AT 可以按不同目标工作区保存为多条独立路由。对于无法从 AT 解析登录身份的情况，系统至少会按“AT 原文 + 目标工作区”避免同一路由重复写入。
@@ -1579,11 +1991,11 @@ data: {"type":"diagnostics","codex_diagnostics":{"model":"gpt-5.5","http_status"
 
 #### POST /api/admin/accounts/import
 
-批量导入账号（支持 TXT/JSON/AT-TXT 三种格式）。This plain API keeps its existing semantics: conflicts are checked within a single request and independent requests are not correlated; an explicit import of an unambiguous OAuth identity can still update an existing account.
+批量导入账号（支持 TXT/JSON/AT-TXT 三种格式）。此普通 API 保留原有语义：单次请求内检查冲突，不关联独立请求；显式导入无歧义的 OAuth 身份仍可更新已有账号。
 
-When the admin page imports Codex JSON or JSON AT files across several batches, it uses the separate internal session route `/api/admin/accounts/folder/import`. After the server has received all files, it checks every batch against the existing credential parsing and effective workspace routing: when the same email and workspace map to different credentials, the whole group is skipped and no existing account is overwritten; the same identity with the same credential is processed once; records without conflicts are imported as usual. A backend that does not support the session is never replaced by the plain API, so the first batch is not written before the rest.
+管理页跨批导入 Codex JSON/JSON AT 时，使用独立的内部会话路由 `/api/admin/accounts/folder/import`。服务端收齐文件后，按现有凭据解析和有效工作区路由检查全部批次：同一邮箱和工作区对应不同凭据时，整组跳过，不覆盖已有账号；同身份同凭据只处理一次；无冲突记录照常导入。旧后端不支持该会话时，不回退到普通 API，因此不会先写入首批。
 
-The admin page sends at most 100 files per batch and at most 150 MiB across several files; a single file above 150 MiB is sent alone and stays subject to the existing request body limit. A session holds at most 100 batches. One service instance stages at most 4 sessions at once and shares a 400 MiB staging budget (file bytes plus parsed record overhead). Requests of one session must reach the same instance and use the same admin key; after 5 idle minutes or an instance restart the import must be started again. Staging, preflight and cancellation before commit write no accounts or proxies. The commit writes batch by batch and is not a cross-batch transaction: a later failure or cancellation does not roll back batches already committed.
+管理页每批最多 100 个文件，多个文件合计最多 150 MiB；超过 150 MiB 的单个文件单独发送，仍受既有导入请求体上限约束。一次会话最多 100 批；同一服务实例最多同时暂存 4 个会话，共享 400 MiB 的暂存预算（含文件字节和解析记录的开销）。同一会话的请求须到达同一实例，并使用同一管理密钥；空闲 5 分钟或实例重启后须重新导入。暂存、预检及提交前取消不会写入账号或代理；提交按批写入，不是跨批事务，后续失败或取消不会回滚已提交批次。
 
 **请求:**
 
@@ -1597,7 +2009,7 @@ The admin page sends at most 100 files per batch and at most 150 MiB across seve
 | file         | file   | 是   | 上传文件（最大 20MB，JSON 格式支持多文件） |
 | format       | string | 否   | 文件格式：`txt`（默认）、`json`、`at_txt`  |
 | proxy_url    | string | 否   | 代理 URL                                   |
-| timezone | string | 否 | IANA time zone for newly created accounts, such as `Asia/Tokyo`. Empty means no binding; new accounts of the same batch share the value. |
+| timezone | string | 否 | 新建账号的 IANA 时区，如 `Asia/Tokyo`。留空表示不绑定，同批次的新账号共用该值。 |
 | import_proxy | bool   | 否   | 采用文件内携带的代理，并注册进代理池       |
 
 **import_proxy 说明:**
@@ -1820,11 +2232,128 @@ data: {"type":"complete","current":3,"total":3,"success":2,"failed":1}
 }
 ```
 
+### Kiro 账号与渠道设置
+
+以下接口都挂在 `/api/admin` 鉴权中间件下，需要管理密钥。完整说明见 [KIRO.md](KIRO.md)。
+
+#### POST /api/admin/accounts/kiro/import
+
+自动识别 kiro.rs `credentials.json`、Kiro IDE `kiro-auth-token.json` 与 Kiro Account Manager 导出三种格式，逐个换票、补全 profile ARN、额度与模型目录后入库；单项失败不影响其他项。
+
+```json
+{ "content": "<JSON 字符串或对象>", "name": "可选", "proxy_url": "可选", "use_proxy_pool": false }
+```
+
+```json
+{ "imported": 1, "failed": 0, "results": [{ "index": 0, "id": 12, "email": "user@example.com" }] }
+```
+
+#### GET /api/admin/accounts/kiro/export
+
+`format=kam`（默认，Kiro Account Manager 格式）或 `format=kiro-rs`（kiro.rs `credentials.json` 数组）；`ids=1,2` 可选。响应含明文令牌，带 `Content-Disposition: attachment` 与 `Cache-Control: no-store, max-age=0`，可原样导回。
+
+#### POST /api/admin/accounts/kiro/social/auth-url 与 /social/exchange
+
+`auth-url` 返回 `{ "auth_url", "session", "redirect_uri" }`。用户在浏览器完成 Google / GitHub 登录后，把地址栏里的 localhost 回调 URL 提交给 `exchange`：
+
+```json
+{ "session": "<auth-url 返回的 session>", "callback_url": "http://127.0.0.1:3128/oauth/callback?code=...&state=..." }
+```
+
+#### POST /api/admin/accounts/kiro/device/start 与 /device/poll
+
+`start` 默认走 AWS Builder ID；Enterprise 传 `{ "start_url": "https://d-xxxx.awsapps.com/start", "region": "us-east-1" }`。返回 `{ "session", "user_code", "verification_uri_complete", "interval", "expires_at" }`。`poll` 传 `{ "session" }`，未授权时返回 `{ "status": "pending" }`，完成后返回 `{ "status": "completed", "id", "email" }`。
+
+#### POST /api/admin/accounts/:id/kiro/sync 与 /accounts/kiro/sync
+
+同步单个或全部启用的 Kiro 账号的额度快照与模型目录。单号返回 `{ "usage": {...}, "models": [...] }`，全量返回 `{ "refreshed", "failed" }`。后台每 30 分钟自动执行一次全量同步。
+
+#### GET / PUT /api/admin/settings/kiro
+
+```json
+{ "api_domain": "amazonaws", "cache_simulation": false }
+```
+
+`api_domain` 只能是 `amazonaws`（`q.{region}.amazonaws.com`）或 `kiro`（`*.kiro.dev`）；`cache_simulation` 开启后，上游未给精确用量时按 `cache_control` 断点估算 cache 读写拆分。PUT 只更新出现的字段，保存后立即生效。
+
+Kiro 渠道的连通性测试默认模型、测活内容与并发在 `PUT /api/admin/settings/channel-tests` 的 `kiro` 字段里配置；账号列表、启停、删除、测连、质量测试、降智检测、分组与代理沿用通用账号接口，渠道参数为 `channel=kiro`。
+
+### OpenCode 渠道
+
+OpenCode 渠道支持 **OpenCode Go 订阅版**（`mode: "go"`，默认地址 `https://opencode.ai/zen/go/v1`，带 `rolling` / `weekly` / `monthly` 额度窗口）与 **OpenCode Zen 按量付费**（`mode: "zen"`，默认地址 `https://opencode.ai/zen/v1`）。同一个账号池同时服务 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`（以及 `/v1/models`），按模型协议规则自动路由到对应原生端点或执行协议转换；对 Go 模式自动注入 `X-OpenCode-Session`，并使用 `User-Agent: opencode/<version>`（可通过环境变量 `OPENCODE_USER_AGENT_VERSION` 覆盖）以通过 Cloudflare WAF。
+
+#### POST /api/admin/accounts/opencode
+
+新增单个 OpenCode 账号。`api_key` 必填；`mode` 为 `go`（默认）或 `zen`。创建时可选自动同步模型目录与 Go 用量快照（`auto_sync: true`，默认开启）。
+
+```json
+{
+  "name": "OpenCode Go #1",
+  "email": "user@example.com",
+  "api_key": "sk-...",
+  "mode": "go",
+  "base_url": "https://opencode.ai/zen/go/v1",
+  "anthropic_base_url": "https://opencode.ai/zen/go",
+  "proxy_url": "http://127.0.0.1:7890",
+  "models": ["glm-5.3", "kimi-k2.5"],
+  "model_mapping": "claude-opus-4-6=minimax-m2.7",
+  "protocol_rules": [
+    { "pattern": "minimax-*", "protocol": "anthropic" },
+    { "pattern": "gpt-*", "protocol": "responses" }
+  ],
+  "custom_headers": { "X-Custom": "value" },
+  "auto_sync": true
+}
+```
+
+#### PUT /api/admin/accounts/:id/opencode
+
+更新指定 OpenCode 账号的名称、邮箱、API Key（留空不修改）、模式（`go`/`zen`）、Base URL、Anthropic Base URL、代理、模型白名单、模型映射、协议路由规则和自定义请求头。
+
+管理后台在新增或编辑 Go / Zen 账号时可以拉取模型列表，搜索并选择该账号要开放的模型。例如，发送 `{"models":["glm-5.3"]}` 后，该账号只为这个模型提供路由。之后上游目录增加模型，已保存的白名单仍然有效。省略 `models` 会保留原配置，传入 `{"models":[]}` 会恢复跟随账号目录。
+
+#### POST /api/admin/accounts/opencode/models
+
+预览上游模型目录，供保存账号前选择模型。已有账号传入 `{"account_id":123}`，服务端使用该账号已保存的连接配置。新账号或使用新 Key 预览时传入 `api_key`，可同时指定 `mode`、`base_url`、`proxy_url` 和 `custom_headers`。
+
+响应示例为 `{"models":["glm-5.3","kimi-k2.5"]}`。预览只读取上游目录。使用新增或更新账号接口提交所选的 `models` 后，白名单生效。
+
+#### POST /api/admin/accounts/opencode/import
+
+批量导入 OpenCode 账号。自动识别以下格式，并在入库前按 API Key 指纹去重：
+
+- 纯文本逐行：`sk-...` 或 `名称,sk-...`
+- JSON 对象或数组（含 `api_key`、`mode`、`base_url` 等字段）
+- Sub2API 导出的 `opencode_go` 数据 JSON
+
+```json
+{
+  "content": "<文本或 JSON 字符串>",
+  "mode": "go",
+  "base_url": "可选",
+  "proxy_url": "可选",
+  "auto_sync": true
+}
+```
+
+#### GET /api/admin/accounts/opencode/export
+
+导出 OpenCode 账号（支持 `?ids=1,2` 指定 ID）。响应为 JSON 附件，含明文 API Key，带 `Content-Disposition: attachment` 与 `Cache-Control: no-store, max-age=0`，可原样导回。
+
+#### POST /api/admin/accounts/:id/opencode/sync 与 /accounts/opencode/sync
+
+同步单个或全部启用 OpenCode 账号的模型目录（`/models`）；Go 模式同时抓取 `/usage` 的 `rolling` / `weekly` / `monthly` 额度快照。后台同步任务每 5 分钟检查并按 5 分钟最小间隔 / 15 分钟保底间隔自动刷新活跃 Go 账号用量。
+
+OpenCode 渠道的连通性测试配置位于 `PUT /api/admin/settings/channel-tests` 的 `opencode` 字段；账号列表、启停、删除、测连、质量测试、降智检测、分组与代理沿用通用账号接口，渠道参数为 `channel=opencode`。
+
 ### 用量统计
 
 #### GET /api/admin/usage/stats
 
-获取使用统计。
+获取使用统计。默认统计本地当天，指定 RFC3339 的 `start`、`end` 后，`today_*` 表示所选区间（含开始、不含结束）。区间统计支持 `channel` 和日志的账号、密钥、模型、端点、搜索、流式等维度筛选，排除内部请求与 499，忽略状态类筛选。传入 `detail=summary` 可跳过分项统计。
+
+- **Token 缓存命中率**用于仪表盘和成本分析，按 `today_cached_tokens / today_input_tokens × 100%` 计算。输入总量已经包含缓存读取，输入为零时显示 0%。短请求按实际输入量计入。
+- **请求命中率**用于请求构成，`today_cache_rate` 表示区间内 `cached_tokens > 0` 的请求占比，`total_cache_rate` 表示累计请求命中率。两者均为 0 到 100 的百分数。`feature_stats.cache_hit_requests` 是区间内命中缓存的请求数。
 
 **响应:**
 
@@ -1834,6 +2363,10 @@ data: {"type":"complete","current":3,"total":3,"success":2,"failed":1}
   "total_tokens": 500000,
   "today_requests": 500,
   "today_tokens": 25000,
+  "today_input_tokens": 20000,
+  "today_cached_tokens": 18000,
+  "today_cache_rate": 60,
+  "feature_stats": { "cache_hit_requests": 300 },
   "rpm": 50,
   "tpm": 2500,
   "error_rate": 0.02
@@ -1905,28 +2438,32 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
 
 #### GET /api/admin/usage/chart-data
 
-获取图表聚合数据。
+获取分时趋势与模型排行。维度筛选和请求纳入范围与 `/api/admin/usage/stats` 一致。每个时间桶的 Token 缓存命中率为 `cached_tokens / input_tokens × 100%`。计算整个区间时先分别汇总缓存量与输入量，再相除。
 
 **查询参数:**
 
 - `start`: RFC3339 开始时间
 - `end`: RFC3339 结束时间
 - `bucket_minutes`: 聚合桶大小（默认 5）
+- `channel`、`account_id`、`api_key_id`、`model`、`endpoint`、`q`、`stream` 等维度筛选均可选。
 
 **响应:**
 
 ```json
 {
-  "buckets": [
+  "timeline": [
     {
-      "time": "2024-01-01T12:00:00Z",
+      "bucket": "2024-01-01T12:00:00Z",
       "requests": 50,
-      "tokens": 2500,
-      "latency_ms": 500
+      "input_tokens": 2000,
+      "cached_tokens": 1800,
+      "output_tokens": 500,
+      "avg_latency": 500
     }
   ],
-  "total_requests": 1000,
-  "total_tokens": 50000
+  "models": [
+    { "model": "gpt-5.5", "requests": 50, "tokens": 2500 }
+  ]
 }
 ```
 
@@ -2065,27 +2602,27 @@ HTTP `/v1/*` 响应的 `X-Codex2API-Request-ID` 对应下方可检索的 `reques
 }
 ```
 
-#### Fixed 7-day cycles for API keys
+#### API Key 的固定 7 天周期
 
-The key-level `limits.cost_limit_7d` and `limits.token_limit_7d` use a fixed 168-hour cycle that starts at key creation, or at the most recent ordinary quota reset if one was performed. At each cycle boundary the 7-day billed cost and token usage drop to zero as a whole, and unused quota does not carry over to the next cycle. Time keeps advancing even if the whole cycle had no requests, and later requests count in the cycle they fall into. Quota is not released gradually by the time of each individual charge inside a cycle.
+Key 级 `limits.cost_limit_7d` 和 `limits.token_limit_7d` 使用固定 168 小时周期，从 Key 创建时间开始计算；如果执行过普通额度重置，则以最近一次普通重置时间为起点。每到周期边界，7 天计费用量和 Token 用量整体归零，未用额度不累积到下一周期。即使整个周期都没有请求，时间也照常推进，后续请求按当时所在周期计数。周期内不会按每笔消费发生时间逐步释放额度。
 
-An automatic cycle change only updates the 7-day window; it does not clear the cumulative `quota_used` and does not touch the 5-hour, 30-day, calendar-day or account/group limits. The 5-hour and 30-day windows remain rolling windows. In the self-service usage response `usage.windows.last_7d.window_kind` is `fixed` and `reset_at` is the time of the next full reset; no per-charge `decay_at` is returned. This is the downstream key's own cycle and never reads or changes the upstream account's reset time.
+自动换周只更新 7 天窗口口径，不清零累计 `quota_used`，也不改动 5 小时、30 天、自然日或账号/分组限额。5 小时和 30 天仍为滑动窗口。自助用量响应 `usage.windows.last_7d.window_kind` 为 `fixed`，`reset_at` 为下一次完整重置的时间，不返回逐笔回落的 `decay_at`。这是下游 Key 自身的周期，不读取或修改上游账号的重置时间。
 
-| Reset type | 7-day usage | Next fixed reset time | Other effects |
+| 重置方式 | 7 天用量 | 下次固定重置时间 | 其他影响 |
 | --- | --- | --- | --- |
-| Automatic cycle change at expiry | Drops to zero as a whole | Advances 168 hours on the existing schedule | Historical billing and other limits are unchanged |
-| Ordinary reset `POST /api/admin/keys/:id/reset-quota` | Drops to zero immediately | Becomes 168 hours after this reset | Also clears the cumulative `quota_used` and the 5-hour usage; keeps historical totals, 30-day billed cost and usage logs |
-| Gifted reset `POST /api/admin/keys/:id/reset-weekly-quota` | Effective usage already covered in the current cycle drops to zero immediately | Keeps the current schedule, not postponed | The matching actual cost is exempted from the 30-day billed cost up to a cap; the real historical billing is kept |
+| 到期自动换周 | 整体归零 | 沿原时间表增加 168 小时 | 历史账单和其他限额保持不变 |
+| 普通重置 `POST /api/admin/keys/:id/reset-quota` | 立即归零 | 改为本次重置后 168 小时 | 同时清零累计 `quota_used` 和 5 小时用量；保留历史总用量、30 天计费用量和用量日志 |
+| 赠送重置 `POST /api/admin/keys/:id/reset-weekly-quota` | 当前周期已覆盖的有效用量立即归零 | 保持当前时间表，不顺延 | 对应实际费用从 30 天计费用量中有上限地免计；保留真实历史账单 |
 
-`POST /api/admin/keys/reset-all-quotas` performs an ordinary reset on every key, and each starts a new fixed 7-day cycle from the time of the operation.
+`POST /api/admin/keys/reset-all-quotas` 对所有 Key 执行普通重置，均从操作时刻开启新的固定 7 天周期。
 
-For example, a key created on Nov 1 at 10:00 that uses up its weekly quota on Nov 6 still gets its full weekly quota back at once on Nov 8 at 10:00. If a gifted reset runs on Nov 3 at 10:00, the next automatic reset is still Nov 8 at 10:00; if an ordinary reset runs instead, the next automatic reset moves to Nov 10 at 10:00.
+例如 Key 在 11 月 1 日 10:00 创建，11 月 6 日才用完周额度，仍会在 11 月 8 日 10:00 一次性恢复全部周额度。如果 11 月 3 日 10:00 执行赠送重置，下次自动重置仍是 11 月 8 日 10:00；如果执行的是普通重置，则下一次自动重置改为 11 月 10 日 10:00。
 
 #### POST /api/admin/keys/:id/reset-weekly-quota
 
-An administrator grants one reset to the given key. It immediately clears the effective usage already stored in the current fixed 7-day cycle and exempts the actual cost it covers from the billed cost of the 30-day amount limit. The next fixed reset time does not change, and the usage still drops to zero as a whole when it arrives. It suits the case where the upstream quota was reset by an administrator and the downstream key's weekly quota must be released to match; this endpoint does not call an upstream reset card and does not mean the upstream quota changed.
+管理员为指定 Key 赠送一次重置，立即清除当前固定 7 天周期中已入库的有效用量，同时将本次覆盖的实际费用从 30 天金额限额的计费用量中免计。下次固定重置时间不变，到点仍整体归零。适用于上游额度已由管理员重置、需要同步释放下游 Key 周额度的场景；本接口不调用上游重置卡，也不代表上游额度发生变化。
 
-The endpoint accepts admin authentication only (`X-Admin-Key` or an administrator Bearer key). Ordinary API keys cannot call it, and the self-service usage page has no matching reset endpoint. Before calling it, set both `limits.cost_limit_7d` and `limits.cost_limit_30d` on the key to values above 0. To clear the cumulative quota and start a complete new 7-day cycle, use the ordinary `reset-quota` or `reset-all-quotas`.
+接口仅接受管理鉴权（`X-Admin-Key` 或管理员 Bearer 密钥）。普通 API Key 不能调用，自助用量页没有对应的重置接口。调用前必须为该 Key 同时设置大于 0 的 `limits.cost_limit_7d` 和 `limits.cost_limit_30d`。若要清零累计额度并重新开始完整的 7 天周期，使用普通 `reset-quota` 或 `reset-all-quotas`。
 
 **请求：**
 
@@ -2115,8 +2652,8 @@ Content-Type: application/json
 
 | 项目 | 重置后的行为 |
 | --- | --- |
-| 7-day cost and token windows | The stored effective usage covered by this reset no longer counts; later usage counts in the current fixed cycle and drops to zero as a whole at the original boundary |
-| Next 7-day reset time | Unchanged; a gifted reset does not start a new 168-hour countdown |
+| 7 天费用、Token 窗口 | 本次覆盖的已入库有效用量不再计入；后续用量计入当前固定周期，并在原定边界整体归零 |
+| 下次 7 天重置时间 | 不变；赠送重置不启动新的 168 小时倒计时 |
 | 30 天金额窗口 | 实际费用减去仍处于 30 天窗口内的免计费用，最低为 0 |
 | 免计金额 | 不超过本次覆盖的实际正费用，也不超过当前 7 天金额上限；已覆盖的消费不能再次免计 |
 | 30 天 Token、5 小时、自然日、RPM/RPD、模型请求次数及账号/分组限额 | 保持原有计数和限制 |
@@ -2125,7 +2662,7 @@ Content-Type: application/json
 
 例如 7 天上限为 `$120`、30 天上限为 `$480`，当前 30 天实际消费 `$480`，其中当前有效 7 天已消费 `$120`。执行后 7 天计费用量为 0，30 天计费用量为 `$360`；再消费 `$120` 后分别为 `$120` 和 `$480`，历史实际消费则为 `$600`。如果当前有效 7 天只消费 `$80`，本次只免计 `$80`。
 
-Exemption records leave the rolling 30-day window together with the original charge, so they never become a permanent balance; this does not change the 7-day window dropping to zero as a whole at the boundary. The reset snapshots the records already stored in the transaction; buffered or in-flight requests that are stored later still count toward usage in the cycle they belong to. Charges before the current fixed cycle, charges before an existing ordinary quota reset, 499 requests and records already covered by a weekly reset are outside the scope of this exemption.
+免计记录随对应原始消费移出滚动 30 天窗口，不会形成永久余额；这不会改变 7 天窗口到点整体归零的行为。重置以事务内已入库的记录为快照；缓冲中或在途请求随后落库时仍按所属周期计入用量。当前固定周期之前的消费、已有普通额度重置之前的消费、499 请求，以及已在周重置中覆盖的记录不属于本次免计范围。
 
 自助用量响应 `usage.windows.last_30d.user_billed` 仍表示实际费用；新增可选字段 `cost_exempted` 表示当前窗口免计金额。30 天金额限额使用 `max(0, user_billed - cost_exempted)`，Token 和请求数仍为真实值。后台 Key 列表的 `cost_30d` 已返回用于限额的净费用。
 
@@ -2275,6 +2812,7 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
   "continuous_retry_error_codes": [],
   "continuous_retry_max_duration_seconds": 600,
   "codex_fingerprint_default_mode": "off",
+  "upstream_header_overrides": {},
   "codex_plan_model_allowlists": {},
   "codex_model_auto_sync_mode": "off",
   "scheduler_mode": "round_robin",
@@ -2322,9 +2860,13 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
 
 **响应:** 更新后的完整设置对象
 
+`upstream_header_overrides` 是可选的全局上游请求头对象。发送 `{"upstream_header_overrides":{"X-Project":"team-a","X-Source":"gateway"}}` 会整体替换原配置，字段值为 `{}` 时清空，省略字段时保留原配置。GET 和 PUT 均返回规范化后的名称和值。
+
+最多 64 个请求头。名称必须是有效的 HTTP 字段名，最长 128 字节，不区分大小写且不能重复。值必须是非空字符串，最长 8192 字节，禁止控制字符。名称和值两端的 ASCII 空格会被去掉。非法输入、`null` 或保留头会使整个请求返回 HTTP 400。适用范围和优先级见[全局请求头覆盖](CONFIGURATION.md#全局请求头覆盖)。
+
 `codex_plan_model_allowlists` 是可选的完整套餐规则表。例如发送 `{"codex_plan_model_allowlists":{"free":["gpt-5.4"]}}` 后，支持模型留空的 Free 账号仅承接名单内的文本模型。提交时以整张表替换，移除某个套餐或将它的列表清空即可撤销该套餐规则。`{}` 作为字段值会清空所有套餐规则，省略字段会保留现有设置。详见 [Codex 套餐默认模型白名单](CONFIGURATION.md#codex-套餐默认模型白名单)。
 
-`codex_model_auto_sync_mode` controls which accounts automatically save the upstream model list on import or refresh. Supported values are `off` (default), `free` (only accounts identified as Free) and `all` (every eligible Codex account). Omit the field when updating other settings. Automatic sync keeps manual lists, while an explicit bulk sync replaces each account's list with the one it just fetched.
+`codex_model_auto_sync_mode` 控制导入或刷新时自动保存上游模型清单的范围。支持 `off`（默认关闭）、`free`（仅已识别的 Free 账号）和 `all`（全部适用的 Codex 账号）。只更新其他设置时可省略此字段。自动同步保留手工名单，显式批量同步则会以各账号本次获取的清单替换原名单。
 
 `codex_fingerprint_default_mode`（`off`/`device`/`session`/`full`，默认 `off`）是新导入或新建 Codex 账号默认盖上的设备指纹收敛档位，只影响之后新加入的账号；已有账号档位不变，入库后仍可在账号级单独调整。非法取值返回 HTTP 400。
 
@@ -2332,7 +2874,9 @@ Codex 维护请求默认与对话请求共用客户端身份解析和账号自�
 
 `max_retries`、`max_rate_limit_retries` 与 `codex_ws_silent_max_retries` 是原有的有限重试预算，管理界面和 API 范围均为 `0` 到 `10`（`0` 禁用对应预算）。需要持续重试时使用独立的 `continuous_retry_enabled` 开关；它不会改变这些有限预算的含义。开关打开后，可在 `continuous_retry_categories` 选择 `transport`、`http_429`、`http_4xx`、`http_5xx`、`stream_error`、`response_failed`、`context_error`，并用 `continuous_retry_status_codes`（例如 `[403,404,501]`）或 `continuous_retry_error_codes`（例如 `["rate_limited","context_length_exceeded"]`）精确追加匹配。类别、状态码、错误代码任一命中即可进入持续重试；403、404、上下文错误及“全部 `response.failed`”默认不选中（501 已由默认的 `http_5xx` 类别覆盖）。普通自选模式不会把结构化安全策略拒绝升级为无限重试。永久额度/余额错误（如 `insufficient_quota`、`quota_exceeded`、`billing_hard_limit`、`billing_limit_reached`、`spend_limit`、`credit_balance`、`insufficient_balance`、`usage_limited`）不会因为通用类别进入无限循环；只有管理员明确选择对应额度错误代码，或明确启用下述超级开关时，才会进入持续重试。
 
-`continuous_retry_catch_all` 是默认关闭的超级开关。请求同时提交 `continuous_retry_enabled=true` 与 `continuous_retry_catch_all=true` 后，除明确的上游 `cyber_policy` 外，所有被代理识别为真实上游失败的 HTTP 状态、传输/读取失败、`error` 帧、`response.failed` 以及以后出现的未知失败都会进入持续重试，不依赖当前已知错误码清单；永久额度、余额、鉴权、无效请求和其他结构化安全策略错误也包含在内。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理请求只把上游 HTTP `200` 及协议正常终态视为可提交结果；201、202、204、重定向、`response.failed`、独立 `error` 帧及无终态 EOF 都会丢弃整次尝试并继续重试。无状态请求会轮换可用账号；持有账号绑定加密状态的请求只有在能够安全展开为自包含请求时才换号，否则沿用相应协议的绑定语义。`continuous_retry_enabled=false` 会规范化为 `continuous_retry_catch_all=false`。
+`continuous_retry_catch_all` 是默认关闭的超级开关。请求同时提交 `continuous_retry_enabled=true` 与 `continuous_retry_catch_all=true` 后，除明确的上游 `cyber_policy` 和已识别的无效输入图片终态外，所有被代理识别为真实上游失败的 HTTP 状态、传输/读取失败、`error` 帧、`response.failed` 以及以后出现的未知失败都会进入持续重试，不依赖当前已知错误码清单；永久额度、余额、鉴权、无效请求和其他结构化安全策略错误也包含在内。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理请求只把上游 HTTP `200` 及协议正常终态视为可提交结果；201、202、204、重定向、`response.failed`、独立 `error` 帧及无终态 EOF 都会丢弃整次尝试并继续重试。无状态请求会轮换可用账号；持有账号绑定加密状态的请求只有在能够安全展开为自包含请求时才换号，否则沿用相应协议的绑定语义。`continuous_retry_enabled=false` 会规范化为 `continuous_retry_catch_all=false`。
+
+无效输入图片终态：结构化 `invalid_request_error`、`invalid_value`、`param=input` 及明确的 `The image data you provided does not represent a valid image.` 消息同时匹配时，优先于400状态码、错误码和超级模式选择器，立即返回错误，不轮换账号。其他400及其他 `invalid_value` 不受该规则影响。
 
 开启持续重试后，流式上游尝试会先完整暂存，只有正常终态才一次性回放给客户端。因此失败尝试的半截文本、工具调用和错误帧不会泄漏，但客户端也不再实时逐 token 收到该次结果。SSE 路径在退避、等待账号、等待响应头和读取暂存流时写注释心跳并 flush；Responses WebSocket 使用 Ping。非流式 JSON（不包括 Codex/GPT Images）在已进入无限重试后，会在退避、等待账号、等待响应头和读取响应体时发送标准 HTTP `102 Processing` 信息响应；它不会提交最终 JSON 的状态码或响应体，但中间代理可能丢弃 1xx，因此仍需依赖墙钟上限和客户端超时。Codex/GPT Images 的非流式生成与编辑即使进入无限重试，也只等待最终 JSON，不发送 102；其重试截止时间和取消行为保持不变。`retry_interval_ms` 是本地等待下限；实际等待取该值、带抖动的指数退避（250ms 起步、30 秒封顶）和有效 `Retry-After`（最多 5 分钟）中的较大值。
 
@@ -2791,6 +3335,10 @@ curl -X DELETE http://localhost:8080/api/admin/images/jobs/1 \
 
 删除单个图库资产。
 
+#### 可选的持久化生图队列
+
+设置 `IMAGE_JOB_WORKERS=2` 可启用固定并发的数据库任务队列。启用后创建接口只返回 `job.id` 和 `job.status`；参考图在任务执行时读取。数据库增量迁移、内存限制、重启恢复及兼容性详见 [图片任务队列](IMAGE_JOB_QUEUE.md)。
+
 ### OAuth 授权
 
 通过 OAuth PKCE 流程授权获取 Codex 账号的 Refresh Token，适用于无法手动获取 RT 的场景。
@@ -2815,7 +3363,7 @@ curl -X DELETE http://localhost:8080/api/admin/images/jobs/1 \
 | 参数         | 类型   | 必填 | 说明                         |
 | ------------ | ------ | ---- | ---------------------------- |
 | proxy_url    | string | 否   | 账号使用的代理 URL           |
-| timezone | string | 否 | IANA time zone for the newly created account. It is chosen when the authorization link is generated, and both manual exchange and the automatic callback keep the value. |
+| timezone | string | 否 | 新建账号的 IANA 时区。生成授权链接时选定，手动兑换和自动回调均沿用该值。 |
 | redirect_uri | string | 否   | 回调地址，默认为系统内置地址 |
 
 **响应:**
@@ -2980,7 +3528,7 @@ curl -X DELETE http://localhost:8080/api/admin/images/jobs/1 \
 
 按 Key 和账号统计的请求数、Token 和费用不受审计日志模式限制。升级前被审计过滤掉的请求没有可回填的明细；跨越升级时间的窗口可能偏低，直到所有写入节点升级并经过相应窗口。
 
-The self-service account card shows the subscription business status and the renewal or expiry date read-only; it does not trigger a background subscription refresh. `updated_at` is the account record update time and differs from the sampling time of each usage window; `using_credits` means credits are being used right now, not merely that a balance exists. Eligible accounts can also return Spark usage and its reset time; unknown usage is not zero. The limit reason uses a public enum, the recovery time is omitted when unknown, and the raw upstream error is never returned. Clicking the reset-credit badge only opens the details; spending a credit requires clicking "Use reset credit" in the reset-credit section of the details and confirming again.
+自助账号卡片只读展示订阅业务状态及续费/到期日期，不触发后台订阅刷新。`updated_at` 是账号记录更新时间，与各用量窗口的采样时间不同；`using_credits` 表示当前正在使用积分，而不是仅有余额。适用的账号还可返回 Spark 用量和重置时间；未知用量不等于零。限流原因使用公开枚举，恢复时间未知时省略，不返回原始上游错误。点击重置卡余量徽标只打开详情；实际消耗须在详情的重置卡区域点击「使用重置卡」并再次确认。
 
 自助账号列表的 5h/长窗口是账号运行态缓存，可能滞后；未知值为 `null`，不是 0。`long_window_seconds` 给出长窗口的实际上游周期（未知为 0）；部分套餐可能是月窗口，而非 7 天。API Key 的金额与请求预算和上游账号用量是不同的额度。空的 API Key 分组限制表示不限分组；公开账号信息之前，管理员应检查 Key 的授权范围。
 
@@ -3133,12 +3681,3 @@ Retry-After: 3600
 2. 实现指数退避重试策略
 3. 处理 429/503 状态码，根据 `Retry-After` 等待后重试
 4. 避免在短时内发送大量请求
-
-
-### 可选的持久化生图队列
-
-设置 `IMAGE_JOB_WORKERS=2` 可启用固定并发的数据库任务队列。启用后创建接口只返回 `job.id` 和 `job.status`；参考图在任务执行时读取。数据库增量迁移、内存限制、重启恢复及兼容性详见 [图片任务队列](IMAGE_JOB_QUEUE.md)。
-
-### 自适应降智检测配置
-
-`PUT /api/admin/intelligence-check/settings` 支持 `adaptive_enabled`、`pause_initial_seconds`、`pause_max_seconds`、`recovery_initial_seconds`、`recovery_min_seconds`。仍需提交当前 `revision` 和完整设置。字段语义、边界与兼容规则见 [自适应降智检测](INTELLIGENCE_BACKOFF.md)。检测 bars 增加 `probe_phase`、`next_interval_seconds`、`passed_streak`、`next_due_at`，用于展示退避或恢复确认进度。While automatic checks wait for a rate limit or quota to recover, `probe_phase` is `quota_wait` and `next_due_at` is not returned.

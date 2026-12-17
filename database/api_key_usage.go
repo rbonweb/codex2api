@@ -42,12 +42,10 @@ func StartOfDay(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 }
 
-// GetAPIKeyWindowUsage aggregates the usage counted against an API key's quotas.
-// The main 7d quota is a fixed cycle anchored at key creation or the last ordinary
-// reset and drops to zero as a whole when the cycle ends; 5h and 30d remain rolling windows.
-// A gifted reset only excludes the snapshotted 7d logs and returns the matching 30d cost
-// exemption; it does not move the fixed cycle.
-// RPM/RPD, the natural day and the raw 30d cost and token totals are not affected.
+// GetAPIKeyWindowUsage 聚合 API Key 的限额用量。主 7d 采用创建/普通重置时间
+// 为锚点的固定周期，到点整体归零；5h/30d 仍采用滑动窗口。
+// 赠送重置仅排除快照中的 7d 日志并返回对应 30d 费用免计额，不移动固定周期。
+// RPM/RPD、自然日以及原始 30d 费用和 token 总量不受影响。
 func (db *DB) GetAPIKeyWindowUsage(ctx context.Context, apiKeyID int64, window time.Duration) (*APIKeyWindowUsage, error) {
 	if window <= 0 {
 		return &APIKeyWindowUsage{}, nil
@@ -147,7 +145,7 @@ func (db *DB) recordUnauditedScopeUsage(ctx context.Context, tx *sql.Tx, batch [
 // 分组维度在调用方按账号当前所属分组折算,因此分组成员变动即时生效,无需在
 // usage_logs 里冗余 group_id。
 //
-// Both sources are filtered by the (api_key_id, created_at) index; events whose audit detail is not retained only keep the longest scope window.
+// 两个来源均按 (api_key_id, created_at) 索引过滤；未保留审计明细的事件只保留最长 scope 窗口。
 // 已从账号池删除的账号仍会出现在返回值里,但调用方无法把它折算到分组——这部分历史
 // 用量在分组维度上会被忽略(账号维度仍准确)。
 func (db *DB) GetAPIKeyAccountWindowUsage(ctx context.Context, apiKeyID int64, window time.Duration) (map[int64]APIKeyWindowUsage, error) {
@@ -704,7 +702,7 @@ func (db *DB) ListAPIKeyLastUsedAt(ctx context.Context) (map[int64]time.Time, er
 	return result, nil
 }
 
-// GetAllAPIKeysWindowCost aggregates the window-limit billed amount of all API keys in a batch (30d minus the effective exemption).
+// GetAllAPIKeysWindowCost 批量聚合所有 API Key 的窗口限额计费量（30d 扣除有效免计额）。
 // 返回 map[apiKeyID] → cost。仅包含有使用记录的 key。
 func (db *DB) GetAllAPIKeysWindowCost(ctx context.Context, window time.Duration) (map[int64]float64, error) {
 	if window <= 0 {
@@ -814,7 +812,7 @@ type APIKeySelfUsageSummary struct {
 // 时刻(issue #460),由服务端计算,前端不做本地推算。
 type APIKeySelfUsageWindow struct {
 	APIKeyWindowUsage
-	// WindowKind: fixed = calendar day or fixed 7d cycle, fully cleared at ResetAt;
+	// WindowKind: fixed=自然日或固定 7d 周期,到 ResetAt 全额清零;
 	// sliding=滑动窗口,没有单一重置时刻,DecayAt 是最早一笔用量滚出窗口、
 	// 额度开始回落的时间(窗口内无用量时为空)。
 	WindowKind string     `json:"window_kind"`
@@ -878,6 +876,7 @@ type APIKeySelfUsageLog struct {
 	Stream                 bool      `json:"stream"`
 	Compact                bool      `json:"compact"`
 	HasCompactionHistory   bool      `json:"has_compaction_history"`
+	CodexSubscription      bool      `json:"-"`
 	ViaWebsocket           bool      `json:"via_websocket"`
 	UpstreamErrorKind      string    `json:"upstream_error_kind"`
 	CreatedAt              time.Time `json:"created_at"`
@@ -894,8 +893,17 @@ func (l *APIKeySelfUsageLog) populateBillingBreakdown() {
 	if billingModel == "" {
 		billingModel = l.Model
 	}
-	breakdown := UsageLogCostBreakdown(&UsageLogInput{Model: billingModel, DaybreakProgram: l.DaybreakProgram, ServiceTier: l.ServiceTier, InputTokens: l.InputTokens, OutputTokens: l.OutputTokens, CachedTokens: l.CachedTokens, ImageInputTokens: l.ImageInputTokens, ImageOutputTokens: l.ImageOutputTokens, CachedImageInputTokens: l.CachedImageInputTokens, CreatedAt: l.CreatedAt})
-	l.InputCost = breakdown.InputCost
+	if MediaBillingUnit(billingModel) != "" {
+		l.TotalCost = l.UserBilled
+		return
+	}
+	input := UsageLogInput{Model: billingModel, DaybreakProgram: l.DaybreakProgram, ServiceTier: l.ServiceTier, CodexSubscription: l.CodexSubscription, InputTokens: l.InputTokens, OutputTokens: l.OutputTokens, CachedTokens: l.CachedTokens, ImageInputTokens: l.ImageInputTokens, ImageOutputTokens: l.ImageOutputTokens, CachedImageInputTokens: l.CachedImageInputTokens, CreatedAt: l.CreatedAt}
+	// The self-service report groups GPT-6.3 cache creation with input.
+	if gpt63AstraPricingID.MatchString(normalizeBillingModelName(billingModel)) {
+		input.CacheWrite5mTokens, input.CacheWrite1hTokens = l.CacheWrite5mTokens, l.CacheWrite1hTokens
+	}
+	breakdown := UsageLogCostBreakdown(&input)
+	l.InputCost = breakdown.InputCost + breakdown.CacheWrite5mCost + breakdown.CacheWrite1hCost
 	l.OutputCost = breakdown.OutputCost
 	l.CacheReadCost = breakdown.CacheReadCost
 	l.TotalCost = breakdown.TotalCost
@@ -1032,7 +1040,7 @@ func (db *DB) apiKeySelfUsageWhere(apiKeyID int64, rangeStart, rangeEnd time.Tim
 // 整点小时读用量小时汇总,只有边界所在的小时回明细扫描,30 天区间的明细读取量从全部行
 // 降到最多几个小时。
 // 窗口口径与限额判定用的 GetAPIKeyWindowUsage/GetAPIKeyUsageSince 一致:排除 499,
-// 5h counts from the manual reset time; 7d is metered over a fixed cycle anchored at creation or the last ordinary reset.
+// 5h 从手动重置时刻起算；7d 按创建/普通重置时间锚定的固定周期计量。
 func (db *DB) fillAPIKeySelfAggregates(ctx context.Context, report *APIKeySelfUsageReport, apiKeyID int64, rangeStart, rangeEnd, now time.Time) error {
 	var createdRaw, lastResetRaw interface{}
 	var hasWeeklyReset bool
@@ -1063,8 +1071,8 @@ func (db *DB) fillAPIKeySelfAggregates(ctx context.Context, report *APIKeySelfUs
 	windows := []struct {
 		target *APIKeySelfUsageWindow
 		since  time.Time
-		length time.Duration // 0 = fixed window
-		until  time.Time     // exclusive end of the fixed 7d cycle
+		length time.Duration // 0 = 固定窗口
+		until  time.Time     // 固定 7d 周期的排他终点
 	}{
 		{&report.Windows.Today, dayStart, 0, time.Time{}},
 		{&report.Windows.Last5h, now.Add(-5 * time.Hour), 5 * time.Hour, time.Time{}},
@@ -1420,6 +1428,7 @@ func (db *DB) listAPIKeySelfRecentLogs(ctx context.Context, apiKeyID int64, rang
 			COALESCE(stream, false),
 			COALESCE(compact, false),
 			COALESCE(has_compaction_history, false),
+			COALESCE(codex_subscription, false),
 			COALESCE(via_websocket, false),
 			COALESCE(upstream_error_kind, ''),
 			created_at
@@ -1460,6 +1469,7 @@ func (db *DB) listAPIKeySelfRecentLogs(ctx context.Context, apiKeyID int64, rang
 			&item.Stream,
 			&item.Compact,
 			&item.HasCompactionHistory,
+			&item.CodexSubscription,
 			&item.ViaWebsocket,
 			&item.UpstreamErrorKind,
 			&createdAtRaw,

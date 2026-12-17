@@ -14,7 +14,7 @@ import (
 
 func writePublicKeyUsageInternalError(c *gin.Context, err error) {
 	log.Printf("[key-usage] backend failure type=%T", err)
-	writeError(c, http.StatusInternalServerError, "internal service error; contact an administrator")
+	writeError(c, http.StatusInternalServerError, "服务内部错误，请联系管理员")
 }
 
 func (h *Handler) publicAPIKeyUsageRow(c *gin.Context, ctx context.Context) *database.APIKeyRow {

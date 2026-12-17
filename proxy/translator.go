@@ -3,13 +3,14 @@ package proxy
 import (
 	"container/list"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,10 @@ type openAIToolFunc struct {
 
 // openAIContentPart 表示多部分内容中的一项
 type openAIContentPart struct {
+	InputAudio *struct {
+		Format string `json:"format"`
+		Data   string `json:"data"`
+	} `json:"input_audio,omitempty"`
 	Type     string `json:"type"`
 	Text     string `json:"text,omitempty"`
 	ImageURL *struct {
@@ -469,10 +474,9 @@ func firstResponsesImageGenerationTool(body map[string]any) map[string]any {
 	return nil
 }
 
-// takeResponsesReasoningSummaryDelivery extracts and strips the
-// stream_options.reasoning_summary_delivery the client passed explicitly (known option
-// sequential_cutoff, openai/codex#31306); the other stream_options sub-fields are stripped
-// together with the top-level field (upstream issue #905).
+// takeResponsesReasoningSummaryDelivery 提取并剥离客户端显式传入的
+// stream_options.reasoning_summary_delivery（已知选项 sequential_cutoff，
+// openai/codex#31306），其余 stream_options 子字段随顶层剥离 (issue #905)。
 func takeResponsesReasoningSummaryDelivery(body map[string]any) string {
 	options, ok := body["stream_options"].(map[string]any)
 	if !ok {
@@ -519,13 +523,21 @@ func moveTopLevelResponsesImageOptions(body map[string]any) bool {
 }
 
 // codexWebSearchAllowedFields 是 Codex 上游接受的 web_search 配置字段白名单。
-// 实测来源：直连 chatgpt.com/backend-api/codex/responses 用 gpt-5.4-mini 探测，
-// 这三个字段会被原样回显并生效；任何不在该集合的字段会触发
-// 400 unknown_parameter。
+// 来源：直连 chatgpt.com/backend-api/codex/responses 的探测（前三个字段），
+// 以及官方 Codex 客户端 ToolSpec::WebSearch 实际发送的全部字段：
+//   - external_web_access：false=cached（只用缓存/索引结果），true=live；
+//     只读沙箱默认发 false，丢掉它会让上游按默认值处理，可能变成实时联网；
+//   - indexed_web_access：indexed 模式与 external_web_access:true 一起发送；
+//   - search_content_types：模型支持图文搜索时发送。
+//
+// 任何不在该集合的字段会触发 400 unknown_parameter。值（包括显式 false）原样保留。
 var codexWebSearchAllowedFields = map[string]struct{}{
-	"search_context_size": {},
-	"user_location":       {},
-	"filters":             {},
+	"search_context_size":  {},
+	"user_location":        {},
+	"filters":              {},
+	"external_web_access":  {},
+	"indexed_web_access":   {},
+	"search_content_types": {},
 }
 
 // normalizeResponsesWebSearchTools 把所有 OpenAI Responses 协议下的 web_search
@@ -536,8 +548,8 @@ var codexWebSearchAllowedFields = map[string]struct{}{
 // 400 {"detail":"Unsupported tool type: ..."}。OpenAI 原生 Responses
 // 端点支持这些变体——所以本函数只能在 Codex 上游路径调用。
 //
-// 归一时保留 Codex 已知接受的配置字段（search_context_size / user_location /
-// filters），其它未知字段一律丢弃，避免触发上游的 unknown_parameter 校验。
+// 归一时保留 Codex 已知接受的配置字段（见 codexWebSearchAllowedFields），
+// 其它未知字段一律丢弃，避免触发上游的 unknown_parameter 校验。
 func normalizeResponsesWebSearchTools(body map[string]any) bool {
 	rawTools, ok := body["tools"]
 	if !ok || rawTools == nil {
@@ -1853,13 +1865,46 @@ func TranslateRequest(rawJSON []byte) ([]byte, error) {
 	if err := validateChatCompletionFunctionNames(req); err != nil {
 		return nil, err
 	}
-	out := buildChatResponsesRequest(req)
+	out, err := buildChatResponsesRequest(req)
+	if err != nil {
+		return nil, err
+	}
 	if access := gjson.GetBytes(rawJSON, "access_programs"); access.Exists() {
 		out["access_programs"] = json.RawMessage(access.Raw)
 	}
 	// 工具名净化映射从净化历史前的解析结果推导，与响应侧 ChatToolNameRestoreMap
 	// 使用同一份输入，保证去重后缀两边一致。
 	applyCodexToolNameMap(out, buildCodexToolNameMap(collectChatToolNames(parsed)))
+	return json.Marshal(out)
+}
+
+// TranslateChatToResponsesForGrok converts a Chat Completions request into a
+// canonical Responses request for Grok routing. Unlike TranslateRequest, which
+// remains Codex-safe, this entry point retains request controls that a real
+// Responses backend can express (sampling, output limit, stop, penalties and
+// tool selection). Keeping the two entry points separate prevents those fields
+// from reaching the Codex backend, where they are unsupported.
+func TranslateChatToResponsesForGrok(rawJSON []byte) ([]byte, error) {
+	req := sanitizeChatCompletionToolHistory(cachedOrParse(rawJSON))
+	if err := validateChatCompletionFunctionNames(req); err != nil {
+		return nil, err
+	}
+	out, err := buildChatResponsesRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	// Rebuild tools and structured output without Codex-only schema cleanup.
+	if len(req.Tools) > 0 {
+		if tools := convertChatToolsToResponsesForGrok(req.Tools); len(tools) > 0 {
+			out["tools"] = tools
+		}
+	}
+	if format := chatResponseFormatToResponses(req.ResponseFormat); format != nil {
+		out["text"] = map[string]any{"format": format}
+	}
+	if err := copyChatResponsesControls(out, req); err != nil {
+		return nil, err
+	}
 	return json.Marshal(out)
 }
 
@@ -1945,7 +1990,7 @@ func sanitizeChatCompletionToolHistory(req openAIRequest) openAIRequest {
 	return req
 }
 
-func buildChatResponsesRequest(req openAIRequest) map[string]any {
+func buildChatResponsesRequest(req openAIRequest) (map[string]any, error) {
 	// 构建输出 map（只包含 Codex 需要的字段）
 	out := map[string]any{
 		"model":   req.Model,
@@ -1955,7 +2000,11 @@ func buildChatResponsesRequest(req openAIRequest) map[string]any {
 	}
 
 	// 1. messages → input
-	out["input"] = convertMessagesToInputSlice(req.Messages)
+	input, err := convertMessagesToInputSlice(req.Messages)
+	if err != nil {
+		return nil, err
+	}
+	out["input"] = input
 	normalizeResponsesContentPartTypes(out)
 	normalizeResponsesInputMessageContent(out)
 	normalizeResponsesInputItemIDs(out)
@@ -2010,7 +2059,7 @@ func buildChatResponsesRequest(req openAIRequest) map[string]any {
 		}
 	}
 
-	return out
+	return out, nil
 }
 
 func copyRawJSONField(out map[string]any, name string, raw json.RawMessage) {
@@ -2358,6 +2407,10 @@ type responsesBodyPreparation struct {
 }
 
 func prepareResponsesBodyForOwnerDetailed(rawBody []byte, owner string) responsesBodyPreparation {
+	return prepareResponsesBodyWithHistory(rawBody, owner, "")
+}
+
+func prepareResponsesBodyWithHistory(rawBody []byte, owner, persistentOwner string) responsesBodyPreparation {
 	prevID := gjson.GetBytes(rawBody, "previous_response_id").String()
 	preparation := responsesBodyPreparation{PreviousResponseID: prevID}
 	if prevID != "" {
@@ -2366,12 +2419,16 @@ func prepareResponsesBodyForOwnerDetailed(rawBody []byte, owner string) response
 		// input is plain text or also contains complete tool call/result pairs.
 		// Otherwise a cache miss silently turns a continuation into a new turn.
 		preparation.RequiresLocalContext = true
-		preparation.CacheLookup = getResponseCacheForReplay(owner, prevID)
+		preparation.CacheLookup = lookupCodexHTTPHistory(owner, persistentOwner, prevID)
 		if preparation.CacheLookup.Kind == responseCacheLookupHit {
 			// A new tool pair is not a replay of the parent. Skip expansion only
 			// when overlapping call IDs prove an exact, complete parent prefix.
-			preparation.Bypassed, preparation.InputReplayConflict = responsesHTTPClientReplaysParent(
-				preparation.CacheLookup.Items, gjson.GetBytes(rawBody, "input"))
+			input := gjson.GetBytes(rawBody, "input")
+			preparation.Bypassed, preparation.InputReplayConflict = responsesHTTPClientReplaysParent(preparation.CacheLookup.Items, input)
+			if preparation.CacheLookup.nativeProvenance != nil && !preparation.Bypassed && !persistentHTTPReplayFits(preparation.CacheLookup.Items, input) {
+				preparation.CacheLookup.Kind = responseCacheLookupReconstructionTooLarge
+				preparation.CacheLookup.Items = nil
+			}
 		}
 	}
 	cachedItems := preparation.CacheLookup.Items
@@ -2592,13 +2649,16 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	// 6c. 修复工具调用/输出的 call_id 配对（issue #414）。
 	// previous_response_id 保留给上游的原生续链场景跳过：历史存于上游服务端，
 	// 本地看似孤儿的输出项是合法续链，不能改写。
-	if !(opts.preservePreviousResponseID && prevID != "") {
+	// Persistent histories can contain pending calls. Never invent a result
+	// or convert a real tool output to a user message in an ordered replay.
+	persistent := isGPT63AstraModel(effortModel) && (isPersistentResponsesRequest(rawBody) || hasPersistentTimingItems(opts.cachedResponseItems))
+	if !persistent && !(opts.preservePreviousResponseID && prevID != "") {
 		repairResponsesToolCallPairing(body)
 	}
 
 	// 7. 删除 Codex 不支持的字段
-	// stream_options.reasoning_summary_delivery is a known Codex client option
-	// (sequential_cutoff, openai/codex#31306); after stripping it is forwarded as its own sub-field (upstream issue #905).
+	// stream_options.reasoning_summary_delivery 是 Codex 客户端已知选项
+	// (sequential_cutoff，openai/codex#31306)，剥离后按子字段原样转发 (issue #905)。
 	delivery := takeResponsesReasoningSummaryDelivery(body)
 	// 注意：prompt_cache_retention 上游(HTTP 与 WS 路径)均不接受，会返回
 	// 400 Unsupported parameter，因此在此一并剥离，executor / wsrelay 层也各自兜底删除。
@@ -2646,6 +2706,65 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	return result, gjson.GetBytes(result, "input").Raw
 }
 
+// PrepareOpenAIResponsesBody keeps native OpenAI Responses requests compatible
+// without applying Codex-specific fields such as store/include/tool injection.
+func PrepareOpenAIResponsesBody(rawBody []byte) []byte {
+	return prepareRelayResponsesBody(rawBody, true)
+}
+
+func prepareRelayResponsesBody(rawBody []byte, allowImageInjection bool) []byte {
+	var body map[string]any
+	// Native schema constraints and future provider fields can contain integers
+	// beyond float64's exact range. Shape-only compatibility must preserve them.
+	decoder := json.NewDecoder(bytes.NewReader(rawBody))
+	decoder.UseNumber()
+	if !json.Valid(rawBody) || decoder.Decode(&body) != nil {
+		return rawBody
+	}
+
+	effortModel := firstNonEmptyAnyString(body["model"])
+	if re, ok := body["reasoning_effort"].(string); ok {
+		if normalized := normalizeReasoningEffortForModel(re, effortModel); normalized != "" {
+			reasoning, _ := body["reasoning"].(map[string]any)
+			if reasoning == nil {
+				reasoning = map[string]any{}
+			}
+			if _, hasEffort := reasoning["effort"]; !hasEffort {
+				reasoning["effort"] = normalized
+				body["reasoning"] = reasoning
+			}
+			delete(body, "reasoning_effort")
+		}
+	}
+
+	// Codex's structured-output sanitizer is deliberately confined to a
+	// translated legacy alias. A native Responses text.format is authoritative:
+	// retain its constraints and let its provider validate JSON-mode prompting.
+	if legacy, ok := body["response_format"].(map[string]any); ok && responsesTextFormatFromResponseFormat(legacy) != nil {
+		text, _ := body["text"].(map[string]any)
+		if _, nativeFormat := text["format"]; !nativeFormat {
+			normalizeResponsesStructuredOutputFormat(body)
+		}
+		delete(body, "response_format")
+	}
+	normalizeResponsesFunctionTools(body)
+	normalizeResponsesToolChoice(body)
+	normalizeResponsesContentPartTypes(body)
+	normalizeResponsesInputMessageContent(body)
+	if allowImageInjection && shouldInjectOpenAIResponsesImageGenerationTool(body) {
+		ensureResponsesImageGenerationTool(body)
+	}
+	moveTopLevelResponsesImageOptions(body)
+	normalizeResponsesImageGenerationTools(body, extractResponsesPromptText(body))
+
+	result, err := json.Marshal(body)
+	if err != nil {
+		return rawBody
+	}
+	result = normalizeCompactionTriggerFinal(result, false)
+	return result
+}
+
 // PrepareCompactResponsesBody 将 /responses/compact 请求转换为上游可接受的格式。
 // 它复用通用 Responses 预处理，但会移除 compact 端点不接受的自动注入字段。
 func PrepareCompactResponsesBody(rawBody []byte) ([]byte, string) {
@@ -2689,50 +2808,49 @@ func normalizeReasoningEffort(effort string) string {
 	}
 }
 
-// normalizeReasoningEffortForModel 在通用钳位基础上按模型放行 max：
-// gpt-5.6 起上游接受 effort=max 并原样回显；旧模型返回
-// "Invalid value: 'max'"，一律钳到 xhigh。
+// A Codex CLI persistent turn uses "disabled" on the wire. Retain the UI
+// spellings until the final model check so they produce an actionable 400
+// instead of silently becoming "high".
 func normalizeReasoningEffortForModel(effort, model string) string {
-	if strings.ToLower(strings.TrimSpace(effort)) == "max" && modelSupportsMaxReasoningEffort(model) {
-		return "max"
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	switch effort {
+	case "max":
+		if modelSupportsMaxReasoningEffort(model) {
+			return effort
+		}
+	case "disabled", "persistent":
+		if isGPT63AstraModel(model) {
+			return effort
+		}
 	}
 	return normalizeReasoningEffort(effort)
 }
 
-// modelSupportsMaxReasoningEffort 判断模型是否支持 reasoning.effort=max
-// （gpt-5.6 及更高版本；带变体后缀如 gpt-5.6-sol 同样识别）。
-// Trusted Access for Cyber 的 gpt-daybreak-*-latest 稳定别名指向 5.6 家族
-// （blue=gpt-5.6-sol、red=gpt-5.6-cyber，issue #624），同样放行。
+// Keep max for new and custom OpenAI models. Match legacy IDs exactly after
+// removing a documented suffix: a similar-looking relay alias is not a GPT-5.
 func modelSupportsMaxReasoningEffort(model string) bool {
-	model = strings.ToLower(strings.TrimSpace(model))
-	if !strings.HasPrefix(model, "gpt-") {
+	id := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(model)), compactOpenAIModelSuffix)
+	if id == "" || id == "daybreak" || strings.HasPrefix(id, "grok-") || strings.HasPrefix(id, "claude-") || strings.HasPrefix(id, "gemini-") {
 		return false
 	}
-	if strings.HasPrefix(model, "gpt-daybreak-") {
-		return true
+	if i := strings.LastIndexByte(id, '-'); i > 0 && isGPT63FixedReasoningEffort(id[i+1:]) {
+		id = id[:i]
 	}
-	version := strings.TrimPrefix(model, "gpt-")
-	if dash := strings.IndexByte(version, '-'); dash >= 0 {
-		version = version[:dash]
+	if n := len(id); n > 11 && id[n-11] == '-' {
+		if _, err := time.Parse(time.DateOnly, id[n-10:]); err == nil {
+			id = id[:n-11]
+		}
 	}
-	parts := strings.Split(version, ".")
-	major, err := strconv.Atoi(parts[0])
-	if err != nil {
+	switch id {
+	case "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-codex", "codex-mini-latest",
+		"gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1-codex-max",
+		"gpt-5.2", "gpt-5.2-codex", "gpt-5.2-pro",
+		"gpt-5.3", "gpt-5.3-codex", "gpt-5.3-codex-spark",
+		"gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-pro", "gpt-5.4-chat-latest", "gpt-5.4-daybreak",
+		"gpt-5.5", "gpt-5.5-pro":
 		return false
 	}
-	// 只有大版本号的新一代型号（gpt-6-astra、gpt-6）：官方模型页明确列出
-	// Max 档位，按 major > 5 放行；缺少 ".x" 不能当成旧模型钳掉。
-	if major > 5 {
-		return true
-	}
-	if len(parts) < 2 {
-		return false
-	}
-	minor, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return false
-	}
-	return major == 5 && minor >= 6
+	return true
 }
 
 // isAllowedServiceTier 判断 service_tier 是否在上游允许的范围内
@@ -2761,7 +2879,7 @@ func upstreamServiceTier(tier string) (string, bool) {
 }
 
 // convertMessagesToInputSlice 将 OpenAI messages 转换为 Codex input 数组（纯内存操作，零中间序列化）
-func convertMessagesToInputSlice(messages []openAIMessage) []any {
+func convertMessagesToInputSlice(messages []openAIMessage) ([]any, error) {
 	input := make([]any, 0, len(messages))
 	customCalls := make(map[string]bool)
 	for _, message := range messages {
@@ -2771,7 +2889,15 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 			}
 		}
 	}
-	for _, m := range messages {
+	for i, m := range messages {
+		var parts []any
+		if m.Role != "tool" && !(m.Role == "assistant" && len(m.ToolCalls) > 0) {
+			var err error
+			parts, err = buildContentPartsSlice(m.Role, m.Content)
+			if err != nil {
+				return nil, fmt.Errorf("messages[%d]: %w", i, err)
+			}
+		}
 		switch m.Role {
 		case "tool":
 			output, images := toolMessageOutputAndImages(m.Content)
@@ -2833,7 +2959,7 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 				input = append(input, map[string]any{
 					"type":    "message",
 					"role":    "assistant",
-					"content": buildContentPartsSlice("assistant", m.Content),
+					"content": parts,
 				})
 			}
 
@@ -2841,25 +2967,25 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 			input = append(input, map[string]any{
 				"type":    "message",
 				"role":    "developer",
-				"content": buildContentPartsSlice("system", m.Content),
+				"content": parts,
 			})
 
 		default:
 			input = append(input, map[string]any{
 				"type":    "message",
 				"role":    "user",
-				"content": buildContentPartsSlice("user", m.Content),
+				"content": parts,
 			})
 		}
 	}
-	return input
+	return input, nil
 }
 
 // buildContentPartsSlice 将 content（string 或 []contentPart）转为 []any
-func buildContentPartsSlice(role string, raw json.RawMessage) []any {
+func buildContentPartsSlice(role string, raw json.RawMessage) ([]any, error) {
 	parts := make([]any, 0)
 	if len(raw) == 0 {
-		return parts
+		return parts, nil
 	}
 
 	contentType := "input_text"
@@ -2872,18 +2998,37 @@ func buildContentPartsSlice(role string, raw json.RawMessage) []any {
 	case '"':
 		var s string
 		if json.Unmarshal(raw, &s) != nil || s == "" {
-			return parts
+			return parts, nil
 		}
-		return append(parts, map[string]any{"type": contentType, "text": s})
+		return append(parts, map[string]any{"type": contentType, "text": s}), nil
 	case '[':
 		var arr []openAIContentPart
 		if json.Unmarshal(raw, &arr) != nil {
-			return parts
+			return nil, fmt.Errorf("invalid message content parts")
 		}
 		for _, item := range arr {
 			switch item.Type {
 			case "text":
 				parts = append(parts, map[string]any{"type": contentType, "text": item.Text})
+			case "input_audio":
+				if role != "user" || item.InputAudio == nil || item.InputAudio.Data == "" {
+					return nil, fmt.Errorf("input_audio requires a user message with non-empty data")
+				}
+				mime := ""
+				switch strings.ToLower(strings.TrimSpace(item.InputAudio.Format)) {
+				case "wav":
+					mime = "audio/wav"
+				case "mp3":
+					mime = "audio/mpeg"
+				default:
+					return nil, fmt.Errorf("input_audio format must be wav or mp3")
+				}
+				// Validate without allocating another buffer the size of the recording.
+				data := item.InputAudio.Data
+				if n, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(data))); err != nil || n == 0 {
+					return nil, fmt.Errorf("invalid input_audio base64 data")
+				}
+				parts = append(parts, map[string]any{"type": "input_audio", "audio_url": "data:" + mime + ";base64," + data})
 			case "image_url":
 				if item.ImageURL != nil && item.ImageURL.URL != "" {
 					parts = append(parts, map[string]any{"type": "input_image", "image_url": item.ImageURL.URL})
@@ -2904,9 +3049,9 @@ func buildContentPartsSlice(role string, raw json.RawMessage) []any {
 				}
 			}
 		}
-		return parts
+		return parts, nil
 	default:
-		return parts
+		return parts, nil
 	}
 }
 
@@ -3819,7 +3964,7 @@ type UsageInfo struct {
 	OutputTokens           int `json:"output_tokens,omitempty"`
 	ReasoningTokens        int `json:"reasoning_tokens,omitempty"`
 	CachedTokens           int `json:"cached_tokens,omitempty"`
-	// CacheWrite* 是 Anthropic 提示缓存写入 token（cache_creation_input_tokens 及其 5m/1h 细分）。
+	// CacheWrite* 存放短、长两档缓存写入。Anthropic 为 5m/1h，OpenAI 为 30m/12h。
 	CacheWriteTokens   int `json:"cache_write_tokens,omitempty"`
 	CacheWrite5mTokens int `json:"cache_write_5m_tokens,omitempty"`
 	CacheWrite1hTokens int `json:"cache_write_1h_tokens,omitempty"`
@@ -4555,8 +4700,9 @@ func extractUsageFromResult(usage gjson.Result) *UsageInfo {
 	result.ImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.image_tokens").Int())), max(0, inputTokens))
 	result.ImageOutputTokens = min(max(0, int(usage.Get("output_tokens_details.image_tokens").Int())), max(0, outputTokens))
 	result.CachedImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.cached_tokens_details.image_tokens").Int())), min(result.ImageInputTokens, max(0, cachedTokens)))
-	// OpenAI Responses splits cache writes by retention time (from GPT-6.2):
-	// ttl_30m_tokens fills the short-retention (5m) slot and ttl_12h_tokens the long-retention (1h) slot.
+	// OpenAI Responses 的缓存写入按保留时长拆分（GPT-6.2 起）：
+	// ttl_30m_tokens → 短保留（5m 槽）、ttl_12h_tokens → 长保留（1h 槽）。
+	// Anthropic 的 cache_creation 细分走 claude_usage_semantics 路径，互不影响。
 	write30m := int(usage.Get("input_tokens_details.cache_write_tokens_details.ttl_30m_tokens").Int())
 	write12h := int(usage.Get("input_tokens_details.cache_write_tokens_details.ttl_12h_tokens").Int())
 	result.CacheWrite5mTokens = write30m

@@ -15,16 +15,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func nativeImagesUsageLogs(t *testing.T, db *database.DB, since time.Time) []*database.UsageLog {
-	t.Helper()
-	db.FlushUsageLogs()
-	logs, err := db.ListUsageLogsByTimeRange(context.Background(), since.Add(-time.Hour), time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return logs
-}
-
 func TestNativeImagesRetryUsesOneTurnAndOnlyOnExplicitRejection(t *testing.T) {
 	previousResin := resinCfg.Load()
 	t.Cleanup(func() { resinCfg.Store(previousResin) })
@@ -84,7 +74,7 @@ func TestNativeImagesRetryUsesOneTurnAndOnlyOnExplicitRejection(t *testing.T) {
 			if got := APIKeyScopeInflight(959, database.APIKeyScopeTypeGroup, 10); got != 0 {
 				t.Fatalf("scope leases after response = %d, want 0", got)
 			}
-			logs := nativeImagesUsageLogs(t, db, time.Now())
+			logs := grokMediaUsageLogs(t, db, time.Now())
 			if len(logs) != int(tc.wantCalls) {
 				t.Fatalf("logged %d attempts, want %d", len(logs), tc.wantCalls)
 			}
@@ -106,6 +96,8 @@ func TestNativeImagesRequiresOfficialOAuthCredentials(t *testing.T) {
 	store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 1})
 	t.Cleanup(store.Stop)
 	for i, account := range []*auth.Account{
+		{UpstreamType: auth.UpstreamOpenAIResponses, BaseURL: "https://example.invalid", APIKey: "relay", AccessToken: "unexpected"},
+		{UpstreamType: auth.UpstreamOpenAIResponses, AccessToken: "incomplete-relay"},
 		{UpstreamType: "future-provider", AccessToken: "unknown"},
 		{CodexAuthMode: auth.CodexAuthModeAgentIdentity, AgentRuntimeID: "task", AgentPrivateKey: "key", AccessToken: "unexpected"},
 		{CodexAuthMode: auth.CodexAuthModeAgentIdentity, AccessToken: "incomplete-agent"},
@@ -161,7 +153,7 @@ func TestNativeImagesLocalQuotaFailureRecordsNoUpstreamDispatch(t *testing.T) {
 	ctx := context.WithValue(context.Background(), apiKeyModelRequestContextKey{}, quota)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil).WithContext(ctx)
 	h.forwardNativeImagesRequest(c, c.Request.URL.Path, "gpt-image-2", "gpt-image-2", "", []byte(`{"model":"gpt-image-2","prompt":"draw"}`))
-	logs := nativeImagesUsageLogs(t, db, time.Now())
+	logs := grokMediaUsageLogs(t, db, time.Now())
 	if rec.Code != http.StatusServiceUnavailable || len(logs) != 1 {
 		t.Fatalf("HTTP %d, logged %d rows", rec.Code, len(logs))
 	}

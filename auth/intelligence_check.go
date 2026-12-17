@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"log"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -51,7 +52,7 @@ func (s *Store) RefreshIntelligenceAccount(ctx context.Context, id int64) error 
 //
 // It follows the same facts that keep a fresh request away from the account:
 // usage/rate-limit cooldowns, exhausted usage windows unless credits cover
-// them, and a quota cooldown on the model itself.
+// them, the source's own quota gate, and a quota cooldown on the model itself.
 // Disabled or paused accounts, authentication failures and errors are not
 // quota holds, and neither is the configurable auto-pause threshold, under
 // which the upstream still answers.
@@ -72,6 +73,18 @@ func (a *Account) IntelligenceCheckQuotaHold(model string, policy DispatchPolicy
 			until = at
 		}
 	}
+	if a.isAntigravityAPILocked() {
+		blocked, resetAt := false, time.Time{}
+		if strings.TrimSpace(model) != "" {
+			blocked, _, resetAt = a.isAntigravityModelQuotaExhaustedLocked(model, now)
+		}
+		if !blocked {
+			blocked, _, resetAt = a.IsAntigravityQuotaExhaustedLocked(now)
+		}
+		if blocked {
+			hold(resetAt)
+		}
+	}
 	// Spark has its own window: only a transient throttle on the shared account
 	// budget, not a 5h/7d cooldown, rejects a spark request.
 	if a.Status == StatusCooldown && now.Before(a.CooldownUtil) && isUsageLimitCooldownReason(a.CooldownReason) &&
@@ -83,7 +96,7 @@ func (a *Account) IntelligenceCheckQuotaHold(model string, policy DispatchPolicy
 		if a.sparkUsageExhaustedLocked(now) {
 			hold(a.ResetSparkAt)
 		}
-	case a.usageWindowBlocksFreshDispatchLocked(now):
+	case !a.isAntigravityAPILocked() && a.usageWindowBlocksFreshDispatchLocked(now):
 		var resetAt time.Time
 		if a.rawPremium5hRateLimitedLocked(now) {
 			resetAt = a.Reset5hAt
@@ -92,6 +105,10 @@ func (a *Account) IntelligenceCheckQuotaHold(model string, policy DispatchPolicy
 			resetAt = a.Reset7dAt
 		}
 		hold(resetAt)
+	}
+	// The expiry of an exhausted billing fact is its freshness, not a reset time.
+	if a.isGrokAPILocked() && a.GrokFactsGeneration == a.CredentialGeneration && a.GrokBillingExhausted && now.Before(a.GrokBillingExpiresAt) {
+		hold(time.Time{})
 	}
 	if cooldown, ok := a.ModelCooldowns[normalizeModelCooldownKey(model)]; ok && cooldown.ResetAt.After(now) {
 		switch cooldown.Reason {

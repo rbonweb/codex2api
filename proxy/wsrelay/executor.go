@@ -17,6 +17,7 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/proxy"
 	"github.com/codex2api/proxy/internal/jsonbody"
+	"github.com/codex2api/proxy/internal/wssteer"
 	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -146,7 +147,8 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	// 准备请求头
 	// 跨账号回声守卫在握手头装配末尾剥离已知来自其他账号的 turn state。
 	affinityKey := proxy.CodexTurnStateAffinityKeyFromContext(ctx)
-	headers, err := e.prepareWebsocketHeadersChecked(ctx, accessToken, account, accountIDStr, headerSessionID, apiKey, deviceCfg, ginHeaders, wsBody, affinityKey)
+	overrides := proxy.CurrentUpstreamHeaderOverrides()
+	headers, err := e.prepareWebsocketHeadersChecked(ctx, accessToken, account, accountIDStr, headerSessionID, apiKey, deviceCfg, ginHeaders, wsBody, affinityKey, overrides)
 	if err != nil {
 		return nil, err
 	}
@@ -157,6 +159,8 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		wsBody = jsonbody.DeletePath(wsBody, "client_metadata.x-codex-turn-state")
 	}
 	proxy.FinalizeCodexWebsocketHandshakeHeaders(headers, account)
+	// 握手头与 response.create 帧体报同一个安装标识；连接池按它隔离（见 websocketClientIdentity）。
+	proxy.SyncCodexInstallationIDHeader(headers, ginHeaders, proxy.CodexRequestInstallationID(wsBody))
 	// Record the attempted handshake UA immediately so failed handshakes are
 	// still auditable. A reused connection replaces this below with the UA that
 	// was actually sent when that connection was established.
@@ -211,9 +215,9 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	// for a different template identity. prompt_cache_key / session header isolation
 	// comments above are unchanged.
 	baseKey = reusablePoolBaseKeyWithModel(baseKey, gjson.GetBytes(wsBody, "model").String())
-	baseKey = websocketClientPoolKey(baseKey, headers)
+	baseKey = overrides.ScopeWebsocketKey(websocketClientPoolKey(baseKey, headers))
 	if wc == nil {
-		poolSessionID = websocketClientPoolKey(poolSessionID, headers)
+		poolSessionID = overrides.ScopeWebsocketKey(websocketClientPoolKey(poolSessionID, headers))
 		// A pooled handshake must belong to the same mapped conversation/thread.
 		poolSessionID = proxy.ScopeCodexFingerprintTransportKey(poolSessionID, account, ginHeaders)
 		baseKey = proxy.ScopeCodexFingerprintTransportKey(baseKey, account, ginHeaders)
@@ -284,6 +288,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 
 	return &WsResponse{
 		conn:              wc,
+		silenceExempt:     proxy.ResponsesTurnSilenceExempt(ctx),
 		pendingReq:        pr,
 		sessionID:         poolSessionID,
 		manager:           e.manager,
@@ -368,7 +373,7 @@ func reusablePoolBaseKeyWithModel(baseKey, model string) string {
 
 // prepareWebsocketHeadersChecked 准备 WebSocket 请求头；客户端身份解析失败时返回错误，不组装残缺握手头。
 // affinityKey 用于 turn-state 跨账号回声守卫；空串时守卫为空操作。
-func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessToken string, account *auth.Account, accountID, sessionID, apiKey string, deviceCfg *proxy.DeviceProfileConfig, ginHeaders http.Header, wsBody []byte, affinityKey string) (http.Header, error) {
+func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessToken string, account *auth.Account, accountID, sessionID, apiKey string, deviceCfg *proxy.DeviceProfileConfig, ginHeaders http.Header, wsBody []byte, affinityKey string, overrides proxy.UpstreamHeaderOverrides) (http.Header, error) {
 	headers := http.Header{}
 
 	// 认证头
@@ -421,6 +426,9 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 	if exclude := proxy.CodexExcludeHeaderValue(ginHeaders); exclude != "" {
 		headers.Set(proxy.CodexExcludeHeader, exclude)
 	}
+	if excludeStreamFields := proxy.CodexExcludeStreamFieldsHeaderValue(ginHeaders); excludeStreamFields != "" {
+		headers.Set(proxy.CodexExcludeStreamFieldsHeader, excludeStreamFields)
+	}
 	if headers.Get("X-Codex-Turn-State") == "" {
 		if state := strings.TrimSpace(gjson.GetBytes(wsBody, "client_metadata.x-codex-turn-state").String()); state != "" {
 			headers.Set("X-Codex-Turn-State", state)
@@ -448,6 +456,10 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 		}
 		headers.Set(name, value)
 	}
+	// The Responses WebSocket beta negotiates the wire protocol.
+	beta := headers.Get("OpenAI-Beta")
+	overrides.Apply(headers)
+	headers.Set("OpenAI-Beta", beta)
 	if err := proxy.ApplyCodexAttestation(ctx, proxy.CodexAttestationInput{Headers: headers, Account: account}); err != nil {
 		return nil, err
 	}
@@ -475,13 +487,15 @@ func (e *Executor) sendRequest(wc *WsConnection, body []byte, requestID string) 
 
 // WsResponse WebSocket 响应包装器
 type WsResponse struct {
-	model       string
-	conn        *WsConnection
-	pendingReq  *PendingRequest
-	sessionID   string
-	manager     *Manager
-	readErrChan chan error
-	closed      bool
+	model string
+	conn  *WsConnection
+	// Per-response only. A later request reusing conn has a separate policy.
+	silenceExempt bool
+	pendingReq    *PendingRequest
+	sessionID     string
+	manager       *Manager
+	readErrChan   chan error
+	closed        bool
 	// apiKey 发起本请求的下游 API Key，用于 response_id → 连接绑定的归属校验。
 	apiKey string
 	// 承载本请求的连接在握手时发出的客户端身份。
@@ -501,6 +515,7 @@ type WsResponse struct {
 	interruptTerminalID   string
 	interruptTerminalSeen bool
 	interruptTimer        *time.Timer
+	steer                 wssteer.Lease
 }
 
 // ReadStream 读取 SSE 流
@@ -515,7 +530,7 @@ func (r *WsResponse) ReadStream(callback func(data []byte) bool) error {
 	}
 
 	for {
-		msgType, payload, err := r.conn.ReadMessage()
+		msgType, payload, err := r.conn.readTurnMessage(r.silenceExempt)
 		if err != nil {
 			// ReadStream only returns successfully after consuming an explicit
 			// response terminal frame. Any socket close here, including 1000/1001,
@@ -727,7 +742,7 @@ func (r *WsResponse) Close() error {
 	//     * 下游写入失败 / ctx 取消 / 上游正常关闭 / 握手失败后未读流 → 流没消费到边界，
 	//       上游可能仍在推送残留帧，复用会串会话(issue #308)。
 	if r.conn != nil {
-		if !r.connBroken && r.streamCompleted && r.interruptResponseID == "" && !r.shouldDiscardOneShotConn() {
+		if !r.connBroken && r.streamCompleted && r.interruptResponseID == "" && r.steer.Parent == "" && !r.shouldDiscardOneShotConn() {
 			r.manager.ReleaseConnection(r.conn)
 		} else {
 			reason := closeUnconsumed

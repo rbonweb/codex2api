@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 )
@@ -53,6 +54,8 @@ func isOAuthProxyBalanceTarget(row *database.AccountRow) bool {
 	switch upstreamType {
 	case "":
 		return strings.EqualFold(strings.TrimSpace(row.Type), "oauth")
+	case auth.UpstreamGrok, auth.UpstreamAntigravity, auth.UpstreamClaude, auth.UpstreamKiro:
+		return true
 	default:
 		return false
 	}
@@ -175,8 +178,8 @@ func (h *Handler) AutoBalanceProxies(c *gin.Context) {
 		return
 	}
 	channel := strings.ToLower(strings.TrimSpace(req.Channel))
-	if channel != "" && channel != database.UpstreamChannelCodex {
-		writeError(c, http.StatusBadRequest, "channel 仅支持 codex / 空")
+	if channel != "" && !database.IsValidUpstreamChannel(channel) {
+		writeError(c, http.StatusBadRequest, "channel 仅支持 grok / codex / antigravity / claude / kiro / opencode / 空")
 		return
 	}
 	if req.MaxPerProxy < 0 {
@@ -207,7 +210,7 @@ func (h *Handler) AutoBalanceProxies(c *gin.Context) {
 	// all 模式重排全部 OAuth，非 OAuth 账号不参与但其已有绑定仍计入 baseline。
 	targets := selectOAuthProxyBalanceTargets(rows, mode)
 	if len(targets) == 0 {
-		c.JSON(http.StatusOK, gin.H{"message": "没有需要分配的 OAuth 账号", "assigned": 0, "kept": 0, "skipped": 0})
+		c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, "没有需要分配的 OAuth 账号"), "assigned": 0, "kept": 0, "skipped": 0})
 		return
 	}
 
@@ -261,7 +264,7 @@ func (h *Handler) AutoBalanceProxies(c *gin.Context) {
 		channel, mode, len(result.assignments), result.kept, result.skipped, len(proxies), req.MaxPerProxy, c.ClientIP()))
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":      "OAuth 账号均衡绑定完成",
+		"message":      i18n.ForRequest(c.Request, "OAuth 账号均衡绑定完成"),
 		"assigned":     len(result.assignments),
 		"kept":         result.kept,
 		"skipped":      result.skipped,

@@ -30,7 +30,7 @@ type ClientProfile struct {
 
 const (
 	latestCodexClientName          = "codex-tui"
-	latestCodexCLIVersion          = "0.170.0"
+	latestCodexCLIVersion          = "0.177.3"
 	latestCodexCLIUserAgentPrefix  = "codex-tui/" + latestCodexCLIVersion
 	defaultCodexUserAgentOSName    = "Mac OS"
 	defaultCodexUserAgentOSVersion = "15.5.0"
@@ -136,6 +136,49 @@ func effectiveLatestCodexCLIVersion() string {
 
 func MinimalCodexCLIUserAgentForHeaders() string {
 	return replaceCodexUserAgentVersion(defaultCodexCLIUserAgent, effectiveLatestCodexCLIVersion())
+}
+
+// ApplyCodexModelDiscoveryHeaders applies the identity headers used by Codex
+// when it discovers models. Some Responses gateways apply their official
+// client policy to GET /v1/models before any request body exists, so the
+// installation ID cannot rely on client_metadata from /v1/responses.
+//
+// Responses accounts in API identity mode use the gateway/caller identity without
+// generated Codex headers. A nil account retains the legacy Codex behavior.
+func ApplyCodexModelDiscoveryHeaders(headers http.Header, account *auth.Account, baseURL, apiKey string) error {
+	return ApplyOpenAIResponsesModelDiscoveryHeaders(headers, account, baseURL, apiKey, account.OpenAIResponsesIdentityMode())
+}
+
+// ApplyOpenAIResponsesModelDiscoveryHeaders uses the request-selected mode even
+// if the live account is edited before discovery, while retaining its other
+// identity settings. Callers previewing replacement credentials must pass a
+// detached account so saved custom headers cannot override those credentials.
+func ApplyOpenAIResponsesModelDiscoveryHeaders(headers http.Header, account *auth.Account, baseURL, apiKey, identityMode string) error {
+	if headers == nil {
+		return nil
+	}
+	if auth.NormalizeResponsesIdentityMode(identityMode) == auth.ResponsesIdentityModeAPI {
+		applyOpenAIResponsesAPIIdentityHeaders(headers, account, headers.Clone())
+		return nil
+	}
+	identity, err := ResolveCodexMaintenanceIdentity(account, nil)
+	if err != nil {
+		return err
+	}
+	identity.Apply(headers)
+	if identity.Version != "" {
+		headers.Set("Version", identity.Version)
+		headers.Set("x-codex-app-version", identity.Version)
+	}
+	headers.Set(codexInstallationIDHeader, codexRelayInstallationID(baseURL, apiKey))
+	return nil
+}
+
+// codexRelayInstallationID 为中转对话和模型发现提供同源的设备标识。
+// 真实客户端的 installation id 是 UUIDv4，与 deriveStableCodexUUID 一致。
+func codexRelayInstallationID(baseURL, apiKey string) string {
+	baseURL = strings.ToLower(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+	return deriveStableCodexUUID("codex2api:openai-responses-installation:v1:" + baseURL + "|" + strings.TrimSpace(apiKey))
 }
 
 func DefaultCodexUserAgentConfigJSON() string {

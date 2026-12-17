@@ -135,24 +135,24 @@ func (h *Handler) importAccountFolder(c *gin.Context) {
 	value, _ := c.Get(accountImportOwnerKey)
 	owner, ok := value.([32]byte)
 	if !ok {
-		writeError(c, http.StatusUnauthorized, "admin key is invalid or missing")
+		writeError(c, http.StatusUnauthorized, "管理密钥无效或缺失")
 		return
 	}
 	stage := phase == "stage" || phase == "stage-last"
 	if !stage && phase != "prepare" && phase != "commit" && phase != "cancel" {
-		writeError(c, http.StatusBadRequest, "invalid folder import phase")
+		writeError(c, http.StatusBadRequest, "无效的文件夹导入阶段")
 		return
 	}
 	index, err := strconv.Atoi(c.GetHeader(accountImportBatchHeader))
 	if phase != "cancel" && (err != nil || index < 0 || index >= folderImportMaxBatches) {
-		writeError(c, http.StatusBadRequest, "invalid folder import batch, at most 100 batches")
+		writeError(c, http.StatusBadRequest, "无效的文件夹导入批次，最多 100 批")
 		return
 	}
 	id := c.GetHeader(accountImportSessionHeader)
 	s := &h.accountImportFolders
 	id, folder, status := s.acquire(id, owner, stage && id == "" && index == 0)
 	if folder == nil {
-		writeError(c, status, "the folder import session is unavailable, import again")
+		writeError(c, status, "文件夹导入会话不可用，请重新导入")
 		return
 	}
 	keep := true
@@ -205,7 +205,7 @@ func (h *Handler) importAccountFolder(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 		return
 	}
-	writeError(c, http.StatusConflict, "the folder import batch is not ready or was already processed")
+	writeError(c, http.StatusConflict, "文件夹导入批次未就绪或已处理")
 }
 
 func (h *Handler) stageAccountImportBatch(c *gin.Context, folder *accountImportFolder, last bool) bool {
@@ -221,7 +221,7 @@ func (h *Handler) stageAccountImportBatch(c *gin.Context, folder *accountImportF
 			return false
 		}
 		if format != "json" && format != "json_at" {
-			writeError(c, http.StatusBadRequest, "a folder import session accepts JSON only")
+			writeError(c, http.StatusBadRequest, "文件夹导入会话只接受 JSON")
 			return false
 		}
 		folder.preferAT = format == "json_at"
@@ -230,16 +230,16 @@ func (h *Handler) stageAccountImportBatch(c *gin.Context, folder *accountImportF
 	}
 	fileBytes, status := folderImportBatchSize(files)
 	if status == http.StatusBadRequest {
-		writeError(c, status, "each folder import batch holds at most 100 files")
+		writeError(c, status, "每个文件夹导入批次最多 100 个文件")
 		return false
 	}
 	if status == http.StatusRequestEntityTooLarge {
-		writeError(c, status, "an import batch of several files must not exceed 150 MiB")
+		writeError(c, status, "多个文件的导入批次不得超过 150 MiB")
 		return false
 	}
 	s := &h.accountImportFolders
 	if !s.reserve(folder, fileBytes) {
-		writeError(c, http.StatusRequestEntityTooLarge, "not enough staging space for the folder import")
+		writeError(c, http.StatusRequestEntityTooLarge, "文件夹导入暂存空间不足")
 		return false
 	}
 	tokens, err := parseJSONImportFiles(files, folder.preferAT)
@@ -249,12 +249,12 @@ func (h *Handler) stageAccountImportBatch(c *gin.Context, folder *accountImportF
 	}
 	// Budget per-token structures as well as file bytes, including tiny records.
 	if !s.reserve(folder, int64(len(tokens))*1024) {
-		writeError(c, http.StatusRequestEntityTooLarge, "not enough staging space for the folder import")
+		writeError(c, http.StatusRequestEntityTooLarge, "文件夹导入暂存空间不足")
 		return false
 	}
 	folder.tokenCount += len(tokens)
 	if last && folder.tokenCount == 0 {
-		writeError(c, http.StatusBadRequest, "no valid account credentials found in the JSON files")
+		writeError(c, http.StatusBadRequest, "JSON 文件中未找到有效的账号凭据")
 		return false
 	}
 	folder.batches = append(folder.batches, tokens)

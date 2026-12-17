@@ -12,7 +12,7 @@ func TestNormalizeVisibleChannels(t *testing.T) {
 		in   []string
 		want []string
 	}{
-		{"nil means everything visible", nil, []string{"codex"}},
+		{"nil means everything visible", nil, []string{"codex", "claude", "antigravity", "grok", "kiro", "opencode"}},
 		{"empty list keeps the fallback", []string{}, []string{"codex"}},
 		{"fallback is added when missing", []string{"other"}, []string{"codex"}},
 		{"unknown, blank and duplicate entries are dropped and order is canonical", []string{" Codex ", "", "other", "codex", "unknown"}, []string{"codex"}},

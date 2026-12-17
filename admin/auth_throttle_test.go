@@ -113,7 +113,7 @@ func TestAdminAuthMiddlewareMissingKeyDoesNotCountAsFailure(t *testing.T) {
 	router := gin.New()
 	handler.RegisterRoutes(router)
 
-	// The signed-out admin page probes health without a key on every load; repeated refreshes must not lock the IP.
+	// 未登录的管理页每次加载都会无密钥探测 health；反复刷新不能把 IP 锁住。
 	for i := 0; i < adminAuthMaxFailures*3; i++ {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/admin/health", nil))

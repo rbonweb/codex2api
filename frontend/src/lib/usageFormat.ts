@@ -1,3 +1,16 @@
+import type { UsageStats } from '../types'
+
+// input_tokens 已含缓存读取部分。对区间总量或单个时间桶求比值，避免短请求与长请求等权。
+export function inputCacheHitRate(cachedTokens = 0, inputTokens = 0): number {
+  if (!Number.isFinite(inputTokens) || inputTokens <= 0 || !Number.isFinite(cachedTokens) || cachedTokens <= 0) return 0
+  return Math.min(1, cachedTokens / inputTokens) * 100
+}
+
+export function rangeInputCacheHitRate(stats?: UsageStats | null): number {
+  // 兼容未提供 today_input_tokens 的旧版后台。today_cache_rate 始终按请求数统计。
+  return inputCacheHitRate(stats?.today_cached_tokens, stats?.today_input_tokens ?? stats?.today_prompt_tokens)
+}
+
 // 长窗口(7d 槽)的显示标签。plus/pro 为周窗(7d),free/team plan 实为月窗(约 30 天),
 // 标签写死 7d 会误导(issue #324)。优先用后端识别的窗口类型,其次按真实周期秒数推导,
 // 都未知时回退 '7d'(与后端槽位命名一致)。
@@ -65,13 +78,28 @@ export function needsUsageReload(account: {
 
 type AccountStatusSource = {
   status?: string | null
+  openai_responses_api?: boolean
+  grok_api?: boolean
+  antigravity_api?: boolean
+  claude_api?: boolean
+  kiro_api?: boolean
+  claude_usage_probe_at?: string | null
+  claude_usage_probe_error?: string | null
   usage_percent_5h?: number | null
   usage_percent_7d?: number | null
 }
 
 export function isUnsampledQuotaAccount(account: AccountStatusSource): boolean {
   const status = (account.status || '').toLowerCase()
-  if (status === 'unauthorized' || status === 'error') {
+  if (
+    status === 'unauthorized' ||
+    status === 'error' ||
+    account.openai_responses_api ||
+    account.grok_api ||
+    // Antigravity / Kiro 的额度来自控制面配额快照,没有 5h/7d 采样窗口(与后端口径一致)。
+    account.antigravity_api ||
+    account.kiro_api
+  ) {
     return false
   }
   // k12 等 team 型工作区可能只返回 5h 窗口：任一窗口有数据即算已采样。

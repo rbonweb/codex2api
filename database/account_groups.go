@@ -28,11 +28,28 @@ type AccountGroup struct {
 }
 
 const (
-	AccountGroupChannelCodex = "codex"
+	AccountGroupChannelCodex       = "codex"
+	AccountGroupChannelGrok        = "grok"
+	AccountGroupChannelAntigravity = "antigravity"
+	AccountGroupChannelClaude      = "claude"
+	AccountGroupChannelKiro        = "kiro"
+	AccountGroupChannelOpenCode    = "opencode"
 )
 
 // NormalizeAccountGroupChannel 归一分组渠道:只剩 codex 一个渠道,任何输入都按 codex。
 func NormalizeAccountGroupChannel(channel string) string {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case AccountGroupChannelGrok:
+		return AccountGroupChannelGrok
+	case AccountGroupChannelAntigravity:
+		return AccountGroupChannelAntigravity
+	case AccountGroupChannelClaude:
+		return AccountGroupChannelClaude
+	case AccountGroupChannelKiro:
+		return AccountGroupChannelKiro
+	case AccountGroupChannelOpenCode:
+		return AccountGroupChannelOpenCode
+	}
 	return AccountGroupChannelCodex
 }
 

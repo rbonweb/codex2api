@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -24,19 +25,19 @@ import (
 func (h *Handler) ResetAPIKeyWeeklyQuota(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
-		writeError(c, http.StatusBadRequest, "invalid API key ID")
+		writeError(c, http.StatusBadRequest, "无效的 API Key ID")
 		return
 	}
 	var body struct {
 		RequestID string `json:"request_id"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
-		writeError(c, http.StatusBadRequest, "provide a JSON body with a request_id UUID")
+		writeError(c, http.StatusBadRequest, "请提供 JSON 请求体及 request_id UUID")
 		return
 	}
 	requestID, err := uuid.Parse(body.RequestID)
 	if err != nil || requestID == uuid.Nil {
-		writeError(c, http.StatusBadRequest, "request_id must be a non-empty UUID; use the same value when retrying")
+		writeError(c, http.StatusBadRequest, "request_id 必须是非空 UUID；重试时使用同一个值")
 		return
 	}
 
@@ -45,10 +46,10 @@ func (h *Handler) ResetAPIKeyWeeklyQuota(c *gin.Context) {
 	result, err := h.db.ResetAPIKeyWeeklyQuota(ctx, id, requestID.String())
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		writeError(c, http.StatusNotFound, "API key not found")
+		writeError(c, http.StatusNotFound, "API Key 不存在")
 		return
 	case errors.Is(err, database.ErrAPIKeyWeeklyQuotaResetRequiresLimits):
-		writeError(c, http.StatusBadRequest, "set a 7-day and a 30-day cost limit greater than 0 for this API key first")
+		writeError(c, http.StatusBadRequest, "请先为此 API Key 设置大于 0 的 7 天和 30 天金额上限")
 		return
 	case err != nil:
 		writeInternalError(c, err)
@@ -66,7 +67,7 @@ func (h *Handler) ResetAPIKeyWeeklyQuota(c *gin.Context) {
 		id, result.RequestID, result.ExemptedCost, result.Replayed, security.SanitizeLog(c.ClientIP()),
 	))
 	c.JSON(http.StatusOK, gin.H{
-		"message":       "The 7-day usage of the API key was reset, and the matching actual cost is exempted from the 30-day limit accounting",
+		"message":       i18n.ForRequest(c.Request, "API Key 7 天用量已重置，对应实际费用已从 30 天限额计费用量中免计"),
 		"request_id":    result.RequestID,
 		"reset_at":      result.ResetAt,
 		"exempted_cost": result.ExemptedCost,

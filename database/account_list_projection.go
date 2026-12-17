@@ -18,6 +18,11 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 			upstream_type text, email text, base_url text, plan_type text,
 			models jsonb, models_source text, api_key text, refresh_token text, scheduler_priority text,
 			avatar_url text, verified_email boolean, project_id text,
+			antigravity_sync_error text, antigravity_sync_warning text,
+			antigravity_permissions text, antigravity_entitlements text, antigravity_quota text,
+			claude_usage_probe_at text, claude_usage_probe_error text,
+			claude_auth_kind text, kiro_auth_kind text, kiro_login_source text, kiro_usage text,
+			opencode_mode text, opencode_anthropic_base_url text, opencode_protocol_rules text, opencode_catalog_models text, opencode_usage text,
 			subscription_expires_at text, subscription_sync_state text, subscription_grace_until text
 		)`
 	credentialColumns := `
@@ -32,6 +37,21 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 		COALESCE(account_public.avatar_url, ''),
 		COALESCE(account_public.verified_email, false),
 		COALESCE(account_public.project_id, ''),
+		COALESCE(account_public.antigravity_sync_error, ''),
+		COALESCE(account_public.antigravity_sync_warning, ''),
+		COALESCE(NULLIF(account_public.antigravity_permissions, ''), account_public.antigravity_entitlements, ''),
+		COALESCE(account_public.antigravity_quota, ''),
+		COALESCE(account_public.claude_usage_probe_at, ''),
+		COALESCE(account_public.claude_usage_probe_error, ''),
+		COALESCE(account_public.claude_auth_kind, ''),
+		COALESCE(account_public.kiro_auth_kind, ''),
+		COALESCE(account_public.kiro_login_source, ''),
+		COALESCE(account_public.kiro_usage, ''),
+		COALESCE(account_public.opencode_mode, ''),
+		COALESCE(account_public.opencode_anthropic_base_url, ''),
+		COALESCE(account_public.opencode_protocol_rules, ''),
+		COALESCE(account_public.opencode_catalog_models, ''),
+		COALESCE(account_public.opencode_usage, ''),
 		COALESCE(account_public.subscription_expires_at, ''),
 		COALESCE(account_public.subscription_sync_state, ''),
 		COALESCE(account_public.subscription_grace_until, '')`
@@ -49,6 +69,21 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 			COALESCE(json_extract(credentials, '$.avatar_url'), ''),
 			CASE WHEN COALESCE(json_extract(credentials, '$.verified_email'), 0) <> 0 THEN 1 ELSE 0 END,
 			COALESCE(json_extract(credentials, '$.project_id'), ''),
+			COALESCE(json_extract(credentials, '$.antigravity_sync_error'), ''),
+			COALESCE(json_extract(credentials, '$.antigravity_sync_warning'), ''),
+			COALESCE(NULLIF(json_extract(credentials, '$.antigravity_permissions'), ''), json_extract(credentials, '$.antigravity_entitlements'), '{}'),
+			COALESCE(json_extract(credentials, '$.antigravity_quota'), '{}'),
+			COALESCE(json_extract(credentials, '$.claude_usage_probe_at'), ''),
+			COALESCE(json_extract(credentials, '$.claude_usage_probe_error'), ''),
+			COALESCE(json_extract(credentials, '$.claude_auth_kind'), ''),
+			COALESCE(json_extract(credentials, '$.kiro_auth_kind'), ''),
+			COALESCE(json_extract(credentials, '$.kiro_login_source'), ''),
+			COALESCE(json_extract(credentials, '$.kiro_usage'), ''),
+			COALESCE(json_extract(credentials, '$.opencode_mode'), ''),
+			COALESCE(json_extract(credentials, '$.opencode_anthropic_base_url'), ''),
+			COALESCE(json_extract(credentials, '$.opencode_protocol_rules'), ''),
+			COALESCE(json_extract(credentials, '$.opencode_catalog_models'), ''),
+			COALESCE(json_extract(credentials, '$.opencode_usage'), ''),
 			COALESCE(json_extract(credentials, '$.subscription_expires_at'), ''),
 			COALESCE(json_extract(credentials, '$.subscription_sync_state'), ''),
 			COALESCE(json_extract(credentials, '$.subscription_grace_until'), '')`
@@ -86,6 +121,10 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 	var cooldownRaw, tagsRaw, createdRaw, updatedRaw interface{}
 	var upstreamType, email, baseURL, planType, schedulerPriority string
 	var avatarURL, projectID string
+	var antigravitySyncError, antigravitySyncWarning, antigravityPermissions, antigravityQuota string
+	var claudeUsageProbeAt, claudeUsageProbeError, claudeAuthKind string
+	var kiroAuthKind, kiroLoginSource, kiroUsage string
+	var openCodeMode, openCodeAnthropicBaseURL, openCodeProtocolRules, openCodeCatalogModels, openCodeUsage string
 	var subscriptionExpiresAt, subscriptionSyncState, subscriptionGraceUntil string
 	var modelsRaw interface{}
 	var modelsSource string
@@ -97,6 +136,10 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 		&upstreamType, &email, &baseURL, &planType, &modelsRaw, &modelsSource,
 		&hasAPIKey, &hasRefreshToken, &schedulerPriority,
 		&avatarURL, &verifiedEmail, &projectID,
+		&antigravitySyncError, &antigravitySyncWarning, &antigravityPermissions, &antigravityQuota,
+		&claudeUsageProbeAt, &claudeUsageProbeError, &claudeAuthKind,
+		&kiroAuthKind, &kiroLoginSource, &kiroUsage,
+		&openCodeMode, &openCodeAnthropicBaseURL, &openCodeProtocolRules, &openCodeCatalogModels, &openCodeUsage,
 		&subscriptionExpiresAt, &subscriptionSyncState, &subscriptionGraceUntil,
 	); err != nil {
 		return nil, fmt.Errorf("扫描账号列表投影失败: %w", err)
@@ -137,6 +180,20 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 	}
 	// 订阅状态筛选按快照行计算业务状态（到期/宽限期/同步状态）;投影缺了这三个键会让
 	// 全部账号被判成"状态未知"。
+	for key, value := range map[string]string{
+		"kiro_auth_kind":              kiroAuthKind,
+		"kiro_login_source":           kiroLoginSource,
+		"kiro_usage":                  kiroUsage,
+		"opencode_mode":               openCodeMode,
+		"opencode_anthropic_base_url": openCodeAnthropicBaseURL,
+		"opencode_protocol_rules":     openCodeProtocolRules,
+		"opencode_catalog_models":     openCodeCatalogModels,
+		"opencode_usage":              openCodeUsage,
+	} {
+		if trimmed := strings.TrimSpace(value); trimmed != "" && trimmed != "{}" {
+			row.Credentials[key] = trimmed
+		}
+	}
 	if trimmed := strings.TrimSpace(subscriptionExpiresAt); trimmed != "" {
 		row.Credentials["subscription_expires_at"] = trimmed
 	}

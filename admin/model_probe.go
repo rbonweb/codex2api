@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -70,8 +71,12 @@ func (h *Handler) ProbeAccountModels(c *gin.Context) {
 	if isCodexOAuthAccount(account) && !account.IsCodexAgentIdentity() {
 		// A probe previews actual responses. Refresh capability metadata but preserve model rules.
 		if _, err := h.loadCodexAccountModelList(c.Request.Context(), account); err != nil {
-			log.Printf("[account %d] capability list refresh before model probe failed: %s", id, security.SanitizeLog(err.Error()))
+			log.Printf("[账号 %d] 模型探测前能力清单刷新失败: %s", id, security.SanitizeLog(err.Error()))
 		}
+	}
+	models := proxy.TextTestModelIDs(c.Request.Context(), h.db)
+	if account.IsClaudeOAuth() {
+		models = claudeProbeModelIDs(account)
 	}
 	models := proxy.TextTestModelIDs(c.Request.Context(), h.db)
 	streaming := strings.EqualFold(c.Query("stream"), "true")
@@ -102,7 +107,7 @@ func (h *Handler) ProbeAccountModels(c *gin.Context) {
 
 	results := h.runProbeModels(c.Request.Context(), account, models, concurrency, nil)
 	available := collectAvailableModels(results)
-	c.JSON(http.StatusOK, gin.H{
+	writeLocalizedJSON(c, http.StatusOK, gin.H{
 		"available": available,
 		"results":   results,
 	})

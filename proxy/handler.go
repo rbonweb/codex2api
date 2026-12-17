@@ -44,6 +44,7 @@ func upstreamErrorConsoleBody(body []byte) string {
 	if len(bytes.TrimSpace(body)) > 0 && !gjson.ValidBytes(body) {
 		return fmt.Sprintf("[non-JSON upstream body omitted; %d bytes]", len(body))
 	}
+	body = googleQuotaErrorLogBody(body)
 	truncated := false
 	if len(body) > consoleUpstreamErrorLogMaxBytes {
 		body = body[:consoleUpstreamErrorLogMaxBytes]
@@ -132,6 +133,45 @@ func (h *Handler) nextAccountForSessionWithDispatchGuard(sessionID string, apiKe
 	return h.store.NextForSessionWithDispatchGuardForProvider(opts, sessionID, apiKeyID, exclude, filter)
 }
 
+// selectionOptionsForRequest 依据当前请求渠道与 public model 组装选号上下文：Antigravity
+// 渠道请求据此在 Store 侧启用首绑 / Fresh 加权避险，其余渠道 Provider 非 antigravity，
+// Store 走既有选号逻辑，行为不变。
+func selectionOptionsForRequest(c *gin.Context, model string, policy auth.DispatchPolicy) auth.SelectionOptions {
+	return selectionOptionsForRequestWithProvider(c, model, policy, "")
+}
+
+// selectionOptionsForRequestWithProvider 与 selectionOptionsForRequest 相同，只是用
+// forceProvider 覆盖请求渠道作为选号渠道（forceProvider 为空表示沿用请求渠道）。
+// native Gemini（generateContent / countTokens）的候选池被 antigravityOAuthChannelAccountFilter
+// 硬限定为 Antigravity OAuth：auto 渠道 Key 走到这两个入口时 requestUpstreamChannel 为空，
+// 不覆盖就会把加权避险整个关掉，所以这两个入口按候选池的真实归属强制
+// Provider=antigravity。
+func selectionOptionsForRequestWithProvider(c *gin.Context, model string, policy auth.DispatchPolicy, forceProvider string) auth.SelectionOptions {
+	provider := strings.TrimSpace(forceProvider)
+	if provider == "" {
+		provider = requestUpstreamChannel(c)
+	}
+	return auth.SelectionOptions{
+		Provider: provider,
+		Model:    strings.TrimSpace(model),
+		Policy:   policy,
+	}
+}
+
+// selectionOptionsForCandidatePool 组装选号上下文，并由入口声明候选池是否已显式排除
+// Antigravity 账号（antigravityExcluded）。
+//
+// 排除时保留模型和 Policy，不带 Provider：这类入口（compact 执行器、native remote
+// compaction）的候选只剩 Codex 官方与 relay 账号，而 Antigravity 渠道 Key 打到这些
+// 入口时 requestUpstreamChannel 仍是 antigravity，沿用请求渠道就会让 Store 侧对
+// Codex relay 候选套用 Antigravity 加权打分，并绕过 spread / HRW 一致哈希。
+func selectionOptionsForCandidatePool(c *gin.Context, model string, policy auth.DispatchPolicy, antigravityExcluded bool) auth.SelectionOptions {
+	if antigravityExcluded {
+		return auth.SelectionOptions{Model: strings.TrimSpace(model), Policy: policy}
+	}
+	return selectionOptionsForRequest(c, model, policy)
+}
+
 func dispatchPolicyForModel(model string) auth.DispatchPolicy {
 	if isProOnlyModel(model) {
 		return auth.DispatchPolicySpark
@@ -139,9 +179,8 @@ func dispatchPolicyForModel(model string) auth.DispatchPolicy {
 	return auth.DispatchPolicyStandard
 }
 
-// DispatchPolicyForModel lets callers outside request handling (such as the
-// background intelligence check) get the same usage-window policy for a model
-// that account selection uses.
+// DispatchPolicyForModel 供请求处理之外的调用方（如后台检测）按模型取得与选号一致的
+// 用量窗口口径。
 func DispatchPolicyForModel(model string) auth.DispatchPolicy {
 	return dispatchPolicyForModel(model)
 }
@@ -155,12 +194,59 @@ func (h *Handler) withModelCooldownFilter(ctx context.Context, model string, fil
 	return h.store.WithModelCooldownFilterContext(ctx, model, filter)
 }
 
-// withRequestModelCooldownFilter 应用跨实例模型冷却过滤器：对公开模型做单一 key 的共享缓存冷却检查。
+// antigravityRequestCooldownKeys 解析 public model 对应的 wireModel 与（Argon / 普通 Gemini）
+// 各自共享的 familyKey，供跨实例三键冷却检查使用。wireModel 取自模型目录
+// （AntigravityWireModelID），只适用于 OAuth。API Key 账号需按各自映射解析实际 Gemini ID。
+// 账号是否具备该 wire 支撑已由 antigravityChannelAccountFilter 单独把关，
+// 这里只负责冷却键。非 Gemini 模型的 familyKey 为空串。
+func antigravityRequestCooldownKeys(model string) (wireModel string, familyKey string) {
+	wireModel, _ = AntigravityWireModelID(model)
+	if antigravityIsGeminiModel(model) || antigravityIsGeminiModel(wireModel) {
+		familyKey = antigravityGeminiQuotaCooldownKey(model, wireModel)
+	}
+	return wireModel, familyKey
+}
+
+// withRequestModelCooldownFilter 应用跨实例模型冷却过滤器，按下游 Key 的渠道限定分三档：
+//   - antigravity：额外解析 public model 对应的 wireModel 及（Gemini 家族）共享 familyKey，
+//     用 WithAntigravityCooldownFilterContext 对三个 key 一并做跨实例检查——任一 key 由其它
+//     实例写入的冷却都能在本实例选号时过滤掉该账号，闭合「本地内存已限流但跨实例缓存未拦截」
+//     的缺口；
+//   - auto（渠道未限定）：候选池里既可能有 Antigravity 账号（native Gemini 入口硬限定为
+//     Antigravity OAuth，Responses / Chat / Messages 也允许），也可能有其它渠道账号，改用
+//     WithAntigravityAwareCooldownFilterContext 按候选账号类型分别取三键 / 单键检查——
+//     Antigravity 账号同样能看到跨实例 wire / family 冷却，非 Antigravity 账号行为不变；
+//   - 其它显式渠道（codex / grok / claude）：候选池不含 Antigravity 账号，沿用单一
+//     publicModel 检查，行为不变。
 func (h *Handler) withRequestModelCooldownFilter(c *gin.Context, ctx context.Context, model string, filter auth.AccountFilter) auth.AccountFilter {
 	if h == nil || h.store == nil {
 		return filter
 	}
-	return h.store.WithModelCooldownFilterContext(ctx, model, filter)
+	var standard auth.AccountFilter
+	switch requestUpstreamChannel(c) {
+	case database.UpstreamChannelAntigravity:
+		wireModel, familyKey := antigravityRequestCooldownKeys(model)
+		standard = h.store.WithAntigravityCooldownFilterContext(ctx, model, wireModel, familyKey, filter)
+	case database.UpstreamChannelAuto:
+		wireModel, familyKey := antigravityRequestCooldownKeys(model)
+		standard = h.store.WithAntigravityAwareCooldownFilterContext(ctx, model, wireModel, familyKey, filter)
+	default:
+		return h.store.WithModelCooldownFilterContext(ctx, model, filter)
+	}
+	if !auth.AntigravityExperimentalInteractionsEnabled() {
+		return standard
+	}
+	return func(account *auth.Account) bool {
+		if account.AntigravityAuthKind() != auth.AntigravityAuthKindAPIKey {
+			return standard(account)
+		}
+		wire, ok := antigravityResolvePublicModelForAccount(account, model)
+		if !ok {
+			return false
+		}
+		family := antigravityGeminiQuotaCooldownKey(model, wire)
+		return h.store.WithAntigravityCooldownFilterContext(ctx, model, wire, family, filter)(account)
+	}
 }
 
 func (h *Handler) shouldUseWebsocketForHTTP() bool {
@@ -380,7 +466,17 @@ func isSparkPlanCandidate(planType string) bool {
 
 // accountFilterForResponsesWebSocket 返回 Responses WebSocket 入口的账号过滤器，即 Codex 选号过滤器。
 func accountFilterForResponsesWebSocket(model string) auth.AccountFilter {
-	return accountFilterForModel(strings.TrimSpace(model))
+	return accountFilterForResponsesWebSocketWithGate(model, model, enforceModelRateLimits)
+}
+
+func accountFilterForResponsesWebSocketWithGate(originalModel, effectiveModel string, gate modelRateLimitGate) auth.AccountFilter {
+	route := accountFilterForResponsesModelWithGate(originalModel, effectiveModel, true, gate)
+	return func(account *auth.Account) bool {
+		if account == nil || (account.IsRelayStyle() && !account.OpenAIResponsesUsesUpstreamWebsocket()) {
+			return false
+		}
+		return route(account)
+	}
 }
 
 func accountFilterForModel(model string) auth.AccountFilter {
@@ -406,6 +502,124 @@ func accountFilterForModelWithGate(model string, gate modelRateLimitGate) auth.A
 	}
 }
 
+// requestUpstreamChannel 返回当前请求下游 Key 的上游渠道限定（空=不限）。
+func requestUpstreamChannel(c *gin.Context) string {
+	row := apiKeyRowFromContext(c)
+	if row == nil {
+		return ""
+	}
+	return row.Limits.ResolveUpstreamChannel()
+}
+
+// applyUpstreamChannelFilter 按下游 Key 的上游渠道限定收窄既有过滤器。
+// 保留既有端点能力约束很重要：compact / Messages / Chat 等路径可能显式排除
+// 某类账号，渠道选择不能把这些硬门覆盖掉。
+func (h *Handler) applyUpstreamChannelFilter(c *gin.Context, effectiveModel string, filter auth.AccountFilter) auth.AccountFilter {
+	return h.applyUpstreamChannelFilterWithGate(c, effectiveModel, filter, enforceModelRateLimits)
+}
+
+func (h *Handler) applyUpstreamChannelFilterWithGate(c *gin.Context, effectiveModel string, filter auth.AccountFilter, gate modelRateLimitGate) auth.AccountFilter {
+	// A synthetic base can authorize a tier only on an OAuth account that
+	// still has the same grouping when the scheduler selects it.
+	if base := antigravityDynamicRequestBase(c, effectiveModel); base != "" {
+		previous := filter
+		filter = func(account *auth.Account) bool {
+			current, _, ok := account.AntigravityModelEffort(effectiveModel)
+			return ok && current == base && (previous == nil || previous(account))
+		}
+	}
+	combine := func(channelFilter auth.AccountFilter) auth.AccountFilter {
+		return func(account *auth.Account) bool {
+			return channelFilter(account) && (filter == nil || filter(account))
+		}
+	}
+	switch requestUpstreamChannel(c) {
+	case database.UpstreamChannelGrok:
+		return combine(grokChannelAccountFilterWithGate(effectiveModel, gate))
+	case database.UpstreamChannelAntigravity:
+		return combine(antigravityChannelAccountFilterWithGate(effectiveModel, gate))
+	case database.UpstreamChannelClaude:
+		return combine(claudeChannelAccountFilterWithGate(effectiveModel, gate))
+	case database.UpstreamChannelKiro:
+		return combine(kiroChannelAccountFilterWithGate(effectiveModel, gate))
+	case database.UpstreamChannelOpenCode:
+		return combine(openCodeChannelAccountFilterWithGate(effectiveModel, gate))
+	case database.UpstreamChannelCodex:
+		return func(account *auth.Account) bool {
+			if account == nil || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsClaudeOAuth() || account.IsKiro() || account.IsOpenCode() {
+				return false
+			}
+			return filter == nil || filter(account)
+		}
+	}
+	return filter
+}
+
+func claudeChannelAccountFilter(model string) auth.AccountFilter {
+	return claudeChannelAccountFilterWithGate(model, enforceModelRateLimits)
+}
+
+func claudeChannelAccountFilterWithGate(model string, gate modelRateLimitGate) auth.AccountFilter {
+	model = strings.TrimSpace(model)
+	return func(account *auth.Account) bool {
+		return account != nil && account.IsClaudeOAuth() &&
+			!gate.blocks(account, model) && claudeAccountSupportsModel(account, model)
+	}
+}
+
+// excludeClaudeAccountsFilter fences the native-Messages-only Claude provider
+// from OpenAI Responses and Chat Completions routes.
+func excludeClaudeAccountsFilter(filter auth.AccountFilter) auth.AccountFilter {
+	return func(account *auth.Account) bool {
+		return account != nil && !account.IsClaudeOAuth() && (filter == nil || filter(account))
+	}
+}
+
+// grokChannelAccountFilter 是 grok 渠道 Key 的账号过滤器：仅 Grok 账号；
+// mapping 先行。账号写了模型列表时，只调度列表里的模型；列表为空时用可见目录，
+// 还没同步目录时用默认模型列表。
+func grokChannelAccountFilter(model string) auth.AccountFilter {
+	return grokChannelAccountFilterWithGate(model, enforceModelRateLimits)
+}
+
+func grokChannelAccountFilterWithGate(model string, gate modelRateLimitGate) auth.AccountFilter {
+	model = strings.TrimSpace(model)
+	return func(account *auth.Account) bool {
+		if account == nil || !account.IsGrokAPI() {
+			return false
+		}
+		routedModel := model
+		if mappedModel, ok := resolveAccountModelMapping(account, model); ok && mappedModel != "" {
+			routedModel = mappedModel
+		}
+		if gate.blocks(account, routedModel) {
+			return false
+		}
+		return grokAccountSupportsVisibleModel(account, routedModel)
+	}
+}
+
+func antigravityChannelAccountFilter(model string) auth.AccountFilter {
+	return antigravityChannelAccountFilterWithGate(model, enforceModelRateLimits)
+}
+
+func antigravityChannelAccountFilterWithGate(model string, gate modelRateLimitGate) auth.AccountFilter {
+	model = strings.TrimSpace(model)
+	return func(account *auth.Account) bool {
+		if account == nil || !account.IsAntigravityAPI() || !account.AntigravityDispatchEnabled() {
+			return false
+		}
+		wireModel, supported := antigravityResolvePublicModelForAccount(account, model)
+		if !supported {
+			return false
+		}
+		if gate.blocksAntigravity(account, model, wireModel) {
+			return false
+		}
+		return true
+	}
+}
+
 func accountFilterForResponsesModel(model string, allowCodexAccounts bool) auth.AccountFilter {
 	return accountFilterForResponsesModelWithOriginal(model, model, allowCodexAccounts)
 }
@@ -419,9 +633,15 @@ func accountFilterForResponsesModelWithGate(originalModel string, effectiveModel
 }
 
 func accountFilterForCompactResponsesModelWithOriginal(originalModel string, effectiveModel string, allowCodexAccounts bool) auth.AccountFilter {
-	inner := accountFilterForInlineCompactionModelWithOriginal(originalModel, effectiveModel, allowCodexAccounts)
+	return accountFilterForCompactResponsesModelWithGate(originalModel, effectiveModel, allowCodexAccounts, enforceModelRateLimits)
+}
+
+func accountFilterForCompactResponsesModelWithGate(originalModel, effectiveModel string, allowCodexAccounts bool, gate modelRateLimitGate) auth.AccountFilter {
+	inner := accountFilterForInlineCompactionModelWithGate(originalModel, effectiveModel, allowCodexAccounts, gate)
 	return func(account *auth.Account) bool {
-		return account != nil && inner(account)
+		// The dedicated compact executor has no Grok, Kiro, or OpenCode adapter. Inline compaction
+		// on ordinary Responses has a separate provider capability boundary.
+		return account != nil && !account.IsGrokAPI() && !account.IsKiro() && !account.IsOpenCode() && inner(account)
 	}
 }
 
@@ -447,11 +667,80 @@ func accountFilterForResponsesModelResolver(effectiveModel string, allowCodexAcc
 		if account == nil {
 			return false
 		}
+		if account.IsAntigravityAPI() {
+			if !account.AntigravityDispatchEnabled() {
+				return false
+			}
+			wireModel, supported := antigravityResolvePublicModelForAccount(account, effectiveModel)
+			return supported && !gate.blocksAntigravity(account, effectiveModel, wireModel) && gate.allowsShared(account, effectiveModel)
+		}
+		if account.IsRelayStyle() {
+			routedModel := effectiveModel
+			if mappedModel, ok := resolveMapping(account); ok && mappedModel != "" {
+				routedModel = mappedModel
+			}
+			supported := relayAccountSupportsModel(account, routedModel)
+			return supported && !gate.blocks(account, routedModel) && gate.allowsShared(account, routedModel)
+		}
 		if !allowCodexAccounts {
 			return false
 		}
-		return codexFilter(account)
+		return codexFilter(account) && gate.allowsShared(account, effectiveModel)
 	}
+}
+
+// relayAccountSupportsModel 判断 relay 风格账号能否服务指定模型。
+// 普通 relay 中转必须显式声明 models 列表；Grok 账号没有模型列表时按默认
+// Grok 模型集放行——与 /v1/models 的默认集注册（supportedModelIDs）保持一致，
+// 否则通用 Key 在模型列表里看得到 grok-4.5 却永远调度不到（恒 503）。
+// 写了模型列表的 Grok 账号只调度列表里的模型。
+func relayAccountSupportsModel(account *auth.Account, model string) bool {
+	if account == nil {
+		return false
+	}
+	// Claude Code OAuth 账号服务 claude-* 模型；显式 Models 白名单优先收窄。
+	// 该分支对所有非 claude 账号恒不进入，保持既有准入行为不变。
+	if account.IsClaudeOAuth() {
+		return claudeAccountSupportsModel(account, model)
+	}
+	if account.IsKiro() {
+		return kiroAccountSupportsModel(account, model)
+	}
+	if account.IsOpenCode() {
+		return openCodeAccountSupportsModel(account, model)
+	}
+	if account.IsAntigravityAPI() {
+		if !account.AntigravityDispatchEnabled() {
+			return false
+		}
+		_, ok := antigravityResolvePublicModelForAccount(account, model)
+		return ok
+	}
+	if account.IsGrokAPI() {
+		return grokAccountSupportsVisibleModel(account, model)
+	}
+	if account.SupportsOpenAIResponsesModel(model) {
+		return true
+	}
+	return false
+}
+
+// grokAccountSupportsVisibleModel keeps request admission aligned with the
+// account-scoped model list exposed by /v1/models. A saved model list is the
+// set of text models that account can serve. It does not inherit sibling
+// names from the catalog. An empty list still uses the visible catalog, or
+// conservative defaults before the first catalog sync.
+func grokAccountSupportsVisibleModel(account *auth.Account, model string) bool {
+	if account == nil || !account.IsGrokAPI() || !account.GrokChannelSupportsModel(model) {
+		return false
+	}
+	if !account.GrokDispatchHardAllowed(time.Now()) {
+		return false
+	}
+	if !modelIDInList(model, GrokVisibleModelIDsForAccount(account)) {
+		return false
+	}
+	return GrokModelRoutable(account, model, GrokProtocolResponses, time.Now())
 }
 
 func modelIDInList(model string, models []string) bool {
@@ -461,6 +750,39 @@ func modelIDInList(model string, models []string) bool {
 	}
 	for _, candidate := range models {
 		if strings.EqualFold(strings.TrimSpace(candidate), model) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) modelSupportedByAccountMapping(model string) bool {
+	model = strings.TrimSpace(model)
+	if model == "" || h == nil || h.store == nil {
+		return false
+	}
+	for _, account := range h.store.Accounts() {
+		if account == nil || !account.IsRelayStyle() || account.IsClaudeOAuth() {
+			continue
+		}
+		if account.IsAntigravityAPI() {
+			if !account.AntigravityDispatchEnabled() {
+				continue
+			}
+			if _, ok := antigravityResolvePublicModelForAccount(account, model); ok {
+				return true
+			}
+			continue
+		}
+		// Kiro / OpenCode 账号直接服务自己目录里的模型，不需要先配映射。
+		if account.IsKiro() && kiroAccountSupportsModel(account, model) {
+			return true
+		}
+		if account.IsOpenCode() && openCodeAccountSupportsModel(account, model) {
+			return true
+		}
+		mappedModel, ok := resolveAccountModelMapping(account, model)
+		if ok && mappedModel != "" && relayAccountSupportsModel(account, mappedModel) {
 			return true
 		}
 	}
@@ -654,15 +976,530 @@ func usageLogErrorMessageImpl(statusCode int, body []byte, trustedText bool) str
 		message = raw
 	}
 
-	parts := make([]string, 0, 3)
+	rpcStatus, rpcDetails := formatGoogleRPCErrorSummary(statusCode, body)
+	if errType == "" && rpcStatus != "" {
+		errType = rpcStatus
+	}
+
+	parts := make([]string, 0, 4)
 	if code != "" {
 		parts = append(parts, code)
 	}
 	if errType != "" && errType != code {
 		parts = append(parts, errType)
 	}
+	if rpcDetails != "" {
+		parts = append(parts, rpcDetails)
+	}
 	parts = append(parts, message)
 	return security.SafeTruncate(security.SanitizeLog(strings.Join(parts, " · ")), 600)
+}
+
+var grokDownstreamResponseHeaders = map[string]struct{}{
+	"cache-control": {}, "content-language": {}, "content-type": {},
+	"retry-after": {}, "x-ratelimit-limit-requests": {},
+	"x-ratelimit-limit-tokens": {}, "x-ratelimit-remaining-requests": {},
+	"x-ratelimit-remaining-tokens": {}, "x-ratelimit-reset-requests": {},
+	"x-ratelimit-reset-tokens": {}, "x-request-id": {},
+}
+
+// copyGrokNativeResponseHeaders copies only end-to-end, non-sensitive provider
+// metadata. Authorization, Set-Cookie, model extra headers and process-local
+// route markers can therefore never leak to downstream clients.
+func copyGrokNativeResponseHeaders(c *gin.Context, header http.Header) {
+	if c == nil {
+		return
+	}
+	for name, values := range header {
+		if _, ok := grokDownstreamResponseHeaders[strings.ToLower(strings.TrimSpace(name))]; !ok {
+			continue
+		}
+		for _, value := range values {
+			if !strings.ContainsAny(value, "\r\n") {
+				c.Writer.Header().Add(name, value)
+			}
+		}
+	}
+}
+
+func grokNativeUsage(protocol GrokProtocol, payload []byte) *UsageInfo {
+	root := gjson.ParseBytes(payload)
+	if !root.Exists() {
+		return nil
+	}
+	switch auth.NormalizeGrokProtocol(string(protocol)) {
+	case GrokProtocolChatCompletions:
+		input := int(root.Get("usage.prompt_tokens").Int())
+		output := int(root.Get("usage.completion_tokens").Int())
+		reasoning := int(root.Get("usage.completion_tokens_details.reasoning_tokens").Int())
+		cached := int(root.Get("usage.prompt_tokens_details.cached_tokens").Int())
+		if !root.Get("usage").Exists() {
+			return nil
+		}
+		return newUsageInfo(input, output, reasoning, cached)
+	case GrokProtocolMessages:
+		// 非流式 body 与 message_delta 事件的 usage 在顶层；流式 message_start
+		// 事件的 input_tokens 在 message.usage 下。两处都认，交给 max 合并。
+		usage := root.Get("usage")
+		if !usage.Exists() {
+			usage = root.Get("message.usage")
+		}
+		if !usage.Exists() {
+			return nil
+		}
+		input := int(usage.Get("input_tokens").Int())
+		output := int(usage.Get("output_tokens").Int())
+		cached := int(usage.Get("cache_read_input_tokens").Int())
+		info := newUsageInfo(input, output, 0, cached)
+		writeTotal := int(usage.Get("cache_creation_input_tokens").Int())
+		// 只记录事件里真实给出的 TTL 细分；流式的 message_delta 只带总数，
+		// "无细分则按 5 分钟"的兜底放在落库映射里做，避免与 message_start 的
+		// 细分在合并时被同时计入。
+		write5m := int(usage.Get("cache_creation.ephemeral_5m_input_tokens").Int())
+		write1h := int(usage.Get("cache_creation.ephemeral_1h_input_tokens").Int())
+		if writeTotal < write5m+write1h {
+			writeTotal = write5m + write1h
+		}
+		info.CacheWriteTokens, info.CacheWrite5mTokens, info.CacheWrite1hTokens = writeTotal, write5m, write1h
+		return info
+	default:
+		// Responses 协议：非流式 body 的 usage 在顶层；流式 response.completed /
+		// response.incomplete 事件的 usage 在 response.usage 下。
+		usage := root.Get("usage")
+		if !usage.Exists() {
+			usage = root.Get("response.usage")
+		}
+		return extractUsageFromResult(usage)
+	}
+}
+
+func grokNativeTerminalEvent(protocol GrokProtocol, eventName string, payload []byte) (terminal bool, failed bool) {
+	root := gjson.ParseBytes(payload)
+	eventType := strings.ToLower(normalizedUpstreamSSEEventType(eventName, payload))
+	switch auth.NormalizeGrokProtocol(string(protocol)) {
+	case GrokProtocolChatCompletions:
+		if root.Get("error").Exists() || eventType == "error" {
+			return true, true
+		}
+		// A finish_reason chunk is not the wire terminal: include_usage streams
+		// commonly send a separate usage-only chunk before the [DONE] sentinel.
+		// [DONE] is handled by the raw SSE frame reader.
+		return false, false
+	case GrokProtocolMessages:
+		switch eventType {
+		case "error":
+			return true, true
+		case "message_stop":
+			return true, false
+		}
+		return false, false
+	default:
+		switch {
+		case isResponsesSuccessTerminalEvent(eventType):
+			return true, false
+		case eventType == "response.failed", eventType == "error":
+			return true, true
+		}
+		return false, false
+	}
+}
+
+func grokNativeStreamFailure(protocol GrokProtocol, payload []byte) streamOutcome {
+	outcome := classifyResponseFailedOutcome(payload)
+	if outcome.failureMessage == "" || outcome.failureMessage == fmt.Sprintf("HTTP %d", outcome.logStatusCode) {
+		outcome.failureMessage = "Grok upstream stream failed"
+	}
+	return outcome
+}
+
+func writeGrokNativeStreamBreakTo(writer io.Writer, protocol GrokProtocol, createdAt int64) error {
+	if writer == nil {
+		return nil
+	}
+	switch auth.NormalizeGrokProtocol(string(protocol)) {
+	case GrokProtocolChatCompletions:
+		payload := []byte(`{"error":{"message":"` + upstreamStreamBreakMessage +
+			`","type":"` + ErrorTypeUpstreamError + `","code":"` + ErrorCodeUpstreamStreamBreak + `"}}`)
+		_, err := fmt.Fprintf(writer, "data: %s\n\n", payload)
+		return err
+	case GrokProtocolMessages:
+		payload := []byte(`{"type":"error","error":{"type":"overloaded_error","message":"` +
+			upstreamStreamBreakMessage + ` (upstream_stream_break)"}}`)
+		_, err := fmt.Fprintf(writer, "event: error\ndata: %s\n\n", payload)
+		return err
+	default:
+		if createdAt <= 0 {
+			createdAt = time.Now().Unix()
+		}
+		payload := []byte(fmt.Sprintf(
+			`{"type":"response.failed","response":{"created_at":%d,"status":"failed","error":{"code":"%s","message":"%s"}}}`,
+			createdAt, ErrorCodeUpstreamStreamBreak, upstreamStreamBreakMessage,
+		))
+		_, err := fmt.Fprintf(writer, "data: %s\n\n", payload)
+		return err
+	}
+}
+
+func safeGrokNativeHTTPStatus(status int) int {
+	if status < 400 || status > 599 || status == logStatusUpstreamStreamBreak || status == logStatusClientClosed {
+		return http.StatusBadGateway
+	}
+	return status
+}
+
+func (h *Handler) sendGrokNativeHTTPError(c *gin.Context, protocol GrokProtocol, outcome streamOutcome) {
+	if c == nil {
+		return
+	}
+	if !claimContinuousRetryTerminal(c, continuousRetryProtocolForGrok(protocol)) {
+		return
+	}
+	status := safeGrokNativeHTTPStatus(outcome.logStatusCode)
+	message := strings.TrimSpace(outcome.failureMessage)
+	if message == "" {
+		message = fmt.Sprintf("Upstream returned status %d", status)
+	}
+	if retryKeepaliveCommitted(c) {
+		switch auth.NormalizeGrokProtocol(string(protocol)) {
+		case GrokProtocolMessages:
+			writeCommittedAnthropicRetryError(c, mapHTTPStatusToAnthropicError(status), message)
+		case GrokProtocolChatCompletions:
+			writeCommittedChatRetryError(c, message)
+		default:
+			writeCommittedResponsesRetryError(c, message)
+		}
+		return
+	}
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	if auth.NormalizeGrokProtocol(string(protocol)) == GrokProtocolMessages {
+		sendAnthropicError(c, status, mapHTTPStatusToAnthropicError(status), message)
+		return
+	}
+	code := fmt.Sprintf("upstream_%d", status)
+	if outcome.logStatusCode == logStatusUpstreamStreamBreak {
+		code = ErrorCodeUpstreamStreamBreak
+	}
+	c.JSON(status, gin.H{"error": gin.H{"message": clientMessage(c, message), "type": ErrorTypeUpstreamError, "code": code}})
+}
+
+func mergeGrokNativeUsage(current, next *UsageInfo) *UsageInfo {
+	if next == nil {
+		return current
+	}
+	if current == nil {
+		copy := *next
+		return &copy
+	}
+	current.PromptTokens = max(current.PromptTokens, next.PromptTokens)
+	current.CompletionTokens = max(current.CompletionTokens, next.CompletionTokens)
+	current.InputTokens = max(current.InputTokens, next.InputTokens)
+	current.OutputTokens = max(current.OutputTokens, next.OutputTokens)
+	current.ReasoningTokens = max(current.ReasoningTokens, next.ReasoningTokens)
+	current.CachedTokens = max(current.CachedTokens, next.CachedTokens)
+	current.CacheWriteTokens = max(current.CacheWriteTokens, next.CacheWriteTokens)
+	current.ImageInputTokens = max(current.ImageInputTokens, next.ImageInputTokens)
+	current.ImageOutputTokens = max(current.ImageOutputTokens, next.ImageOutputTokens)
+	current.CachedImageInputTokens = max(current.CachedImageInputTokens, next.CachedImageInputTokens)
+	current.CacheWrite5mTokens = max(current.CacheWrite5mTokens, next.CacheWrite5mTokens)
+	current.CacheWrite1hTokens = max(current.CacheWrite1hTokens, next.CacheWrite1hTokens)
+	current.TotalTokens = max(current.TotalTokens, next.TotalTokens)
+	current.TotalTokens = max(current.TotalTokens, current.InputTokens+current.OutputTokens)
+	if current.CachedTokens > 0 {
+		details := &TokenDetails{CachedTokens: current.CachedTokens}
+		current.PromptTokensDetails = details
+		current.InputTokensDetails = details
+	}
+	return current
+}
+
+func protocolNonStreamFailure(protocol GrokProtocol, payload []byte) (streamOutcome, bool) {
+	if len(bytes.TrimSpace(payload)) == 0 || !gjson.ValidBytes(payload) {
+		return streamOutcome{
+			logStatusCode: logStatusUpstreamStreamBreak, failureKind: "transport",
+			failureMessage: "Upstream returned an invalid JSON response", failurePayload: append([]byte(nil), payload...), penalize: true,
+		}, true
+	}
+	root := gjson.ParseBytes(payload)
+	failed := false
+	switch auth.NormalizeGrokProtocol(string(protocol)) {
+	case GrokProtocolChatCompletions:
+		failed = root.Get("type").String() == "error" || (root.Get("error").Exists() && root.Get("error").Raw != "null") || !root.Get("choices").IsArray()
+	case GrokProtocolMessages:
+		failed = root.Get("type").String() == "error" || (root.Get("error").Exists() && root.Get("error").Raw != "null") || root.Get("type").String() != "message"
+	default:
+		status := strings.ToLower(strings.TrimSpace(root.Get("status").String()))
+		failed = root.Get("type").String() == "response.failed" || status == "failed" ||
+			(root.Get("error").Exists() && root.Get("error").Raw != "null") ||
+			(status != "" && status != "completed" && status != "incomplete") ||
+			(status == "" && root.Get("object").String() != "response")
+	}
+	if !failed {
+		return streamOutcome{}, false
+	}
+	return grokNativeStreamFailure(protocol, payload), true
+}
+
+func continuousRetryProtocolForGrok(protocol GrokProtocol) continuousRetryHTTPProtocol {
+	switch auth.NormalizeGrokProtocol(string(protocol)) {
+	case GrokProtocolMessages:
+		return continuousRetryProtocolAnthropic
+	case GrokProtocolChatCompletions:
+		return continuousRetryProtocolChat
+	default:
+		return continuousRetryProtocolResponses
+	}
+}
+
+// forwardGrokNativeResponse preserves a proven same-protocol upstream wire
+// response. Native SSE frames are forwarded byte-for-byte (including event,
+// id, retry, comments, multiline data, line endings, and [DONE]); their data
+// projection is inspected only for terminal state, usage, and the pre-output
+// retry boundary. firstTokenMs is measured from startedAt.
+func forwardGrokNativeResponse(c *gin.Context, resp *http.Response, protocol GrokProtocol, streaming bool, startedAt time.Time, firstVisible func()) (*UsageInfo, streamOutcome, bool, int) {
+	return forwardGrokNativeResponseTo(c.Request.Context(), c, resp, protocol, streaming, startedAt, firstVisible, nil, nil)
+}
+
+func forwardGrokNativeResponseTo(readCtx context.Context, c *gin.Context, resp *http.Response, protocol GrokProtocol, streaming bool, startedAt time.Time, firstVisible func(), output io.Writer, outputFlusher http.Flusher) (*UsageInfo, streamOutcome, bool, int) {
+	return forwardGrokNativeResponseObserved(readCtx, c, resp, protocol, streaming, startedAt, firstVisible, output, outputFlusher, nil, nil)
+}
+
+// observe stages metadata without changing the provider's wire bytes. The
+// handler commits that metadata only after this attempt and its replay succeed.
+//
+// requestGuard 由调用方在 attempt 循环外创建并跨 attempt 共享，使被缓冲的
+// 重试 attempt 承接已消耗的事件/字节预算；为 nil 时才新建（仅供单次转发的
+// 旧测试入口使用）。绝不能在本函数内无条件重建状态机。
+func forwardGrokNativeResponseObserved(readCtx context.Context, c *gin.Context, resp *http.Response, protocol GrokProtocol, streaming bool, startedAt time.Time, firstVisible func(), output io.Writer, outputFlusher http.Flusher, observe func([]byte), requestGuard *outputguard.RequestGuard) (*UsageInfo, streamOutcome, bool, int) {
+	return forwardGrokNativeResponseObservedWithScope(readCtx, c, resp, protocol, streaming, startedAt, firstVisible, output, outputFlusher, observe, requestGuard, "")
+}
+
+func forwardGrokNativeResponseObservedWithScope(readCtx context.Context, c *gin.Context, resp *http.Response, protocol GrokProtocol, streaming bool, startedAt time.Time, firstVisible func(), output io.Writer, outputFlusher http.Flusher, observe func([]byte), requestGuard *outputguard.RequestGuard, scope string) (*UsageInfo, streamOutcome, bool, int) {
+	privateAttempt := output != nil && output != c.Writer
+	resp.Header.Del(grokNativeRouteHeader)
+	// [OutputGuard] 原生透传严格按真实上游协议选择投影器；终止协调器以 resp.Body
+	// 为关闭目标，命中后先取消/关闭上游，再尽力交付下游协议终态。
+	if requestGuard == nil {
+		requestGuard = outputguard.NewRequestGuard(nativeGuardCoreConfig())
+	}
+	projector := selectNativeProjectorWithScope(string(protocol), false, false, scope)
+	guardCoord := NewGuardTerminationCoordinator(requestGuard, nil, resp.Body)
+	if !streaming {
+		body, err := readAllLimitedWithContinuousRetryKeepalive(readCtx, resp.Body, grokMaxDecodedBody)
+		if err != nil {
+			return nil, classifyStreamOutcome(nil, err, nil, false), false, 0
+		}
+		// [OutputGuard 全量 Snapshot 检查] 在任何响应字节写出之前判定完整响应。
+		if err := ObserveEvent(requestGuard, projector, "", body); err != nil || requestGuard.IsTripped() {
+			reason := requestGuard.TrippedReason()
+			trippedOutcome := guardCoord.HandleTripped(reason)
+			_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, grokProtocolGuardName(protocol), reason)
+			return nil, trippedOutcome, false, 0
+		}
+		if failure, failed := protocolNonStreamFailure(protocol, body); failed {
+			return grokNativeUsage(protocol, body), failure, false, 0
+		}
+		if !claimContinuousRetrySuccess(c, continuousRetryProtocolForGrok(protocol)) {
+			return grokNativeUsage(protocol, body), classifyStreamOutcome(errContinuousRetryDeadlineExceeded, nil, nil, false), false, 0
+		}
+		copyGrokNativeResponseHeaders(c, resp.Header)
+		usage := grokNativeUsage(protocol, body)
+		contentType := resp.Header.Get("Content-Type")
+		if contentType == "" {
+			contentType = "application/json"
+		}
+		c.Header("Content-Type", contentType)
+		c.Status(resp.StatusCode)
+		written, writeErr := c.Writer.Write(body)
+		if writeErr != nil {
+			return usage, classifyStreamOutcome(nil, nil, writeErr, true), written > 0, 0
+		}
+		if observe != nil {
+			observe(body)
+		}
+		return usage, streamOutcome{logStatusCode: http.StatusOK}, len(body) > 0, 0
+	}
+	if !privateAttempt {
+		copyGrokNativeResponseHeaders(c, resp.Header)
+	}
+
+	if c.Writer.Header().Get("Content-Type") == "" {
+		c.Header("Content-Type", "text/event-stream")
+	}
+	if c.Writer.Header().Get("Cache-Control") == "" {
+		c.Header("Cache-Control", "no-cache")
+	}
+	c.Header("X-Accel-Buffering", "no")
+	if output == nil {
+		output = c.Writer
+	}
+	if outputFlusher == nil {
+		var ok bool
+		outputFlusher, ok = output.(http.Flusher)
+		if !ok {
+			return nil, streamOutcome{logStatusCode: http.StatusInternalServerError, failureKind: "server", failureMessage: "streaming not supported"}, false, 0
+		}
+	}
+	var usage *UsageInfo
+	var terminal, failed, wrote, visible bool
+	firstTokenMs := 0
+	streamCreatedAt := startedAt.Unix()
+	if startedAt.IsZero() || streamCreatedAt <= 0 {
+		streamCreatedAt = time.Now().Unix()
+	}
+	var failure streamOutcome
+	var pending bytes.Buffer
+	writeErr := error(nil)
+	frameErr := error(nil)
+	readErr := readRawGrokSSEFramesWithContinuousRetryKeepalive(readCtx, resp.Body, func(frame rawGrokSSEFrame) bool {
+		if frame.HasData && !frame.Done {
+			// [OutputGuard 前置检查] 命中帧不得进入 observe、usage 统计、
+			// pending 缓冲或下游写入；guard 判定必须先于所有转发副作用。
+			if err := ObserveEvent(requestGuard, projector, frame.Event, frame.Data); err != nil || requestGuard.IsTripped() {
+				reason := requestGuard.TrippedReason()
+				failure = guardCoord.HandleTripped(reason, func() { pending.Reset() })
+				// 原生流命中交付协议终态：
+				// - 若尚未提交任何响应头（!c.Writer.Written()，如首帧即命中），
+				//   SendDownstreamGuardTerminalHTTP 的未提交分支会直接写出脱敏 502 JSON 错误，
+				//   避免下游按 HTTP 状态码误判为 200 成功。
+				// - 若部分内容已下发导致响应头已提交，保持 HTTP 200 + 协议专属 SSE error envelope，
+				//   通过协议内的错误帧通知客户端中断并完成脱敏。
+				_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, grokProtocolGuardName(protocol), reason)
+				terminal, failed = true, true
+				return false
+			}
+			if observe != nil {
+				observe(frame.Data)
+			}
+			usage = mergeGrokNativeUsage(usage, grokNativeUsage(protocol, frame.Data))
+			if auth.NormalizeGrokProtocol(string(protocol)) == GrokProtocolResponses &&
+				strings.EqualFold(normalizedUpstreamSSEEventType(frame.Event, frame.Data), "response.created") {
+				createdAt := gjson.GetBytes(frame.Data, "response.created_at")
+				if createdAt.Type == gjson.Number && createdAt.Int() > 0 {
+					streamCreatedAt = createdAt.Int()
+				}
+			}
+		}
+		isTerminal, isFailed := false, false
+		if frame.Done && auth.NormalizeGrokProtocol(string(protocol)) == GrokProtocolChatCompletions {
+			isTerminal = true
+		} else if frame.HasData && !frame.Done {
+			isTerminal, isFailed = grokNativeTerminalEvent(protocol, frame.Event, frame.Data)
+		}
+		if isTerminal {
+			terminal, failed = true, isFailed
+			if isFailed {
+				failure = grokNativeStreamFailure(protocol, frame.Data)
+			}
+		}
+		isVisible := frame.HasData && !frame.Done && grokNativeVisibleEvent(protocol, frame.Data)
+		// Hold only the frames that must stay invisible for a silent retry.
+		// Responses used to buffer every non-text frame until the first
+		// output_text.delta (issue #207's anti-pattern); reasoning models then
+		// looked synchronous because thinking/structure never reached the client
+		// (issue #521). Chat/Messages still hold role-only / start frames.
+		if holdGrokNativePreOutput(protocol, frame, visible, isTerminal, isVisible) {
+			if pending.Len()+len(frame.Raw) > grokMaxNativeSSEPendingBytes {
+				frameErr = fmt.Errorf("Grok pre-output SSE exceeds %d bytes", grokMaxNativeSSEPendingBytes)
+				return false
+			}
+			pending.Write(frame.Raw)
+			return true
+		}
+		if isVisible && !visible {
+			visible = true
+			if firstVisible != nil {
+				firstVisible()
+			}
+			if !startedAt.IsZero() {
+				firstTokenMs = max(int(time.Since(startedAt).Milliseconds()), 1)
+				noteUpstreamFirstToken(c)
+			}
+		}
+		if isFailed && !visible && !wrote {
+			pending.Reset()
+			return false
+		}
+		if pending.Len() > 0 {
+			if _, err := output.Write(pending.Bytes()); err != nil {
+				writeErr = err
+				return false
+			}
+			wrote = true
+			pending.Reset()
+		}
+		if len(frame.Raw) > 0 {
+			if _, err := output.Write(frame.Raw); err != nil {
+				writeErr = err
+				return false
+			}
+			wrote = true
+		}
+		outputFlusher.Flush()
+		return !isTerminal
+	})
+	if frameErr != nil {
+		readErr = frameErr
+	}
+	if failed {
+		failure = overlayContinuousRetryLocalFailure(failure, readErr, writeErr)
+		failure = OverlayGuardOutcome(failure, requestGuard)
+		return usage, failure, wrote, firstTokenMs
+	}
+	outcome := classifyStreamOutcome(continuousRetryContextError(c.Request.Context()), readErr, writeErr, terminal)
+	outcome = OverlayGuardOutcome(outcome, requestGuard)
+	if !terminal && wrote && c.Request.Context().Err() == nil && writeErr == nil {
+		_ = writeGrokNativeStreamBreakTo(output, protocol, streamCreatedAt)
+		outputFlusher.Flush()
+	}
+	return usage, outcome, wrote, firstTokenMs
+}
+
+func holdGrokNativePreOutput(protocol GrokProtocol, frame rawGrokSSEFrame, alreadyVisible, isTerminal, isVisible bool) bool {
+	if alreadyVisible || isTerminal || isVisible {
+		return false
+	}
+	if auth.NormalizeGrokProtocol(string(protocol)) == GrokProtocolResponses {
+		if !frame.HasData || frame.Done {
+			return false
+		}
+		return isPreContentLifecycleEvent(normalizedUpstreamSSEEventType(frame.Event, frame.Data))
+	}
+	return true
+}
+
+// GrokStreamEventIsVisible reports whether a native Grok SSE payload carries
+// model output the client can see. Capability probes reuse this so usage_logs
+// first_token_ms is not left at 0 for otherwise successful streams.
+func GrokStreamEventIsVisible(protocol GrokProtocol, payload []byte) bool {
+	return grokNativeVisibleEvent(protocol, payload)
+}
+
+func grokNativeVisibleEvent(protocol GrokProtocol, payload []byte) bool {
+	root := gjson.ParseBytes(payload)
+	switch auth.NormalizeGrokProtocol(string(protocol)) {
+	case GrokProtocolChatCompletions:
+		return root.Get("choices.0.delta.content").String() != "" ||
+			root.Get("choices.0.delta.reasoning_content").String() != "" ||
+			root.Get("choices.0.delta.tool_calls").IsArray()
+	case GrokProtocolMessages:
+		switch root.Get("type").String() {
+		case "content_block_delta":
+			return root.Get("delta.text").String() != "" || root.Get("delta.thinking").String() != "" ||
+				root.Get("delta.partial_json").String() != "" || root.Get("delta.signature").String() != ""
+		case "content_block_start":
+			return root.Get("content_block.type").String() == "tool_use"
+		}
+		return false
+	default:
+		return isFirstTokenResult(root)
+	}
+}
+
+func noAvailableAnthropicAccountMessage(model string) string {
+	if isProOnlyModel(model) {
+		return "No available paid or unknown-plan account for gpt-5.3-codex-spark"
+	}
+	return "No available accounts, please retry later"
 }
 
 // NewHandler 创建处理器
@@ -875,16 +1712,58 @@ func (h *Handler) logUsage(input *database.UsageLogInput) {
 	if h.db == nil || input == nil {
 		return
 	}
+	// Grok usage belongs to the credential generation that actually dispatched
+	// this attempt. Resolve it from AccountID at the common sink so success,
+	// failure and transport-retry paths cannot accidentally omit it. A retry
+	// that switches accounts naturally resolves the replacement account here.
+	// Non-Grok and unresolved accounts deliberately remain legacy/unscoped (0).
+	h.populateUsageCredentialGeneration(input)
 	input = database.SnapshotUsageLogBilling(input)
 	// scope 维度预算（issue #439）在日志落库前先吃到这笔消耗，抵掉窗口聚合缓存的滞后。
 	h.recordAPIKeyScopeUsage(input)
 	// 渠道在写入时固化为 codex，供仪表盘分渠道聚合。
 	if input.Channel == "" && h.store != nil {
 		input.Channel = database.UpstreamChannelCodex
+		if input.AccountID > 0 {
+			if acc := h.store.FindByID(input.AccountID); acc != nil {
+				switch {
+				case acc.IsGrokAPI():
+					input.Channel = database.UpstreamChannelGrok
+				case acc.IsAntigravityAPI():
+					input.Channel = database.UpstreamChannelAntigravity
+				case acc.IsClaudeOAuth():
+					input.Channel = database.UpstreamChannelClaude
+				case acc.IsKiro():
+					input.Channel = database.UpstreamChannelKiro
+				case acc.IsOpenCode():
+					input.Channel = database.UpstreamChannelOpenCode
+				}
+			}
+		}
 	}
 	// 过载熔断统计（仅 Codex 渠道，需在渠道固化之后）。
 	h.noteOverloadOutcome(input)
 	_ = h.db.InsertUsageLog(context.Background(), input)
+}
+
+func (h *Handler) populateUsageCredentialGeneration(input *database.UsageLogInput) {
+	if input == nil || input.CredentialGeneration != 0 {
+		return
+	}
+	if h == nil || h.store == nil || input.AccountID <= 0 {
+		return
+	}
+	account := h.store.FindByID(input.AccountID)
+	if account == nil {
+		return
+	}
+	// Internal calls without a dispatch trace fall back to the selected account.
+	if input.RequestID == "" {
+		input.CodexSubscription = !account.IsRelayStyle() && !account.IsCodexAgentIdentity()
+	}
+	if account.IsGrokAPI() {
+		input.CredentialGeneration = account.GetCredentialGeneration()
+	}
 }
 
 func populateAPIKeyMetaFromContext(c *gin.Context, input *database.UsageLogInput) {
@@ -934,6 +1813,7 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	populateCompactUsageMetaFromRequest(c, input)
 	populateUltraUsageMetaFromRequest(c, input)
 	markCyberPolicyUsageKind(input)
+	appendPromptRequestTraceUsage(c, input)
 	input = database.SnapshotUsageLogBilling(input)
 	if deferImageUsage(c, h, input) {
 		return
@@ -2495,22 +3375,34 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1 := r.Group("/v1")
 	v1.Use(auth)
 	v1.POST("/prompt-filter/newapi/verify", h.VerifyNewAPIPolicyHandshake)
-	v1.POST("/chat/completions", h.ChatCompletions)
-	v1.POST("/responses", h.Responses)
+	v1.POST("/codex/task-replays", h.recordPromptTaskClient)
+	v1.POST("/chat/completions", h.requireChatCompletionsAllowed, h.RecordModelRequest, h.ChatCompletions)
+	v1.POST("/responses", h.RecordModelRequest, h.Responses)
 	v1.GET("/responses", h.ResponsesWebSocket)
+	for _, prefix := range []string{"/v1/responses", "/responses"} {
+		r.GET(prefix+"/:response_id", h.APIKeyReadAuthMiddleware(), h.BackgroundResponse)
+		r.POST(prefix+"/:response_id/cancel", h.APIKeyReadAuthMiddleware(), h.BackgroundResponse)
+	}
 	v1.GET("/realtime", h.RealtimeWebSocket)
-	v1.POST("/responses/compact", h.ResponsesCompact)
-	v1.POST("/images/generations", h.ImagesGenerations)
-	v1.POST("/images/edits", h.ImagesEdits)
-	v1.POST("/responses/input_tokens", h.ResponsesInputTokens)
+	v1.POST("/responses/compact", h.RecordModelRequest, h.ResponsesCompact)
+	v1.POST("/images/generations", h.RecordModelRequest, h.ImagesGenerations)
+	v1.POST("/images/edits", h.RecordModelRequest, h.ImagesEdits)
+	// Grok 生视频:异步任务创建 + 客户端轮询 + 产物代理下载
+	v1.POST("/videos/generations", h.RecordModelRequest, h.VideosGenerations)
+	v1.POST("/videos/edits", h.RecordModelRequest, h.VideosEdits)
+	v1.POST("/videos/extensions", h.RecordModelRequest, h.VideosExtensions)
+	v1.GET("/videos/:request_id", h.VideosStatus)
+	v1.GET("/videos/:request_id/content", h.VideosContent)
+	v1.POST("/messages", h.RecordModelRequest, h.Messages)
+	v1.POST("/messages/count_tokens", h.RecordModelRequest, h.CountTokens)
+	v1.POST("/responses/input_tokens", h.RecordModelRequest, h.ResponsesInputTokens)
 	// Codex CLI / Codex App 从 /models?client_version=... 刷新模型选单，期望
 	// manifest 格式；client_version 是 Codex 客户端的天然指纹，普通 OpenAI
 	// 客户端不携带，其余请求保持 OpenAI 格式列表不变。
 	v1.GET("/models", h.listModelsOrManifest)
 	// Codex CLI web_search = "live" 的 standalone 联网搜索端点 (issue #359)
-	v1.POST("/alpha/search", h.CodexAlphaSearchHandler)
-	v1.POST("/live", h.LiveCreate)
-	v1.GET("/live/sessions", h.LiveSessionsWebSocket)
+	v1.POST("/alpha/search", h.RecordModelRequest, h.CodexAlphaSearchHandler)
+	v1.POST("/live", h.RecordModelRequest, h.LiveCreate)
 	v1.GET("/live/:call_id", h.LiveSideband)
 
 	v1.POST("/live/sessions", h.LiveSessionsCreate)
@@ -2523,18 +3415,24 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1.GET("/live/voices", h.AudioVoices)
 
 	// 无前缀路由（兼容 base_url 已包含 /v1 的客户端）
-	r.POST("/chat/completions", auth, h.ChatCompletions)
-	r.POST("/responses", auth, h.Responses)
+	r.POST("/chat/completions", auth, h.requireChatCompletionsAllowed, h.RecordModelRequest, h.ChatCompletions)
+	r.POST("/responses", auth, h.RecordModelRequest, h.Responses)
 	r.GET("/responses", auth, h.ResponsesWebSocket)
 	r.GET("/realtime", auth, h.RealtimeWebSocket)
-	r.POST("/responses/compact", auth, h.ResponsesCompact)
-	r.POST("/images/generations", auth, h.ImagesGenerations)
-	r.POST("/images/edits", auth, h.ImagesEdits)
-	r.POST("/responses/input_tokens", auth, h.ResponsesInputTokens)
+	r.POST("/responses/compact", auth, h.RecordModelRequest, h.ResponsesCompact)
+	r.POST("/images/generations", auth, h.RecordModelRequest, h.ImagesGenerations)
+	r.POST("/images/edits", auth, h.RecordModelRequest, h.ImagesEdits)
+	r.POST("/videos/generations", auth, h.RecordModelRequest, h.VideosGenerations)
+	r.POST("/videos/edits", auth, h.RecordModelRequest, h.VideosEdits)
+	r.POST("/videos/extensions", auth, h.RecordModelRequest, h.VideosExtensions)
+	r.GET("/videos/:request_id", auth, h.VideosStatus)
+	r.GET("/videos/:request_id/content", auth, h.VideosContent)
+	r.POST("/messages", auth, h.RecordModelRequest, h.Messages)
+	r.POST("/messages/count_tokens", auth, h.RecordModelRequest, h.CountTokens)
+	r.POST("/responses/input_tokens", auth, h.RecordModelRequest, h.ResponsesInputTokens)
 	r.GET("/models", auth, h.listModelsOrManifest)
-	r.POST("/alpha/search", auth, h.CodexAlphaSearchHandler)
-	r.POST("/live", auth, h.LiveCreate)
-	r.GET("/live/sessions", auth, h.LiveSessionsWebSocket)
+	r.POST("/alpha/search", auth, h.RecordModelRequest, h.CodexAlphaSearchHandler)
+	r.POST("/live", auth, h.RecordModelRequest, h.LiveCreate)
 	r.GET("/live/:call_id", auth, h.LiveSideband)
 
 	r.POST("/live/sessions", auth, h.LiveSessionsCreate)
@@ -2548,12 +3446,12 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 
 	codexDirect := r.Group("/backend-api/codex")
 	codexDirect.Use(auth)
-	codexDirect.POST("/responses", h.Responses)
+	codexDirect.POST("/responses", h.RecordModelRequest, h.Responses)
 	codexDirect.GET("/responses", h.ResponsesWebSocket)
 	codexDirect.GET("/models", h.CodexModelsManifestHandler)
-	codexDirect.POST("/alpha/search", h.CodexAlphaSearchHandler)
-	codexDirect.POST("/realtime/calls", h.LiveCreate)
-	codexDirect.POST("/responses/*subpath", func(c *gin.Context) {
+	codexDirect.POST("/alpha/search", h.RecordModelRequest, h.CodexAlphaSearchHandler)
+	codexDirect.POST("/realtime/calls", h.RecordModelRequest, h.LiveCreate)
+	codexDirect.POST("/responses/*subpath", h.RecordModelRequest, func(c *gin.Context) {
 		subpath := strings.TrimSpace(c.Param("subpath"))
 		if subpath == "/compact" || strings.HasPrefix(subpath, "/compact/") {
 			h.ResponsesCompact(c)
@@ -2562,6 +3460,13 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 		h.Responses(c)
 	})
 	codexDirect.GET("/:call_id", h.LiveSideband)
+
+	// Native Gemini API (Antigravity OAuth accounts only).
+	v1beta := r.Group("/v1beta")
+	v1beta.Use(auth)
+	v1beta.GET("/models", h.GeminiListModels)
+	v1beta.GET("/models/*action", h.GeminiGetModel)
+	v1beta.POST("/models/*action", h.RecordModelRequest, h.GeminiModelsAction)
 }
 
 // APIKeyAuthMiddleware exposes the standard /v1 API key authentication middleware
@@ -2658,7 +3563,8 @@ func (h *Handler) authMiddlewareWithQuotaRead(allowQuotaRead bool) gin.HandlerFu
 			c.Abort()
 			return
 		}
-		readOnly := allowQuotaRead && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead)
+		readOnly := allowQuotaRead && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead ||
+			(c.Request.Method == http.MethodPost && (c.FullPath() == "/v1/responses/:response_id/cancel" || c.FullPath() == "/responses/:response_id/cancel")))
 		if apiKeyRow.IsQuotaExhausted() && !readOnly {
 			maskedKey := security.MaskAPIKey(key)
 			security.SecurityAuditLog("AUTH_FAILED_QUOTA_EXHAUSTED", fmt.Sprintf("path=%s ip=%s key=%s", c.Request.URL.Path, c.ClientIP(), maskedKey))
@@ -2726,15 +3632,57 @@ const (
 // 稳定错误码 ErrorCodeUpstreamStreamBreak，下游网关/客户端可据此自动重试。
 const upstreamStreamBreakMessage = "Upstream stream ended prematurely; safe to retry (status 502)"
 
+// responsesStreamBreakIdentity holds client-facing metadata from one Responses attempt.
+type responsesStreamBreakIdentity struct {
+	id    string
+	model string
+}
+
+func (i *responsesStreamBreakIdentity) observeRelayFrame(eventType string, data []byte, event gjson.Result) {
+	if !isPreContentLifecycleEvent(eventType) && eventType != "response.queued" {
+		return
+	}
+	// The relay drops the event name and emits just one data: prefix.
+	if kind := event.Get("type"); kind.Type != gjson.String || strings.TrimSpace(kind.Str) != eventType {
+		return
+	}
+	if bytes.IndexAny(bytes.TrimRight(data, " \t\r\n"), "\r\n") >= 0 || !gjson.ValidBytes(data) {
+		return
+	}
+	response := event.Get("response")
+	if object := response.Get("object"); object.Exists() && object.String() != "response" {
+		return
+	}
+	if id := response.Get("id"); id.Type == gjson.String && strings.TrimSpace(id.Str) != "" {
+		if i.id != "" && i.id != id.Str {
+			return
+		}
+		i.id = id.Str
+	}
+	if model := response.Get("model"); i.model == "" && model.Type == gjson.String && strings.TrimSpace(model.Str) != "" {
+		i.model = model.Str
+	}
+}
+
 // writeResponsesStreamBreakEvent 在已写出正文的 Responses SSE 流上合成
 // response.failed 终止事件。首包后断流无法整段静默重试，又不能让 SSE 静默
 // EOF——下游会把截断响应当正常 200 收尾，既无从感知失败也无从重试
 // (issue #473)。不发 response.completed，避免截断响应被当成功计费。
 func writeResponsesStreamBreakEvent(w *streamFlushWriter) error {
+	return writeResponsesStreamBreakEventWithIdentity(w, responsesStreamBreakIdentity{})
+}
+
+func writeResponsesStreamBreakEventWithIdentity(w *streamFlushWriter, identity responsesStreamBreakIdentity) error {
 	payload := []byte(fmt.Sprintf(
 		`{"type":"response.failed","response":{"created_at":%d,"status":"failed","error":{"code":"%s","message":"%s"}}}`,
 		time.Now().Unix(), ErrorCodeUpstreamStreamBreak, upstreamStreamBreakMessage,
 	))
+	if identity.id != "" {
+		payload = jsonbody.SetString(payload, "response.id", identity.id)
+	}
+	if identity.model != "" {
+		payload = jsonbody.SetString(payload, "response.model", identity.model)
+	}
 	if err := w.WriteSSEData(payload); err != nil {
 		return err
 	}
@@ -3225,7 +4173,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidRequest, "Failed to read request body", api.ErrorTypeInvalidRequest))
 		return
 	}
-	if rejectDuplicateJSONField(c, rawBody, "input") {
+	if rejectDuplicateJSONField(c, rawBody, "background") || rejectDuplicateJSONField(c, rawBody, "previous_response_id") || rejectDuplicateJSONField(c, rawBody, "input") {
 		return
 	}
 	if rejectExcessiveJSONArray(c, rawBody, "input", maxResponsesInputItems) {
@@ -3240,14 +4188,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	if outputGuardHTTPGateArmed() && !RequireOutputGuardReadyHTTP(c) {
 		return
 	}
-	guardSnapshot := CurrentOutputGuardConfig()
-	reqGuard := outputguard.NewRequestGuard(outputguard.Config{
-		Enabled:               guardSnapshot.Enabled,
-		MaxToolArgumentBytes:  guardSnapshot.MaxToolArgumentBytes,
-		MaxToolArgumentDeltas: guardSnapshot.MaxToolArgumentDeltas,
-		MaxChannelBytes:       guardSnapshot.MaxChannelBytes,
-		MaxRequestBytes:       guardSnapshot.MaxRequestBytes,
-	})
+	reqGuard := newResponsesGuard()
 	h.capturePromptRequestIngress(c, rawBody)
 	bodyReadDone := time.Now()
 	compactionMeta := requestCompactionMetaForHTTP(c, rawBody)
@@ -3263,13 +4204,26 @@ func (h *Handler) Responses(c *gin.Context) {
 	// 非流式 body-signal 仍提升到 compact 专用链路，兼容只实现
 	// /responses/compact 的中转（issue #361：流式不能走一次性 JSON）。
 	bodySignalCompact := compactionMeta.ProtocolTriggered
+	background := wantsBackgroundResponse(rawBody)
+	if background && (rejectDuplicateJSONField(c, rawBody, "store") || rejectDuplicateJSONField(c, rawBody, "stream") || !h.allowBackgroundResponse(c, rawBody, bodySignalCompact)) {
+		return
+	}
+	relayParent, parentErr := h.responseParent(c, rawBody)
+	if parentErr != nil {
+		api.SendError(c, parentErr)
+		return
+	}
 	nativeRemoteCompactionV2 := bodySignalCompact && gjson.GetBytes(rawBody, "stream").Bool()
 	if bodySignalCompact && !nativeRemoteCompactionV2 {
 		h.ResponsesCompact(c)
 		return
 	}
 
-	supportedModels := h.supportedModelIDs(c.Request.Context())
+	// Use the same registry snapshot for validation, tier conflicts and dispatch.
+	catalog, _ := ListModelCatalog(c.Request.Context(), h.db)
+	registryIDs := catalog.supportedIDs()
+	supportedModels := h.supportedModelIDsWithAccounts(registryIDs)
+	upstreamChannel := requestUpstreamChannel(c)
 	var requestModel, mappedModel string
 	var mappingApplied bool
 	if nativeRemoteCompactionV2 {
@@ -3277,6 +4231,15 @@ func (h *Handler) Responses(c *gin.Context) {
 	} else {
 		rememberDaybreakRequest(c, rawBody)
 		rawBody, requestModel, mappedModel, mappingApplied = h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+	}
+	dynamic, dynamicErr := h.resolveAntigravityDynamicTier(c, mappedModel, extractReasoningEffort(rawBody), &catalog)
+	if dynamicErr != nil {
+		api.SendError(c, dynamicErr)
+		return
+	}
+	if dynamic.base != "" {
+		mappedModel = dynamic.id()
+		rawBody, _ = sjson.SetBytes(rawBody, "model", mappedModel)
 	}
 	rawBody, _ = normalizePortableResponsesCompactionHistory(rawBody)
 	setRawRequestBody(c, rawBody)
@@ -3294,7 +4257,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	// 检查请求体大小
 	if len(rawBody) > security.MaxRequestBodySize {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-			"error": gin.H{"message": "请求体过大", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "请求体过大"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -3308,7 +4271,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	// 验证 model 参数
 	if err := security.ValidateModelName(model); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": gin.H{"message": "model 参数无效", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "model 参数无效"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -3329,6 +4292,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	isStream := gjson.GetBytes(rawBody, "stream").Bool()
 	pin := pinnedAccountDispatchForRequest(c)
 	continuousRetryPolicy := pin.continuousRetryPolicy(continuousRetryPolicyForCall(nil))
+	if background {
+		continuousRetryPolicy = database.ContinuousRetryPolicy{}
+	}
 	rememberContinuousRetryPolicyForRequest(c, continuousRetryPolicy)
 	sessionIdentity := resolveRequestSessionIdentity(c.Request.Header, rawBody)
 	apiKeyID := requestAPIKeyID(c)
@@ -3356,9 +4322,39 @@ func (h *Handler) Responses(c *gin.Context) {
 	if codexMultiAgentV2CompatEnabled() {
 		c.Request = c.Request.WithContext(withCodexMultiAgentV2State(c.Request.Context(), multiAgentV2State))
 	}
-	bodyPreparation := prepareResponsesBodyForOwnerDetailed(rawBody, respCacheOwner)
+	persistentOwner := ""
+	if isGPT63AstraModel(model) && relayParent == nil && !background {
+		persistentOwner = persistentHTTPPrefix + responsesWSLineageScope(c, sessionIdentity, h.db.RuntimeCacheScope())
+		if id := gjson.GetBytes(rawBody, "previous_response_id").String(); id != "" && waitNativeWSCommit(c.Request.Context(), persistentOwner, id) != nil {
+			sendResponseContextUnavailable(c, http.StatusServiceUnavailable, "context_commit_pending", responsesBodyPreparation{PreviousResponseID: id})
+			return
+		}
+	}
+	bodyPreparation := prepareResponsesBodyWithHistory(rawBody, respCacheOwner, persistentOwner)
 	codexBody, expandedInputRaw := bodyPreparation.Body, bodyPreparation.ExpandedInputRaw
 	continuationStatus, continuationReason, continuationUnavailable := responseCachePreparationFailure(bodyPreparation)
+	parent := bodyPreparation.CacheLookup.nativeProvenance
+	if parent != nil {
+		if continuationUnavailable {
+			sendResponseContextUnavailable(c, continuationStatus, continuationReason, bodyPreparation)
+			return
+		}
+		if !parent.matches(nativeWSAccountProvenance(h.store.FindByID(parent.accountID))) {
+			sendResponseContextUnavailable(c, http.StatusConflict, "incompatible_persistent_context", bodyPreparation)
+			return
+		}
+	}
+	if parent == nil && persistentOwner != "" && !isPersistentResponsesRequest(codexBody) {
+		persistentOwner = ""
+	}
+	var finishPersistentCommit func()
+	if persistentOwner != "" {
+		defer func() {
+			if finishPersistentCommit != nil {
+				finishPersistentCommit()
+			}
+		}()
+	}
 	// strip 策略：剥离网关注入及客户端携带的图片工具能力声明，作为普通文本请求继续（issue #411）。
 	codexBody = applyImageGenerationStripPolicy(c, codexBody)
 	if err := validateResponsesImageGenerationSizes(codexBody); err != nil {
@@ -3378,22 +4374,25 @@ func (h *Handler) Responses(c *gin.Context) {
 	if releaseAPIKeyConcurrency != nil {
 		defer releaseAPIKeyConcurrency()
 	}
-	allowCodexAccounts := modelIDInList(effectiveModel, SupportedModelIDs(c.Request.Context(), h.db))
+	allowCodexAccounts := modelIDInList(effectiveModel, registryIDs)
 	// A pinned request keeps only capability checks; cooldowns and pool
 	// routing belong to the external scheduler.
-	rateLimitGate := modelRateLimitGateFor(pin)
+	rateLimitGate := h.requestModelRateLimitGate(c, effectiveModel, pin)
 	var accountFilter auth.AccountFilter
 	if nativeRemoteCompactionV2 {
 		accountFilter = accountFilterForInlineCompactionModelWithGate(logModel, effectiveModel, allowCodexAccounts, rateLimitGate)
 	} else {
 		accountFilter = accountFilterForResponsesModelWithGate(logModel, effectiveModel, allowCodexAccounts, rateLimitGate)
 	}
-	if pin == nil {
-		accountFilter = h.withRequestModelCooldownFilter(c, c.Request.Context(), effectiveModel, accountFilter)
-	}
 	if continuationUnavailable {
 		accountFilter = responsesContinuationUnavailableFilter(accountFilter)
 	}
+	if parent != nil {
+		accountFilter = persistentReplayAccountFilter(accountFilter, parent)
+	}
+	accountFilter = h.applyUpstreamChannelFilterWithGate(c, effectiveModel, accountFilter, rateLimitGate)
+	accountFilter = excludeClaudeAccountsFilter(accountFilter)
+	accountFilter = responseBindingFilter(accountFilter, relayParent, background)
 	if pin != nil {
 		accountFilter = daybreakAccountFilter(c, accountFilter)
 	} else {
@@ -3415,7 +4414,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	defer h.ReleaseAPIKeyScopeConcurrency(c)
 	stopRetryDeadline := installContinuousRetryHTTPDeadline(c, continuousRetryPolicy, continuousRetryProtocolResponses)
 	defer stopRetryDeadline()
-	stopRetryKeepalive := installContinuousRetrySSEKeepalive(c, isStream, "text/event-stream")
+	stopRetryKeepalive := installContinuousRetrySSEKeepalive(c, isStream && !background, "text/event-stream")
 	defer stopRetryKeepalive()
 	activateContinuousRetryKeepalive(c.Request.Context())
 
@@ -3430,6 +4429,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	retryExclusions := newRetryAccountExclusions()
 	var wsHTTPFallback websocketHTTPFallbackState
 	invalidEncryptedContentRetried := false
+	antigravityRefreshRetried := map[int64]bool{}
+	antigravityBareRefusals := newAntigravityBareRefusalTracker()
+	relayContinuationAttempted := false
 	overflowCompactRetried := false
 	overflowCompactEnabled := autoCompactOverflowEnabled(c)
 
@@ -3553,20 +4555,25 @@ func (h *Handler) Responses(c *gin.Context) {
 				if isStream && writeCommittedResponsesRetryError(c, concurrencySaturatedMessageZH) {
 					return
 				}
-				c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 				return
 			}
 			if msg, ok := h.unsupportedModelPoolMessage(apiKeyID, retryExclusions.ForSelection(), effectiveModel, dispatchPolicy); ok {
 				if isStream && writeCommittedResponsesRetryError(c, msg) {
 					return
 				}
-				c.JSON(http.StatusBadRequest, unsupportedModelPoolError(msg))
+				c.JSON(http.StatusBadRequest, clientErrorH(c, unsupportedModelPoolError(msg)))
 				return
 			}
 			if isStream && writeCommittedResponsesRetryError(c, noAvailableAccountMessage(effectiveModel)) {
 				return
 			}
-			c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(effectiveModel))
+			c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError(effectiveModel)))
+			return
+		}
+		if (background && !account.IsOpenAIResponsesAPI()) || (relayParent != nil && !bindingMatchesAccount(relayParent, account)) {
+			h.store.Release(account)
+			responseRequestError(c, 409, "response_unavailable", "Response account unavailable")
 			return
 		}
 		if attempt > 0 {
@@ -3579,6 +4586,11 @@ func (h *Handler) Responses(c *gin.Context) {
 		if compatibilityErr := selectedCodexResponsesCompatibilityError(c, account, rawBody); compatibilityErr != nil {
 			h.store.Release(account)
 			sendResponsesCompatibilityError(c, compatibilityErr)
+			return
+		}
+		if parent != nil && !parent.matches(nativeWSAccountProvenance(account)) {
+			h.store.Release(account)
+			sendResponseContextUnavailable(c, http.StatusConflict, "incompatible_persistent_context", bodyPreparation)
 			return
 		}
 		h.AcquireAPIKeyScopeConcurrency(c, account)
@@ -3628,6 +4640,938 @@ func (h *Handler) Responses(c *gin.Context) {
 			downstreamHeaders.Del(codexTurnStateHeader)
 		}
 
+		if account.IsRelayStyle() {
+			relayContinuationAttempted = true
+			if lastUpstreamCancel != nil {
+				lastUpstreamCancel()
+			}
+			upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
+			readCtx := upstreamResponseReadContext(c.Request.Context(), upstreamCtx, continuousRetryPolicy)
+			lastUpstreamCancel = upstreamCancel
+			ttftGuard := (*firstTokenTimeoutGuard)(nil)
+			if isStream {
+				ttftGuard = newFirstTokenTimeoutGuard(firstTokenTimeoutForRequest(currentFirstTokenTimeout(), bodySignalCompact), upstreamCancel)
+				upstreamCtx = withFirstTokenTimeoutGuard(upstreamCtx, ttftGuard)
+			}
+			stopTTFTGuard := func() {
+				if ttftGuard != nil {
+					ttftGuard.Stop()
+				}
+			}
+			ttftTimedOut := func() bool {
+				return ttftGuard != nil && ttftGuard.TimedOut()
+			}
+			upstreamEndpoint := relayUpstreamEndpointForProtocol(account, GrokProtocolResponses, attemptEffectiveModel)
+			upstreamBody := getOpenAIResponsesBody()
+			if account.IsOpenAIResponsesAPI() {
+				serviceTier = extractServiceTier(rawBody)
+			}
+			relayTier := relayBillingTier(account, upstreamBody)
+			if account.IsAntigravityAPI() {
+				// Antigravity has no upstream previous_response_id store. Use the
+				// owner-scoped, locally expanded body so a later function_call_output
+				// still carries the matching function_call/name history.
+				upstreamBody = codexBody
+				if account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey {
+					// Preserve generation controls and schemas from the client. Only
+					// history expansion needs the owner-scoped Codex preparation.
+					upstreamBody = applyImageGenerationStripPolicy(c, prepareRelayResponsesBody(rawBody, false))
+					if bodyPreparation.PreviousResponseID != "" && expandedInputRaw != "" {
+						upstreamBody, _ = sjson.SetRawBytes(upstreamBody, "input", []byte(expandedInputRaw))
+					}
+				}
+			}
+			var mappedBody []byte
+			var mappedModel string
+			var accountMappingApplied bool
+			if account.IsAntigravityAPI() {
+				// The Antigravity adapter handles account-specific mapping
+				// and tier resolution together, once per attempt.
+				mappedBody = upstreamBody
+			} else if nativeRemoteCompactionV2 {
+				mappedBody, mappedModel, accountMappingApplied = h.applyAccountCompactModelMappingToBody(upstreamBody, account, logModel, effectiveModel)
+			} else {
+				mappedBody, mappedModel, accountMappingApplied = h.applyAccountModelMappingToBodyForModels(upstreamBody, account, logModel, effectiveModel)
+			}
+			if accountMappingApplied {
+				upstreamBody = mappedBody
+				if account.IsOpenAIResponsesAPI() {
+					upstreamBody = mappedOpenAIEffort(upstreamBody, rawBody, mappedModel, GrokProtocolResponses)
+				}
+				attemptEffectiveModel = mappedModel
+				attemptLogEffectiveModel = usageEffectiveModelForMapping(logModel, attemptEffectiveModel, true)
+			}
+			if background {
+				stopTTFTGuard()
+				defer h.store.Release(account)
+				h.submitBackgroundResponse(c, account, upstreamBody, proxyURL, logModel, effectiveModel, reqGuard)
+				return
+			}
+			var persistentRelay *database.ResponseBinding
+			if h.db != nil && apiKeyID > 0 && account.IsOpenAIResponsesAPI() && gjson.GetBytes(upstreamBody, "store").Type != gjson.False && (isPersistentResponsesRequest(upstreamBody) || relayParent != nil) {
+				b := newResponseBinding(c, account, upstreamBody, logModel, effectiveModel)
+				persistentRelay = &b
+			}
+			resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
+				if account.IsAntigravityAPI() {
+					toolCtx := withAntigravityToolSession(upstreamCtx, apiKeyID, sessionIdentity)
+					resp, err := ExecuteAntigravityResponsesRequest(toolCtx, account, attemptEffectiveModel, upstreamBody, isStream, proxyURL)
+					if err != nil {
+						log.Printf("[antigravity] forwarding failed account=%d: %v", account.ID(), err)
+					}
+					upstreamEndpoint = antigravityGenerationEndpoint(account, isStream)
+					return resp, err
+				}
+				return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolResponses, rawBody, upstreamBody, proxyURL, downstreamHeaders)
+			})
+			durationMs := int(time.Since(start).Milliseconds())
+
+			if reqErr != nil {
+				if apiKeyModelRequestError(reqErr) != nil {
+					stopTTFTGuard()
+					h.store.Release(account)
+					sendAPIKeyModelRequestQuotaError(c, reqErr)
+					return
+				}
+				timedOut := ttftTimedOut()
+				stopTTFTGuard()
+				if timedOut {
+					reqErr = firstTokenTimeoutError(ttftGuard.duration())
+				}
+				kind := classifyTransportFailure(reqErr)
+				if wsHTTPFallback.ForceHTTP() {
+					wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, logStatusUpstreamStreamBreak)
+				}
+				retryable := isRetryableRequestErrorForContext(c.Request.Context(), reqErr, continuousRetryPolicy)
+				shouldRetry := false
+				if retryable {
+					shouldRetry = shouldRetryRequestError(reqErr, &generalRetries, maxRetries, continuousRetryPolicy)
+				}
+				// 传输类失败粘滞同号重试:不记账号失败、不解绑亲和、不硬排除(issue #331)
+				// busy acquire 超时不粘滞同号：同 key 再等只会重复排队，直接换号（issue #413）
+				stickyRetry := h.shouldStickyTransportRetry(reqErr, kind, timedOut, shouldRetry, continuousRetryPolicy)
+				if retryable && shouldPenalizeTransportKind(kind) && !(timedOut && shouldRetry) && !stickyRetry {
+					h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
+				}
+				h.store.Release(account)
+				if retryable && !stickyRetry {
+					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				}
+				if timedOut && shouldRetry {
+					rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
+					retryLimit := continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)
+					retryExclusions.MarkSoftFirstTokenTimeout(account.ID())
+					log.Printf("OpenAI Responses 上游首字超时，断开并重试 (attempt %s, account %d): %v", retryAttemptProgress(attempt, maxRetries), account.ID(), reqErr)
+					if !h.waitBeforeRetryWithFirstTokenTimeout(c.Request.Context(), true, generalRetries, retryLimit) {
+						return
+					}
+					continue
+				}
+				if retryable && !timedOut && !stickyRetry {
+					retryExclusions.MarkRequestFailure(account.ID(), reqErr, maxRetries, continuousRetryPolicy)
+				}
+
+				if !retryable {
+					if isStream && writeCommittedResponsesRetryError(c, continuousRetryRequestErrorMessage(reqErr)) {
+						return
+					}
+					ErrorToGinResponse(c, reqErr)
+					return
+				}
+
+				log.Printf("OpenAI Responses 上游请求失败 (attempt %d): %v", attempt+1, reqErr)
+				if shouldRetry {
+					rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
+					if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)) {
+						return
+					}
+					if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, stickyRetry, continuousRetryPolicy) {
+						return
+					}
+					if stickyRetry {
+						log.Printf("传输错误粘滞重试：保留账号 %d 与会话亲和 (attempt %s)", account.ID(), retryAttemptProgress(attempt, maxRetries))
+					}
+					continue
+				}
+				if isStream && writeCommittedResponsesRetryError(c, continuousRetryRequestErrorMessage(reqErr)) {
+					return
+				}
+				ErrorToGinResponse(c, reqErr)
+				return
+			}
+			if !isStream {
+				stopTTFTGuard()
+			}
+
+			if resp.StatusCode != http.StatusOK {
+				stopTTFTGuard()
+				if wsHTTPFallback.ForceHTTP() {
+					wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
+				}
+				retryAfter := normalizedRetryAfter(resp.Header.Get("Retry-After"))
+				errBody, _ := readUpstreamErrorBody(readCtx, resp.Body)
+				rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
+				resp.Body.Close()
+				markPinnedUpstreamResponse(c, resp)
+				if continuousRetryCommitExpired(c, continuousRetryProtocolResponses) {
+					h.store.Release(account)
+					return
+				}
+				antigravityRefreshFailed := false
+				if h.kiroRefreshAfterUnauthorized(c.Request.Context(), account, resp.StatusCode, antigravityRefreshRetried) {
+					h.store.Release(account)
+					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					continue
+				}
+				if resp.StatusCode == http.StatusUnauthorized && account.IsAntigravityAPI() && account.AntigravityAuthKind() == auth.AntigravityAuthKindOAuth && !antigravityRefreshRetried[account.ID()] {
+					antigravityRefreshRetried[account.ID()] = true
+					if refreshErr := h.store.RefreshAntigravityAccount(c.Request.Context(), account); refreshErr == nil {
+						h.store.Release(account)
+						h.store.UnbindSessionAffinity(affinityKey, account.ID())
+						log.Printf("Antigravity OAuth token refreshed after upstream 401 (account=%d)", account.ID())
+						continue
+					} else {
+						antigravityRefreshFailed = true
+						log.Printf("Antigravity OAuth refresh failed after upstream 401 (account=%d): %v", account.ID(), refreshErr)
+					}
+				}
+
+				if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) && len(grokCompactionDigestsForAccount(upstreamCtx, account)) == 0 {
+					strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
+					strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
+					if rawChanged || codexChanged {
+						invalidEncryptedContentRetried = true
+						if rawChanged {
+							rawBody = strippedRawBody
+							resetOpenAIResponsesBody()
+						}
+						if codexChanged {
+							codexBody = strippedCodexBody
+							expandedInputRaw = responsesInputRaw(codexBody)
+						}
+						log.Printf("OpenAI Responses 上游拒绝 encrypted_content，已移除加密 reasoning 上下文并重试一次 (attempt %d)", attempt+1)
+						h.store.Release(account)
+						h.store.UnbindSessionAffinity(affinityKey, account.ID())
+						continue
+					}
+				}
+
+				antigravityRequestRefused := antigravityBareRefusals.Observe(account, resp.StatusCode, errBody, resp)
+				if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !antigravityRefreshFailed && !antigravityRequestRefused && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) {
+					h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
+				}
+				h.store.Release(account)
+				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				retryExclusions.MarkHTTPFailure(account.ID(), resp.StatusCode, errBody, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+
+				log.Printf("OpenAI Responses 上游返回错误 (attempt %d, status %d): %s", attempt+1, resp.StatusCode, upstreamErrorConsoleBody(errBody))
+				logUpstreamError("/v1/responses", resp.StatusCode, logModel, account.ID(), errBody)
+				promptPolicyIncidentID := acceptedPromptPolicyIncidentID(h.logUpstreamCyberPolicy(c, "/v1/responses", logModel, errBody, upstreamCyberPolicyAttempt{
+					Transport: upstreamPromptPolicyTransport(isStream, useWebsocket), StatusCode: resp.StatusCode,
+					AccountID: account.ID(), AttemptIndex: attempt + 1,
+				}))
+				var decision codex429Decision
+				if !antigravityRequestRefused {
+					decision = h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+				}
+				logAntigravityRateLimitDiagnostics("/v1/responses", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
+				shouldRetry := !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+				usageTiers := resolveUsageServiceTiers("", serviceTier)
+				h.logUsageForRequest(c, &database.UsageLogInput{
+					AccountID:              account.ID(),
+					Endpoint:               "/v1/responses",
+					Model:                  logModel,
+					EffectiveModel:         attemptLogEffectiveModel,
+					StatusCode:             resp.StatusCode,
+					DurationMs:             durationMs,
+					ReasoningEffort:        reasoningEffort,
+					InboundEndpoint:        "/v1/responses",
+					UpstreamEndpoint:       upstreamEndpoint,
+					Stream:                 isStream,
+					ViaWebsocket:           useWebsocket,
+					ServiceTier:            usageTiers.ServiceTier,
+					RequestedServiceTier:   usageTiers.RequestedServiceTier,
+					ActualServiceTier:      usageTiers.ActualServiceTier,
+					BillingServiceTier:     usageTiers.BillingServiceTier,
+					IsRetryAttempt:         shouldRetry,
+					AttemptIndex:           attempt + 1,
+					UpstreamErrorKind:      upstreamErrorKind(resp.StatusCode, errBody, decision),
+					ErrorMessage:           usageLogErrorMessage(resp.StatusCode, errBody),
+					PromptPolicyIncidentID: promptPolicyIncidentID,
+				})
+
+				if shouldRetry {
+					clearNewAPIUpstreamCyberPolicyDecision(c)
+					lastStatusCode = resp.StatusCode
+					lastBody = errBody
+					lastRetryAfter = retryAfter
+					retryOrdinal, retryLimit := retryStateForHTTPStatusWithBody(resp.StatusCode, errBody, generalRetries, rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+					if !h.waitBeforeRetryWithBudget(c.Request.Context(), retryOrdinal, retryLimit, resp) {
+						return
+					}
+					continue
+				}
+
+				if antigravityRequestRefused {
+					errBody = antigravityRefusedRequestFinalBody("/v1/responses", account, antigravityBareRefusals)
+				}
+				if retryAfter != "" {
+					c.Header("Retry-After", retryAfter)
+				}
+				if isStream && writeCommittedResponsesRetryError(c, usageLogErrorMessage(resp.StatusCode, errBody)) {
+					return
+				}
+				h.sendFinalUpstreamError(c, resp.StatusCode, errBody)
+				return
+			}
+			// Grok 降智检测:拿到 200 后先扣流判定,缺思考即丢弃响应换号(issue #587)。
+			// 默认关闭;放行时 resp.Body 已替换为无损前缀回放,后续转发字节级不变。
+			switch h.applyGrokQualityGuard(c, grokQualityGuardArgs{
+				Ctx: c.Request.Context(), Account: account, Resp: resp,
+				Inbound: GrokProtocolResponses, IsStream: isStream,
+				Endpoint: "/v1/responses", UpstreamPath: upstreamEndpoint,
+				LogModel: logModel, EffectiveModel: attemptLogEffectiveModel,
+				GateModel: attemptEffectiveModel, ReasoningEffort: reasoningEffort,
+				RawBody: rawBody, UpstreamBody: upstreamBody,
+				Start: start, Attempt: attempt, Attempts: &grokQualityAttempts,
+			}) {
+			case grokQualityGuardRetry:
+				stopTTFTGuard()
+				h.store.Release(account)
+				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				retryExclusions.MarkHard(account.ID())
+				continue
+			case grokQualityGuardFailClosed:
+				stopTTFTGuard()
+				h.store.Release(account)
+				h.sendGrokNativeHTTPError(c, GrokProtocolResponses, grokQualityDegradedOutcome())
+				return
+			}
+			// Catch-all streaming may need to discard this entire attempt after a
+			// heartbeat has committed the downstream headers. Never publish an
+			// account-bound turn-state token from an attempt that is not yet known
+			// to be successful.
+			if (!isStream || !continuousRetryBuffersAttempts(continuousRetryPolicy)) && !continuousRetryDeadlineActive(c.Request.Context()) {
+				relayCodexTurnStateResponseHeader(c, affinityKey, account, attemptEffectiveModel, resp.Header)
+			}
+			if isGrokNativeRouteResponse(resp) {
+				downstreamFlusher, _ := c.Writer.(http.Flusher)
+				streamAttempt := h.newContinuousRetryStreamAttempt(isStream && continuousRetryBuffersAttempts(continuousRetryPolicy), c.Writer, downstreamFlusher)
+				var compactionDigests compactionProvenanceDigests
+				usage, outcome, wroteAnyBody, firstTokenMs := forwardGrokNativeResponseObserved(readCtx, c, resp, GrokProtocolResponses, isStream, start, stopTTFTGuard, streamAttempt.writerOr(c.Writer), streamAttempt.flusherOr(downstreamFlusher), compactionDigests.addPayload, reqGuard)
+				totalDuration := int(time.Since(start).Milliseconds())
+				stopTTFTGuard()
+				resp.Body.Close()
+				downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
+				if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
+					rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, outcome.failurePayload)
+					_ = streamAttempt.Close()
+					h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
+					h.store.Release(account)
+					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					retryExclusions.MarkStreamFailure(account.ID(), outcome, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+					retryOrdinal, retryLimit := retryStateForStreamOutcome(outcome, generalRetries, rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+					if !h.waitBeforeRetryWithBudget(c.Request.Context(), retryOrdinal, retryLimit, resp) {
+						return
+					}
+					continue
+				}
+				if outcome.logStatusCode == http.StatusOK {
+					if !claimContinuousRetrySuccess(c, continuousRetryProtocolResponses) {
+						_ = streamAttempt.Close()
+						h.store.Release(account)
+						return
+					}
+					copyGrokNativeResponseHeaders(c, resp.Header)
+					if commitErr := h.commitResponsesStreamAttempt(c, streamAttempt, affinityKey, account, attemptEffectiveModel, resp.Header); commitErr != nil {
+						if isContinuousRetryLocalFailure(commitErr) {
+							outcome = overlayContinuousRetryLocalFailure(outcome, commitErr)
+						} else {
+							abortContinuousRetryCommitFailure(h, account, resp, streamAttempt)
+							return
+						}
+					} else {
+						h.recordCompactionProvenanceDigests(context.Background(), account, compactionDigests)
+					}
+				}
+				_ = streamAttempt.Close()
+				if continuousRetryBufferedAttemptCommitted(continuousRetryPolicy, outcome) {
+					h.store.BindSessionAffinityWithGuard(affinityKey, account, proxyURL, affinityGuard)
+				}
+				if outcome.guardTripped {
+					// guard 终态已由 native forwarder 写出，绝不合成 local 收尾。
+				} else if outcome.terminalLocal && c.Request.Context().Err() == nil {
+					writeContinuousRetryLocalResponsesError(c)
+				} else if !downstreamWrote && outcome.logStatusCode != http.StatusOK && c.Request.Context().Err() == nil {
+					if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
+						h.sendGrokNativeHTTPError(c, GrokProtocolResponses, outcome)
+					}
+				}
+				logInput := &database.UsageLogInput{
+					AccountID: account.ID(), Endpoint: "/v1/responses", Model: logModel,
+					EffectiveModel: attemptLogEffectiveModel, StatusCode: outcome.logStatusCode,
+					DurationMs: totalDuration, FirstTokenMs: firstTokenMs, ReasoningEffort: reasoningEffort,
+					InboundEndpoint: "/v1/responses", UpstreamEndpoint: upstreamEndpoint,
+					Stream: isStream, ViaWebsocket: false, AttemptIndex: attempt + 1,
+				}
+				if usage != nil {
+					logInput.PromptTokens, logInput.CompletionTokens, logInput.TotalTokens = usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens
+					logInput.InputTokens, logInput.OutputTokens = usage.InputTokens, usage.OutputTokens
+					logInput.ReasoningTokens, logInput.CachedTokens = usage.ReasoningTokens, usage.CachedTokens
+					logInput.ImageInputTokens, logInput.ImageOutputTokens, logInput.CachedImageInputTokens = usage.ImageInputTokens, usage.ImageOutputTokens, usage.CachedImageInputTokens
+				}
+				if outcome.logStatusCode != http.StatusOK {
+					logInput.UpstreamErrorKind = outcome.failureKind
+					logInput.ErrorMessage = usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage)
+				}
+				h.logUsageForRequest(c, logInput)
+				if outcome.penalize {
+					h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
+					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				} else if outcome.logStatusCode == http.StatusOK {
+					h.store.ClearModelCooldown(account, attemptEffectiveModel)
+					h.store.ReportRequestSuccess(account, time.Duration(totalDuration)*time.Millisecond)
+				}
+				if outcome.logStatusCode == http.StatusOK {
+					h.store.ReleaseForSessionWithGuard(account, affinityKey, affinityGuard)
+				} else {
+					h.store.Release(account)
+				}
+				return
+			}
+
+			account.Mu().RLock()
+			relayAccountEmail := account.Email
+			account.Mu().RUnlock()
+			c.Set("x-account-email", relayAccountEmail)
+			c.Set("x-account-proxy", proxyURL)
+			c.Set("x-model", logModel)
+			c.Set("x-reasoning-effort", reasoningEffort)
+
+			// Stateless Interactions can continue a completed tool call only
+			// from owner-scoped history. Publish it after downstream commit.
+			cacheInteraction := apiKeyID > 0 && account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey &&
+				gjson.GetBytes(rawBody, "store").Type != gjson.False
+			var interactionCompleted []byte
+			var firstTokenMs int
+			var usage *UsageInfo
+			var actualServiceTier string
+			responseModelObserver := &upstreamResponseModelObserver{}
+			ttftRecorded := false
+			// contentTokenSeen is deliberately strict and independent from the
+			// operator's TTFT mode. In loose mode, preflight metadata records TTFT
+			// without committing model output and must not close the transparent
+			// retry window.
+			contentTokenSeen := false
+			preflightSettings := CurrentRuntimeSettings()
+			preflightSettings.ContinuousRetryPolicy = continuousRetryPolicy
+			preflightPassthrough := continuousRetryPreflightPassthrough(preflightSettings)
+			gotTerminal := false
+			deltaCharCount := 0
+			var readErr error
+			var writeErr error
+			wroteAnyBody := false
+			// 断流现场判据(issue #491):区分下游背压与上游重置。
+			streamDiag := newStreamPhaseDiagnostics()
+			// 首 token 前收到不可重试的 response.failed 时置位:中止 SSE 转发、
+			// 不做 transport flush(避免提前提交 200 header),循环外按真实错误码返回 JSON。
+			abortedForHTTPError := false
+			var imageLogInfo imageUsageLogInfo
+			var terminalFailurePayload []byte
+			var preContentErrorCandidate []byte
+			var nonStreamFailure *streamOutcome
+			var nonStreamResponseBody []byte
+			nonStreamContentType := "application/json"
+			var compactionDigests compactionProvenanceDigests
+			promptPolicyIncidentID := ""
+			upstreamCyberPolicyLogged := false
+			var streamAttempt *continuousRetryStreamAttempt
+			// [OutputGuard] relay-style 分支（OpenAI Responses 中转、Antigravity
+			// Responses 等）拥有独立于标准 Codex 主分支的流式事件循环与非流式
+			// 响应体路径：沿用入口处创建的 reqGuard（跨 attempt 继承预算），再按
+			// attempt 建立终止协调器与 Responses 投影器，确保命中后先取消上游、
+			// 丢弃本地缓冲，最后才尽力交付脱敏终态。
+			guardCoord := NewGuardTerminationCoordinator(reqGuard, upstreamCancel, resp.Body)
+			responsesProjector := NewResponsesProjector()
+
+			if isStream {
+				setSSEStreamHeaders(c, "text/event-stream")
+
+				flusher, ok := c.Writer.(http.Flusher)
+				if !ok {
+					ttftGuard.Stop()
+					if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
+						resp.Body.Close()
+						h.store.Release(account)
+						return
+					}
+					c.JSON(http.StatusInternalServerError, gin.H{
+						"error": gin.H{"message": "streaming not supported", "type": "server_error"},
+					})
+					resp.Body.Close()
+					h.store.Release(account)
+					return
+				}
+				streamAttempt = h.newContinuousRetryStreamAttempt(continuousRetryBuffersAttempts(continuousRetryPolicy), c.Writer, flusher)
+				streamWriter := h.newAttemptStreamFlushWriter(c, streamAttempt, c.Writer, flusher)
+				streamWriter.diag = streamDiag
+				clientGone := false
+				var pendingFirstTokenEvents bytes.Buffer
+				// A private retry replay can count writes that never reach the client.
+				trackStreamIdentity := streamAttempt == nil && account.IsOpenAIResponsesAPI() && !useWebsocket
+				var streamBreakIdentity responsesStreamBreakIdentity
+				var queuedSSEBytes, idAt, modelAt int64
+				emptyIncomplete := &emptyIncompleteTracker{}
+				readErr = readSSEStreamWithContinuousRetryKeepalive(readCtx, resp.Body, func(sseEvent string, data []byte) bool {
+					// [OutputGuard 前置检查] 必须早于 provenance/usage 记录、事件重写、
+					// 首 token 统计与下游写路径；命中事件对后续逻辑绝对不可见。
+					if err := ObserveEvent(reqGuard, responsesProjector, normalizedUpstreamSSEEventType(sseEvent, data), data); err != nil || reqGuard.IsTripped() {
+						gotTerminal = true
+						guardCoord.HandleTripped(reqGuard.TrippedReason(), func() {
+							compactionDigests = nil
+							pendingFirstTokenEvents.Reset()
+							streamWriter.DiscardBuffered()
+						})
+						_ = SendDownstreamGuardTerminalHTTP(c, nil, &clientGone, "responses", reqGuard.TrippedReason())
+						return false
+					}
+					streamDiag.markUpstreamFrame()
+					if account.IsGrokAPI() || continuousRetryBuffersAttempts(continuousRetryPolicy) {
+						compactionDigests.addPayload(data)
+					} else {
+						h.recordCompactionProvenanceFromPayload(context.Background(), account, data)
+					}
+					parsed := gjson.ParseBytes(data)
+					eventType := normalizedUpstreamSSEEventType(sseEvent, data)
+					if cacheInteraction && eventType == "response.completed" && googleInteractionHasToolCall(parsed.Get("response")) {
+						interactionCompleted = append([]byte(nil), data...)
+					}
+					if persistentRelay != nil && (eventType == "response.completed" || eventType == "response.incomplete") {
+						if err := h.bindPersistentRelay(persistentRelay, parsed.Get("response")); err != nil {
+							log.Print("无法保存持续模式响应绑定")
+						}
+					}
+					ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+					ttftGuard.MarkProgress(eventType)
+					isFirstToken := isLooseFirstTokenResult(parsed)
+					if isFirstToken {
+						noteUpstreamFirstToken(c)
+					}
+					if !ttftRecorded && isFirstToken {
+						firstTokenMs = int(time.Since(start).Milliseconds())
+						ttftRecorded = true
+					}
+					if !contentTokenSeen && isFirstTokenResult(parsed) {
+						contentTokenSeen = true
+					}
+					if contentTokenSeen {
+						preContentErrorCandidate = nil
+					}
+					if eventType == "response.output_text.delta" {
+						deltaCharCount += len(parsed.Get("delta").String())
+					}
+					eventType, data, parsed = rewriteEmptyIncompleteTerminal(emptyIncomplete, eventType, data, parsed)
+					observeUpstreamResponseModelFrame(responseModelObserver, parsed, eventType)
+					if isResponsesSuccessTerminalEvent(eventType) {
+						usage = extractUsageFromResult(parsed.Get("response.usage"))
+						if tier := parsed.Get("response.service_tier").String(); tier != "" {
+							actualServiceTier = tier
+						}
+						gotTerminal = true
+						preContentErrorCandidate = nil
+					}
+					if eventType == "response.failed" {
+						var incidentID string
+						var logged bool
+						data, incidentID, logged = h.attachUpstreamCyberPolicyStreamDecision(c, "/v1/responses", logModel, data, upstreamCyberPolicyAttempt{
+							Transport: upstreamPromptPolicyTransport(true, useWebsocket), StatusCode: classifyResponseFailedOutcome(data).logStatusCode,
+							AccountID: account.ID(), AttemptIndex: attempt + 1,
+						})
+						if logged {
+							upstreamCyberPolicyLogged = true
+							promptPolicyIncidentID = incidentID
+						}
+						terminalFailurePayload = append([]byte(nil), data...)
+						gotTerminal = true
+						preContentErrorCandidate = nil
+					}
+					// In continuous-retry mode `wroteAnyBody` refers to the private
+					// attempt replay, not bytes visible to the client. Keep standalone
+					// error frames private as well; writing them to c.Writer would leak
+					// a failed attempt before the outer retry decision.
+					if eventType == "error" && continuousRetryBuffersAttempts(continuousRetryPolicy) {
+						terminalFailurePayload = terminalUpstreamErrorPayload(data)
+						gotTerminal = true
+						return false
+					}
+					visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy)
+					standaloneErrorAfterOutput := eventType == "error" && visibleBody
+					if !contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy) {
+						preContentErrorCandidate = append(preContentErrorCandidate[:0], data...)
+						return true
+					}
+					if standaloneErrorAfterOutput {
+						terminalFailurePayload = terminalUpstreamErrorPayload(data)
+						gotTerminal = true
+					}
+					if !clientGone && shouldSuppressRetryableResponseFailedBeforeFirstTokenWithBudgets(eventType, terminalFailurePayload, contentTokenSeen, visibleBody, generalRetries, rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
+						pendingFirstTokenEvents.Reset()
+						return false
+					}
+					// 首 token 前的 response.failed 不写进下游流:不可重试(如 context_length_exceeded)
+					// 或已达重试上限时,交由循环外按真实错误码返回,而不是 200 流让中转层误计费。
+					if shouldReturnHTTPErrorForResponseFailed(eventType, contentTokenSeen, visibleBody, clientGone) {
+						pendingFirstTokenEvents.Reset()
+						abortedForHTTPError = true
+						return false
+					}
+					if image, ok := extractImageFromOutputItemDone(data, logModel); ok {
+						imageLogInfo = mergeImageUsageLogInfo(imageLogInfo, imageUsageLogInfoFromImage(image))
+					}
+					if !clientGone {
+						// 可重试的 error 帧（上游降载先导帧）与生命周期帧一样缓冲：
+						// 立即写出会置位 wroteAnyBody，随后的 response.failed 就进不了
+						// 首包前静默换号分支。必须写出时改写降载码为客户端可重试码。
+						shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, preflightPassthrough) ||
+							(!contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy))
+						data = sanitizeCapacityShedEventForClient(eventType, data)
+						if trackStreamIdentity {
+							// Count framed bytes in writer order, including deferred or filtered bytes.
+							queuedSSEBytes += int64(len(sseDataPrefix) + len(data) + len(sseDataSuffix))
+							if idAt == 0 || modelAt == 0 {
+								streamBreakIdentity.observeRelayFrame(eventType, data, parsed)
+								if idAt == 0 && streamBreakIdentity.id != "" {
+									idAt = queuedSSEBytes
+								}
+								if modelAt == 0 && streamBreakIdentity.model != "" {
+									modelAt = queuedSSEBytes
+								}
+							}
+						}
+						wrote, err := writeDeferredSSEData(streamWriter, &pendingFirstTokenEvents, data, shouldDefer)
+						if err != nil {
+							writeErr = err
+							clientGone = true
+						} else if wrote {
+							wroteAnyBody = true
+						}
+					}
+					return !standaloneErrorAfterOutput && !isResponsesTerminalEvent(eventType)
+				})
+				// 仅在真的写过 body 时才做收尾 flush:flusher.Flush 会先提交 HTTP 200 header,
+				// 零写入时提前 flush 会让循环外的 c.JSON(4xx) 失效(status 已定型为 200)。
+				if writeErr == nil && wroteAnyBody {
+					writeErr = streamWriter.Flush()
+				}
+				// 已写正文后的上游断流：合成 response.failed 终态（code=
+				// upstream_stream_break），避免下游收到静默 EOF 的"假 200"(issue #473)。
+				if shouldWriteStreamBreakEvent(gotTerminal, wroteAnyBody, c.Request.Context().Err(), writeErr) {
+					delivered := streamWriter.deliveredBytes()
+					if idAt > delivered {
+						streamBreakIdentity.id = ""
+					}
+					if modelAt > delivered {
+						streamBreakIdentity.model = ""
+					}
+					if err := writeResponsesStreamBreakEventWithIdentity(streamWriter, streamBreakIdentity); err != nil {
+						log.Printf("写入合成 response.failed 断流事件失败 (OpenAI Responses relay): %v", err)
+					}
+				}
+			} else {
+				var respBody []byte
+				respBody, readErr = readAllLimitedWithContinuousRetryKeepalive(readCtx, resp.Body, maxUpstreamResponseBodyBytes)
+				if readErr == nil {
+					if isEmptyIncompleteResponseBody(respBody) {
+						respBody = synthesizeEmptyIncompleteFailureBody(respBody)
+					}
+					// [OutputGuard 全量 Snapshot 检查] relay 非流式响应体是完整
+					// Responses JSON；必须在聚合、用量提取与任何写出之前判定，
+					// 命中后绝不把已经失控的响应体下发。
+					if err := ObserveEvent(reqGuard, responsesProjector, "", respBody); err != nil || reqGuard.IsTripped() {
+						gotTerminal = true
+						guardCoord.HandleTripped(reqGuard.TrippedReason(), func() {
+							nonStreamResponseBody = nil
+							nonStreamFailure = nil
+							terminalFailurePayload = nil
+						})
+					} else {
+						if persistentRelay != nil {
+							if err := h.bindPersistentRelay(persistentRelay, gjson.ParseBytes(respBody)); err != nil {
+								log.Print("无法保存持续模式响应绑定")
+							}
+						}
+						if account.IsOpenAIResponsesAPI() && backgroundPending(gjson.GetBytes(respBody, "status").String()) {
+							// A non-background upstream accepted work unexpectedly. A retry could duplicate it.
+							stopTTFTGuard()
+							resp.Body.Close()
+							h.store.Release(account)
+							if claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
+								responseRequestError(c, 502, "unexpected_background_response", "Upstream accepted asynchronous work for a synchronous request")
+							}
+							return
+						}
+						nonStreamResponseBody = append([]byte(nil), respBody...)
+						usage = extractUsageFromResult(gjson.GetBytes(respBody, "usage"))
+						actualServiceTier = gjson.GetBytes(respBody, "service_tier").String()
+						observeUpstreamResponseModelBody(responseModelObserver, respBody)
+						imageLogInfo = imageUsageLogInfoFromResponseJSON(respBody)
+						gotTerminal = true
+						if contentType := resp.Header.Get("Content-Type"); contentType != "" {
+							nonStreamContentType = contentType
+						}
+						if failure, failed := protocolNonStreamFailure(GrokProtocolResponses, respBody); failed {
+							failureCopy := failure
+							nonStreamFailure = &failureCopy
+							terminalFailurePayload = append([]byte(nil), respBody...)
+						}
+					}
+				}
+			}
+
+			totalDuration := int(time.Since(start).Milliseconds())
+			outcome := classifyStreamOutcome(continuousRetryContextError(c.Request.Context()), readErr, writeErr, gotTerminal)
+			outcome = OverlayGuardOutcome(outcome, reqGuard)
+			outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+			if nonStreamFailure != nil {
+				outcome = *nonStreamFailure
+			}
+			var candidatePromoted bool
+			terminalFailurePayload, candidatePromoted = resolvePreContentRetryErrorCandidate(terminalFailurePayload, preContentErrorCandidate, contentTokenSeen, wroteAnyBody, gotTerminal, readErr, c.Request.Context().Err(), writeErr)
+			if candidatePromoted && isStream {
+				abortedForHTTPError = true
+			}
+			if ttftGuard.TimedOut() && !ttftRecorded && !gotTerminal {
+				outcome = firstTokenTimeoutOutcome(ttftGuard.duration())
+			}
+			outcome = annotateStreamBreakDiagnostics(outcome, streamDiag)
+			ttftGuard.Stop()
+			if outcome.verifyAccountAuth {
+				h.store.VerifyAccountAuthAsync(account)
+			}
+			var responseFailedDecision codex429Decision
+			if len(terminalFailurePayload) > 0 && !outcome.terminalLocal {
+				outcome = classifyResponseFailedOutcome(terminalFailurePayload)
+				if withContinuousRetryDeadlinePending(c.Request.Context(), func() {
+					responseFailedDecision = h.applyResponseFailedCooldown(account, terminalFailurePayload, resp, attemptEffectiveModel)
+				}) {
+					outcome = applyResponseFailedDecisionKind(outcome, terminalFailurePayload, responseFailedDecision)
+				} else {
+					outcome = classifyStreamOutcome(errContinuousRetryDeadlineExceeded, nil, nil, false)
+				}
+				// 流式 response.failed（HTTP 200）里的 cyber_policy 处罚也要记录，
+				// 否则只有非 2xx 错误体才会被记入提示词过滤日志。
+				if !upstreamCyberPolicyLogged {
+					promptPolicyIncidentID = acceptedPromptPolicyIncidentID(h.logUpstreamCyberPolicy(c, "/v1/responses", logModel, responseFailedErrorBody(terminalFailurePayload), upstreamCyberPolicyAttempt{
+						Transport: upstreamPromptPolicyTransport(true, useWebsocket), StatusCode: outcome.logStatusCode,
+						AccountID: account.ID(), AttemptIndex: attempt + 1,
+					}))
+				}
+				if isExplicitUpstreamCyberPolicy(terminalFailurePayload) {
+					outcome.failureMessage = upstreamCyberPolicyResponseMessage(c)
+				}
+			}
+			outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+			if wsHTTPFallback.ForceHTTP() {
+				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
+			}
+			downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
+			if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
+				rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, terminalFailurePayload)
+				_ = streamAttempt.Close()
+				clearNewAPIUpstreamCyberPolicyDecision(c)
+				h.logPromptPolicyRetryUsage(c, database.UsageLogInput{
+					AccountID: account.ID(), Endpoint: "/v1/responses", Model: logModel, EffectiveModel: attemptLogEffectiveModel,
+					StatusCode: outcome.logStatusCode, DurationMs: totalDuration, FirstTokenMs: firstTokenMs, ReasoningEffort: reasoningEffort,
+					InboundEndpoint: "/v1/responses", UpstreamEndpoint: upstreamEndpoint, Stream: isStream, ViaWebsocket: useWebsocket,
+					AttemptIndex: attempt + 1, UpstreamErrorKind: outcome.failureKind,
+					ErrorMessage: usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage),
+				}, promptPolicyIncidentID)
+				log.Printf("OpenAI Responses 上游流在首包前断开，重置连接并重试 (attempt %s, account %d): %s", retryAttemptProgress(attempt, maxRetries), account.ID(), outcome.failureMessage)
+				recyclePooledClient(account, proxyURL)
+				if isFirstTokenTimeoutOutcome(outcome) {
+					retryExclusions.MarkSoftFirstTokenTimeout(account.ID())
+				} else {
+					h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
+				}
+				resp.Body.Close()
+				h.store.Release(account)
+				h.unbindOrRetainAffinityForCapacityShedWithGuard(retryExclusions, affinityKey, account, proxyURL, affinityGuard, outcome, capacityShedRetries, continuousRetryPolicy)
+				if !isFirstTokenTimeoutOutcome(outcome) && !outcome.capacityShed &&
+					retryLimitForStreamOutcome(outcome, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy) == -1 {
+					retryExclusions.MarkStreamFailure(account.ID(), outcome, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+				}
+				// 有限首字超时已白等一轮；无限预算仍强制退避，避免无等待循环。
+				retryOrdinal, retryLimit := retryStateForStreamOutcome(outcome, generalRetries, rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+				if !h.waitBeforeRetryWithFirstTokenTimeout(c.Request.Context(), isFirstTokenTimeoutOutcome(outcome), retryOrdinal, retryLimit, resp) {
+					return
+				}
+				continue
+			}
+			if outcome.logStatusCode == http.StatusOK {
+				if !claimContinuousRetrySuccess(c, continuousRetryProtocolResponses) {
+					_ = streamAttempt.Close()
+					resp.Body.Close()
+					h.store.Release(account)
+					return
+				}
+				copyGrokNativeResponseHeaders(c, resp.Header)
+				if commitErr := h.commitResponsesStreamAttempt(c, streamAttempt, affinityKey, account, attemptEffectiveModel, resp.Header); commitErr != nil {
+					if isContinuousRetryLocalFailure(commitErr) {
+						outcome = overlayContinuousRetryLocalFailure(outcome, commitErr)
+					} else {
+						abortContinuousRetryCommitFailure(h, account, resp, streamAttempt)
+						return
+					}
+				} else {
+					h.recordCompactionProvenanceDigests(context.Background(), account, compactionDigests)
+				}
+			}
+			_ = streamAttempt.Close()
+			if continuousRetryBufferedAttemptCommitted(continuousRetryPolicy, outcome) {
+				h.store.BindSessionAffinityWithGuard(affinityKey, account, proxyURL, affinityGuard)
+			}
+			if outcome.guardTripped {
+				// 非流式完整响应快照命中时尚未提交任何下游字节：直接返回 502
+				// 脱敏 envelope。流式命中已由 SendDownstreamGuardTerminalHTTP
+				// 写出（未提交则同为 502 JSON，已提交则写协议内终态帧），此处
+				// 不再重复写。
+				if !downstreamWrote && !c.Writer.Written() {
+					c.Header("Content-Type", "application/json; charset=utf-8")
+					c.JSON(http.StatusBadGateway, gin.H{
+						"error": gin.H{
+							"message": clientMessage(c, outcome.failureMessage),
+							"type":    outputguard.TriggeredCode,
+							"code":    outputguard.TriggeredCode,
+						},
+					})
+				}
+			} else if isStream && outcome.terminalLocal {
+				writeContinuousRetryLocalResponsesError(c)
+			} else if isStream && abortedForHTTPError && !downstreamWrote {
+				// 流式:首 token 前上游失败、未向下游写过任何内容,HTTP 200 header 尚未提交,
+				// 覆盖预设的 SSE Content-Type 后按真实错误码返回 JSON,
+				// 避免下游中转/计费方把它当成功并按预估 input token 计费(与回调内 reset 呼应)。
+				if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
+					c.Header("Content-Type", "application/json; charset=utf-8")
+					c.JSON(outcome.logStatusCode, gin.H{
+						"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
+					})
+				}
+			} else if isStream && !downstreamWrote && outcome.logStatusCode == logStatusUpstreamStreamBreak &&
+				c.Request.Context().Err() == nil && writeErr == nil {
+				// 首包前断流/首字超时且重试耗尽：原先没有任何写出分支命中，下游
+				// 收到空 body 的"假 200"，失败完全不可感知 (issue #473)。598 是内部
+				// 日志状态，对外按真实 502 + 稳定错误码返回，下游可编程识别并重试。
+				if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
+					c.Header("Content-Type", "application/json; charset=utf-8")
+					c.JSON(http.StatusBadGateway, gin.H{
+						"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
+					})
+				}
+			}
+			if !isStream && nonStreamFailure != nil && readErr == nil {
+				status := safeGrokNativeHTTPStatus(outcome.logStatusCode)
+				if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
+					if len(nonStreamResponseBody) > 0 && gjson.ValidBytes(nonStreamResponseBody) {
+						c.Data(status, nonStreamContentType, nonStreamResponseBody)
+					} else {
+						c.JSON(status, gin.H{
+							"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": ErrorTypeUpstreamError},
+						})
+					}
+				}
+			} else if !isStream && readErr != nil {
+				if claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
+					c.JSON(http.StatusBadGateway, gin.H{
+						"error": gin.H{"message": clientMessage(c, "读取 OpenAI Responses 响应失败"), "type": "upstream_error"},
+					})
+				}
+			} else if !isStream && outcome.logStatusCode == http.StatusOK && len(nonStreamResponseBody) > 0 {
+				copyGrokNativeResponseHeaders(c, resp.Header)
+				c.Data(http.StatusOK, nonStreamContentType, nonStreamResponseBody)
+				h.recordCompactionProvenanceFromPayload(context.Background(), account, nonStreamResponseBody)
+			}
+			if cacheInteraction && outcome.logStatusCode == http.StatusOK && writeErr == nil {
+				if !isStream && googleInteractionHasToolCall(gjson.ParseBytes(nonStreamResponseBody)) {
+					interactionCompleted, _ = sjson.SetRawBytes([]byte("{}"), "response", nonStreamResponseBody)
+				}
+				if len(interactionCompleted) > 0 {
+					cacheCompletedResponse(respCacheOwner, []byte(expandedInputRaw), interactionCompleted)
+				}
+			}
+			if outcome.logStatusCode != http.StatusOK {
+				log.Printf("OpenAI Responses 流异常结束 (account %d, status %d): %s，已转发约 %d 字符", account.ID(), outcome.logStatusCode, outcome.failureMessage, deltaCharCount)
+				if deltaCharCount > 0 {
+					estOutputTokens := deltaCharCount / 3
+					if estOutputTokens < 1 {
+						estOutputTokens = 1
+					}
+					usage = &UsageInfo{
+						OutputTokens:     estOutputTokens,
+						CompletionTokens: estOutputTokens,
+						TotalTokens:      estOutputTokens,
+					}
+				}
+			}
+
+			usageTiers := resolveRelayUsageTiers(actualServiceTier, serviceTier, relayTier)
+			c.Set("x-service-tier", usageTiers.ServiceTier)
+			logInput := &database.UsageLogInput{
+				AccountID:              account.ID(),
+				Endpoint:               "/v1/responses",
+				Model:                  logModel,
+				EffectiveModel:         attemptLogEffectiveModel,
+				StatusCode:             outcome.logStatusCode,
+				DurationMs:             totalDuration,
+				FirstTokenMs:           firstTokenMs,
+				ReasoningEffort:        reasoningEffort,
+				InboundEndpoint:        "/v1/responses",
+				UpstreamEndpoint:       upstreamEndpoint,
+				Stream:                 isStream,
+				ViaWebsocket:           useWebsocket,
+				ServiceTier:            usageTiers.ServiceTier,
+				RequestedServiceTier:   usageTiers.RequestedServiceTier,
+				ActualServiceTier:      usageTiers.ActualServiceTier,
+				BillingServiceTier:     usageTiers.BillingServiceTier,
+				PromptPolicyIncidentID: promptPolicyIncidentID,
+				AttemptIndex:           attempt + 1,
+			}
+			if outcome.logStatusCode != http.StatusOK {
+				logInput.ErrorMessage = usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage)
+				logInput.UpstreamErrorKind = outcome.failureKind
+			}
+			if usage != nil {
+				logInput.PromptTokens = usage.PromptTokens
+				logInput.CompletionTokens = usage.CompletionTokens
+				logInput.TotalTokens = usage.TotalTokens
+				logInput.InputTokens = usage.InputTokens
+				logInput.OutputTokens = usage.OutputTokens
+				logInput.ReasoningTokens = usage.ReasoningTokens
+				logInput.CachedTokens = usage.CachedTokens
+				logInput.ImageInputTokens, logInput.ImageOutputTokens, logInput.CachedImageInputTokens = usage.ImageInputTokens, usage.ImageOutputTokens, usage.CachedImageInputTokens
+			}
+			applyImageUsageLogInfo(logInput, imageLogInfo)
+			applyUpstreamResponseModelObservation(logInput, responseModelObserver, upstreamSentModelForAudit(attemptEffectiveModel, logModel), account.ID())
+			h.logUsageForRequest(c, logInput)
+
+			resp.Body.Close()
+			if outcome.penalize {
+				recyclePooledClient(account, proxyURL)
+				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
+				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+			} else if outcome.logStatusCode == http.StatusOK {
+				h.store.ClearModelCooldown(account, attemptEffectiveModel)
+				h.store.ConfirmResponsesAvailableSince(account, start)
+				h.store.ReportRequestSuccess(account, time.Duration(totalDuration)*time.Millisecond)
+			}
+			if outcome.logStatusCode == http.StatusOK {
+				h.store.ReleaseForSessionWithGuard(account, affinityKey, affinityGuard)
+			} else {
+				h.store.Release(account)
+			}
+			return
+		}
+
 		upstreamSessionID := resolveUpstreamSessionID(apiKeyID, sessionIdentity.upstreamSeed, sessionIdentity.explicitUpstreamID, useWebsocket)
 		// 上游使用与客户端解耦的 context：客户端中途断开时仍能继续读完
 		// response.completed 拿到 usage（流式计费的关键）。
@@ -3644,9 +5588,14 @@ func (h *Handler) Responses(c *gin.Context) {
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
 		lastUpstreamCancel = upstreamCancel
 		ttftGuard := newFirstTokenTimeoutGuard(firstTokenTimeoutForRequest(currentFirstTokenTimeout(), bodySignalCompact), upstreamCancel)
+		upstreamCtx = withFirstTokenTimeoutGuard(upstreamCtx, ttftGuard)
 		// WebSocket 上游下剥离自动注入的图片工具，防止模型自主生图产生大体积
 		// 数据卡死 WS 流（issue #220）。显式生图请求已在上面强制走 HTTP。
 		upstreamBody := codexBody
+		var persistentProvenance *nativeWSReplayProvenance
+		if persistentOwner != "" {
+			persistentProvenance = nativeWSAccountProvenance(account)
+		}
 		if useWebsocket {
 			upstreamBody = stripResponsesImageGenerationTool(codexBody)
 		}
@@ -3671,7 +5620,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			timedOut := ttftGuard.TimedOut()
 			ttftGuard.Stop()
 			if timedOut {
-				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
+				reqErr = firstTokenTimeoutError(ttftGuard.duration())
 			}
 			kind := classifyTransportFailure(reqErr)
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
@@ -3759,7 +5708,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			accountReleasedForOverflow := false
 
-			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+			if persistentOwner == "" && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 				strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
 				strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
 				if rawChanged || codexChanged {
@@ -3894,6 +5843,25 @@ func (h *Handler) Responses(c *gin.Context) {
 		outputCollector := newResponseOutputCollector()
 		var completedResponseData []byte
 		var completedResponseOutputItems []json.RawMessage
+		recordCompletedHistory := func(data []byte) {
+			completedResponseData = append(completedResponseData[:0], data...)
+			completedResponseOutputItems = append(completedResponseOutputItems[:0], outputCollector.Items()...)
+			// An SSE client may continue as soon as it sees the terminal event.
+			// Hold that lookup until publication or a failed downstream commit.
+			if persistentOwner != "" && finishPersistentCommit == nil && !outputCollector.overflow && responseCacheWriteAllowed(respCacheOwner) {
+				finishPersistentCommit = beginNativeWSCommit(persistentOwner, gjson.GetBytes(data, "response.id").String())
+			}
+		}
+		cacheCommittedHistory := func() {
+			cacheCodexHTTPHistory(respCacheOwner, nativeWSCompletedContext{
+				owner: persistentOwner, input: expandedInputRaw, completed: completedResponseData,
+				outputs: completedResponseOutputItems, provenance: persistentProvenance,
+			}, outputCollector.overflow)
+			if finishPersistentCommit != nil {
+				finishPersistentCommit()
+				finishPersistentCommit = nil
+			}
+		}
 		var compactionProvenancePayloads [][]byte
 		promptPolicyIncidentID := ""
 		upstreamCyberPolicyLogged := false
@@ -3982,6 +5950,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				// TTFT: 记录第一个实际内容事件的时间
 				ttftGuard.MarkProgress(eventType)
 				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
 				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
@@ -4022,8 +5993,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						// Cache only after the private replay reaches the downstream.
 						// Otherwise a local filter/write failure would publish an ID that
 						// the client never received. Truncated terminals remain uncached.
-						completedResponseData = append(completedResponseData[:0], data...)
-						completedResponseOutputItems = append(completedResponseOutputItems[:0], outputCollector.Items()...)
+						recordCompletedHistory(data)
 					}
 					gotTerminal = true
 					preContentErrorCandidate = nil
@@ -4257,7 +6227,11 @@ func (h *Handler) Responses(c *gin.Context) {
 					imageOutputs = append(imageOutputs, imageOutput)
 				}
 				ttftGuard.MarkProgress(eventType)
-				if !ttftRecorded && isLooseFirstTokenResult(parsed) {
+				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
+				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
 				}
@@ -4273,8 +6247,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						actualServiceTier = tier
 					}
 					if eventType == "response.completed" {
-						completedResponseData = append(completedResponseData[:0], data...)
-						completedResponseOutputItems = append(completedResponseOutputItems[:0], outputCollector.Items()...)
+						recordCompletedHistory(data)
 					}
 					gotTerminal = true
 					lastResponseData = data
@@ -4311,7 +6284,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			abortedForHTTPError = true
 		}
 		if ttftGuard.TimedOut() && !ttftRecorded && !gotTerminal {
-			outcome = firstTokenTimeoutOutcome(currentFirstTokenTimeout())
+			outcome = firstTokenTimeoutOutcome(ttftGuard.duration())
 		}
 		outcome = annotateStreamBreakDiagnostics(outcome, streamDiag)
 		ttftGuard.Stop()
@@ -4405,7 +6378,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					h.recordCompactionProvenanceFromPayload(context.Background(), account, payload)
 				}
 				if isStream && len(completedResponseData) > 0 {
-					cacheCompletedResponseWithOutputItems(respCacheOwner, []byte(expandedInputRaw), completedResponseData, completedResponseOutputItems)
+					cacheCommittedHistory()
 				}
 			}
 		}
@@ -4456,7 +6429,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(http.StatusBadGateway, gin.H{
 					"error": gin.H{
-						"message": outcome.failureMessage,
+						"message": clientMessage(c, outcome.failureMessage),
 						"type":    outputguard.TriggeredCode,
 						"code":    outputguard.TriggeredCode,
 					},
@@ -4471,7 +6444,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(logStatusCode, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
 				})
 			}
 		} else if isStream && !downstreamWrote && logStatusCode == logStatusUpstreamStreamBreak &&
@@ -4482,7 +6455,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
 				})
 			}
 		} else if !isStream {
@@ -4490,7 +6463,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				// The deadline owns the terminal response.
 			} else if len(terminalFailurePayload) > 0 {
 				c.JSON(logStatusCode, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
 				})
 			} else if responseJSON != nil {
 				c.Header("Content-Type", "application/json")
@@ -4500,12 +6473,12 @@ func (h *Handler) Responses(c *gin.Context) {
 						h.recordCompactionProvenanceFromPayload(context.Background(), account, payload)
 					}
 					if len(completedResponseData) > 0 {
-						cacheCompletedResponseWithOutputItems(respCacheOwner, []byte(expandedInputRaw), completedResponseData, completedResponseOutputItems)
+						cacheCommittedHistory()
 					}
 				}
 			} else {
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error": gin.H{"message": "未收到完整的上游响应", "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, "未收到完整的上游响应"), "type": "upstream_error"},
 				})
 			}
 		}
@@ -4591,7 +6564,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidRequest, "Failed to read request body", api.ErrorTypeInvalidRequest))
 		return
 	}
-	if rejectDuplicateJSONField(c, rawBody, "input") {
+	if rejectDuplicateJSONField(c, rawBody, "background") || rejectDuplicateJSONField(c, rawBody, "previous_response_id") || !h.allowBackgroundResponse(c, rawBody, true) || rejectDuplicateJSONField(c, rawBody, "input") {
 		return
 	}
 	if rejectExcessiveJSONArray(c, rawBody, "input", maxResponsesInputItems) {
@@ -4623,7 +6596,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 
 	if len(rawBody) > security.MaxRequestBodySize {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-			"error": gin.H{"message": "请求体过大", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "请求体过大"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -4642,7 +6615,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	}
 	if err := security.ValidateModelName(model); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": gin.H{"message": "model 参数无效", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "model 参数无效"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -4704,12 +6677,21 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	if releaseAPIKeyConcurrency != nil {
 		defer releaseAPIKeyConcurrency()
 	}
-	accountFilter := accountFilterForCompactResponsesModelWithOriginal(routingModel, effectiveModel, modelIDInList(effectiveModel, SupportedModelIDs(c.Request.Context(), h.db)))
-	accountFilter = h.withRequestModelCooldownFilter(c, c.Request.Context(), effectiveModel, accountFilter)
+	// compact 同时允许官方 Codex OAuth 账号与中转（OpenAI Responses API）账号：
+	// 中转账号会命中上游自身的 /responses/compact，使仅接入中转的用户也能压缩（issue #174）。
+	allowCodexAccounts := modelIDInList(effectiveModel, SupportedModelIDs(c.Request.Context(), h.db))
+	accountFilter := accountFilterForCompactResponsesModelWithGate(routingModel, effectiveModel, allowCodexAccounts, h.requestModelRateLimitGate(c, effectiveModel, nil))
+	accountFilter = excludeClaudeAccountsFilter(accountFilter)
 	if continuationUnavailable {
 		// 本地没有 previous_response_id 的快照且 Codex 账号无法在上游恢复，不放行任何账号。
 		accountFilter = func(*auth.Account) bool { return false }
 	}
+	relayParent, parentErr := h.responseParent(c, rawBody)
+	if parentErr != nil {
+		api.SendError(c, parentErr)
+		return
+	}
+	accountFilter = responseBindingFilter(accountFilter, relayParent, false)
 	accountFilter = applyAffinityGroupRouting(c, sessionIdentity, accountFilter)
 	accountFilter = h.applyScopeBudgetFilter(c, accountFilter)
 	// resolveCompactionAffinity 只在已知来源相互冲突时报错；缓存故障按未知
@@ -4798,14 +6780,14 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				}
 				if h.accountPoolConcurrencySaturated(apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy) {
 					setConcurrencySaturatedRetryAfter(c)
-					c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+					c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 					return
 				}
 				if msg, ok := h.unsupportedModelPoolMessage(apiKeyID, retryExclusions.ForSelection(), effectiveModel, dispatchPolicy); ok {
-					c.JSON(http.StatusBadRequest, unsupportedModelPoolError(msg))
+					c.JSON(http.StatusBadRequest, clientErrorH(c, unsupportedModelPoolError(msg)))
 					return
 				}
-				c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(effectiveModel))
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError(effectiveModel)))
 				return
 			}
 		}
@@ -4831,6 +6813,251 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			deviceCfg = &DeviceProfileConfig{StabilizeDeviceProfile: false}
 		}
 		downstreamHeaders := c.Request.Header.Clone()
+
+		if account.IsOpenAIResponsesAPI() {
+			relayContinuationAttempted = true
+			baseURL, _ := account.OpenAIResponsesCredentials()
+			upstreamEndpoint := auth.OpenAIResponsesEndpoint(baseURL, "/v1/responses/compact")
+			upstreamCtx, identityMode := withOpenAIResponsesIdentitySnapshot(c.Request.Context(), account)
+			upstreamBody := preserveOpenAIResponsesAPIMetadata(identityMode, rawBody, openAIResponsesBody)
+			relayTier := relayBillingTier(account, upstreamBody)
+			if mappedBody, mappedModel, ok := h.applyAccountCompactModelMappingToBody(upstreamBody, account, routingModel, effectiveModel); ok {
+				upstreamBody = mappedOpenAIEffort(mappedBody, rawBody, mappedModel, GrokProtocolResponses)
+				attemptEffectiveModel = mappedModel
+				attemptLogEffectiveModel = usageEffectiveModelForMapping(logModel, attemptEffectiveModel, true)
+			}
+			resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
+				return ExecuteOpenAIResponsesCompactRequest(upstreamCtx, account, upstreamBody, proxyURL, downstreamHeaders)
+			})
+			durationMs := int(time.Since(start).Milliseconds())
+
+			if reqErr != nil {
+				if apiKeyModelRequestError(reqErr) != nil {
+					h.store.Release(account)
+					sendAPIKeyModelRequestQuotaError(c, reqErr)
+					return
+				}
+				retryable := isRetryableRequestErrorForContext(c.Request.Context(), reqErr, continuousRetryPolicy)
+				if kind := classifyTransportFailure(reqErr); retryable && shouldPenalizeTransportKind(kind) {
+					h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
+				}
+				h.store.Release(account)
+				if retryable {
+					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					retryExclusions.MarkRequestFailure(account.ID(), reqErr, maxRetries)
+				}
+
+				if !retryable {
+					ErrorToGinResponse(c, reqErr)
+					return
+				}
+
+				log.Printf("OpenAI Responses compact 上游请求失败 (attempt %d): %v", attempt+1, reqErr)
+				if shouldRetryRequestError(reqErr, &generalRetries, maxRetries, continuousRetryPolicy) {
+					rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
+					if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)) {
+						return
+					}
+					continue
+				}
+				ErrorToGinResponse(c, reqErr)
+				return
+			}
+
+			if resp.StatusCode != http.StatusOK {
+				errBody, _ := readUpstreamErrorBody(c.Request.Context(), resp.Body)
+				rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
+				resp.Body.Close()
+				if continuousRetryCommitExpired(c, continuousRetryProtocolResponses) {
+					h.store.Release(account)
+					return
+				}
+
+				if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+					strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
+					strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
+					if rawChanged || codexChanged {
+						invalidEncryptedContentRetried = true
+						if rawChanged {
+							rawBody = strippedRawBody
+							openAIResponsesBody = PrepareOpenAIResponsesCompactBody(rawBody)
+						}
+						if codexChanged {
+							codexBody = strippedCodexBody
+						}
+						log.Printf("OpenAI Responses compact 上游拒绝 encrypted_content，已移除加密 reasoning 上下文并重试一次 (attempt %d)", attempt+1)
+						h.store.Release(account)
+						h.store.UnbindSessionAffinity(affinityKey, account.ID())
+						continue
+					}
+				}
+
+				if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" {
+					h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
+				}
+				h.store.Release(account)
+				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				effectiveRateLimitRetries := h.effectiveMaxRateLimitRetries(account, maxRateLimitRetries)
+				retryExclusions.MarkHTTPFailure(account.ID(), resp.StatusCode, errBody, maxRetries, effectiveRateLimitRetries)
+
+				logUpstreamError("/v1/responses/compact", resp.StatusCode, logModel, account.ID(), errBody)
+				promptPolicyIncidentID := acceptedPromptPolicyIncidentID(h.logUpstreamCyberPolicy(c, "/v1/responses/compact", logModel, errBody, upstreamCyberPolicyAttempt{
+					Transport: "http", StatusCode: resp.StatusCode, AccountID: account.ID(), AttemptIndex: attempt + 1,
+				}))
+				decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+				shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, effectiveRateLimitRetries, continuousRetryPolicy)
+				usageTiers := resolveUsageServiceTiers("", serviceTier)
+				h.logUsageForRequest(c, &database.UsageLogInput{
+					AccountID:              account.ID(),
+					Endpoint:               "/v1/responses/compact",
+					Model:                  logModel,
+					EffectiveModel:         attemptLogEffectiveModel,
+					StatusCode:             resp.StatusCode,
+					DurationMs:             durationMs,
+					ReasoningEffort:        reasoningEffort,
+					InboundEndpoint:        "/v1/responses/compact",
+					UpstreamEndpoint:       upstreamEndpoint,
+					ServiceTier:            usageTiers.ServiceTier,
+					RequestedServiceTier:   usageTiers.RequestedServiceTier,
+					ActualServiceTier:      usageTiers.ActualServiceTier,
+					BillingServiceTier:     usageTiers.BillingServiceTier,
+					IsRetryAttempt:         shouldRetry,
+					AttemptIndex:           attempt + 1,
+					UpstreamErrorKind:      upstreamErrorKind(resp.StatusCode, errBody, decision),
+					ErrorMessage:           usageLogErrorMessage(resp.StatusCode, errBody),
+					PromptPolicyIncidentID: promptPolicyIncidentID,
+				})
+
+				if shouldRetry {
+					clearNewAPIUpstreamCyberPolicyDecision(c)
+					lastStatusCode = resp.StatusCode
+					lastBody = errBody
+					retryOrdinal, retryLimit := retryStateForHTTPStatusWithBody(resp.StatusCode, errBody, generalRetries, rateLimitRetries, maxRetries, effectiveRateLimitRetries, continuousRetryPolicy)
+					if !h.waitBeforeRetryWithBudget(c.Request.Context(), retryOrdinal, retryLimit, resp) {
+						return
+					}
+					continue
+				}
+
+				h.sendFinalUpstreamError(c, resp.StatusCode, errBody)
+				return
+			}
+
+			respBody, readErr := readAllLimitedWithContinuousRetryKeepalive(c.Request.Context(), resp.Body, maxUpstreamResponseBodyBytes)
+			resp.Body.Close()
+			if readErr != nil {
+				totalDuration := int(time.Since(start).Milliseconds())
+				retryable := isRetryableRequestErrorForContext(c.Request.Context(), readErr, continuousRetryPolicy)
+				kind := classifyTransportFailure(readErr)
+				if kind == "" {
+					kind = "transport"
+				}
+				if retryable && shouldPenalizeTransportKind(kind) {
+					h.store.ReportRequestFailure(account, kind, time.Duration(totalDuration)*time.Millisecond)
+				}
+				h.store.Release(account)
+				if retryable {
+					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					retryExclusions.MarkRequestFailure(account.ID(), readErr, maxRetries)
+				}
+				if !retryable && c.Request.Context().Err() != nil {
+					return
+				}
+				shouldRetry := retryable && shouldRetryRequestError(readErr, &generalRetries, maxRetries, continuousRetryPolicy)
+				usageTiers := resolveUsageServiceTiers("", serviceTier)
+				h.logUsageForRequest(c, &database.UsageLogInput{
+					AccountID:            account.ID(),
+					Endpoint:             "/v1/responses/compact",
+					Model:                logModel,
+					EffectiveModel:       attemptLogEffectiveModel,
+					StatusCode:           http.StatusBadGateway,
+					DurationMs:           totalDuration,
+					ReasoningEffort:      reasoningEffort,
+					InboundEndpoint:      "/v1/responses/compact",
+					UpstreamEndpoint:     upstreamEndpoint,
+					ServiceTier:          usageTiers.ServiceTier,
+					RequestedServiceTier: usageTiers.RequestedServiceTier,
+					ActualServiceTier:    usageTiers.ActualServiceTier,
+					BillingServiceTier:   usageTiers.BillingServiceTier,
+					IsRetryAttempt:       shouldRetry,
+					AttemptIndex:         attempt + 1,
+					UpstreamErrorKind:    kind,
+					ErrorMessage:         fmt.Sprintf("上游响应读取失败: %v", readErr),
+				})
+				log.Printf("OpenAI Responses compact 上游响应读取失败 (attempt %d): %v", attempt+1, readErr)
+				if shouldRetry {
+					rememberContinuousRetryRequestFailure(c.Request.Context(), readErr)
+					lastStatusCode = http.StatusBadGateway
+					lastBody = []byte(`{"error":{"message":"Failed to read upstream response","type":"upstream_error","code":"upstream_read_error"}}`)
+					if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(readErr, maxRetries, continuousRetryPolicy)) {
+						return
+					}
+					continue
+				}
+				if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
+					return
+				}
+				api.SendErrorWithStatus(c, api.NewAPIError(api.ErrCodeUpstreamError, "Failed to read upstream response", api.ErrorTypeUpstream), http.StatusBadGateway)
+				return
+			}
+			if !claimContinuousRetrySuccess(c, continuousRetryProtocolResponses) {
+				h.store.Release(account)
+				return
+			}
+			h.store.ClearModelCooldown(account, attemptEffectiveModel)
+			h.store.ReportRequestSuccess(account, time.Duration(durationMs)*time.Millisecond)
+
+			promptTokens := int(gjson.GetBytes(respBody, "usage.input_tokens").Int())
+			completionTokens := int(gjson.GetBytes(respBody, "usage.output_tokens").Int())
+			totalTokens := int(gjson.GetBytes(respBody, "usage.total_tokens").Int())
+			reasoningTokens := int(gjson.GetBytes(respBody, "usage.output_tokens_details.reasoning_tokens").Int())
+			cachedTokens := int(gjson.GetBytes(respBody, "usage.input_tokens_details.cached_tokens").Int())
+
+			actualServiceTier := gjson.GetBytes(respBody, "service_tier").String()
+			usageTiers := resolveRelayUsageTiers(actualServiceTier, serviceTier, relayTier)
+
+			c.Set("x-account-email", baseURL)
+			c.Set("x-account-proxy", proxyURL)
+			c.Set("x-model", logModel)
+			c.Set("x-reasoning-effort", reasoningEffort)
+			c.Set("x-service-tier", usageTiers.ServiceTier)
+
+			compactRelayObserver := &upstreamResponseModelObserver{}
+			observeUpstreamResponseModelBody(compactRelayObserver, respBody)
+			compactRelayLogInput := &database.UsageLogInput{
+				AccountID:            account.ID(),
+				Endpoint:             "/v1/responses/compact",
+				Model:                logModel,
+				EffectiveModel:       attemptLogEffectiveModel,
+				StatusCode:           http.StatusOK,
+				DurationMs:           durationMs,
+				PromptTokens:         promptTokens,
+				CompletionTokens:     completionTokens,
+				TotalTokens:          totalTokens,
+				InputTokens:          promptTokens,
+				OutputTokens:         completionTokens,
+				ReasoningTokens:      reasoningTokens,
+				CachedTokens:         cachedTokens,
+				ReasoningEffort:      reasoningEffort,
+				InboundEndpoint:      "/v1/responses/compact",
+				UpstreamEndpoint:     upstreamEndpoint,
+				ServiceTier:          usageTiers.ServiceTier,
+				RequestedServiceTier: usageTiers.RequestedServiceTier,
+				ActualServiceTier:    usageTiers.ActualServiceTier,
+				BillingServiceTier:   usageTiers.BillingServiceTier,
+			}
+			applyUpstreamResponseModelObservation(compactRelayLogInput, compactRelayObserver, upstreamSentModelForAudit(attemptEffectiveModel, logModel), account.ID())
+			h.logUsageForRequest(c, compactRelayLogInput)
+
+			h.store.ReleaseForSessionWithGuard(account, affinityKey, affinityGuard)
+			contentType := resp.Header.Get("Content-Type")
+			if contentType == "" {
+				contentType = "application/json"
+			}
+			c.Data(http.StatusOK, contentType, respBody)
+			h.recordCompactionProvenanceFromPayload(context.Background(), account, respBody)
+			return
+		}
 
 		// compact（会话压缩续写）刻意保留确定性 IsolateCodexSessionID、不走 resolveUpstreamSessionID
 		// 的默认隔离：压缩本身是对同一会话的延续，需要稳定的 prompt_cache_key 维持缓存连续性。
@@ -5209,7 +7436,43 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 }
 
 // ChatCompletions 处理 OpenAI Chat Completions 请求，并在流式响应中发送协议保活。
+func (h *Handler) chatCompletionsAllowed(c *gin.Context) (bool, string) {
+	if row := apiKeyRowFromContext(c); row != nil {
+		switch row.Limits.ResolveChatCompletionsPolicy() {
+		case database.ChatCompletionsPolicyAllow:
+			return true, ""
+		case database.ChatCompletionsPolicyBlock:
+			return false, "/v1/chat/completions is disabled for this API key; please use /v1/responses instead"
+		}
+	}
+	if CurrentRuntimeSettings().DisableChatCompletions {
+		return false, "/v1/chat/completions is disabled; please use /v1/responses instead"
+	}
+	return true, ""
+}
+
+func (h *Handler) requireChatCompletionsAllowed(c *gin.Context) {
+	if allowed, msg := h.chatCompletionsAllowed(c); !allowed {
+		api.SendErrorWithStatus(c, api.NewAPIError(
+			api.ErrCodeInsufficientScope,
+			msg,
+			api.ErrorTypePermission,
+		), http.StatusForbidden)
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
 func (h *Handler) ChatCompletions(c *gin.Context) {
+	if allowed, msg := h.chatCompletionsAllowed(c); !allowed {
+		api.SendErrorWithStatus(c, api.NewAPIError(
+			api.ErrCodeInsufficientScope,
+			msg,
+			api.ErrorTypePermission,
+		), http.StatusForbidden)
+		return
+	}
 	// 1. 读取请求体
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {
@@ -5237,9 +7500,38 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	}
 	h.capturePromptRequestIngress(c, rawBody)
 
-	supportedModels := h.supportedModelIDs(c.Request.Context())
+	// Use the same registry snapshot for validation, tier conflicts and dispatch.
+	catalog, _ := ListModelCatalog(c.Request.Context(), h.db)
+	registryIDs := catalog.supportedIDs()
+	supportedModels := h.supportedModelIDsWithAccounts(registryIDs)
 	rememberDaybreakRequest(c, rawBody)
 	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+	// Resolve Interactions levels before checking key permissions. Otherwise
+	// an allowed bare model and a denied high tier could reach the same wire.
+	if h.shouldFoldGoogleInteractionsChat(c, mappedModel) {
+		var foldErr *api.APIError
+		rawBody, mappedModel, foldErr = antigravityFoldLogicalModelWithEffort(rawBody, mappedModel, extractReasoningEffort(rawBody))
+		if foldErr != nil {
+			api.SendError(c, foldErr)
+			return
+		}
+	}
+	tierCandidate := mappedModel
+	if requestUpstreamChannel(c) == database.UpstreamChannelAntigravity {
+		tierCandidate = requestModel
+	}
+	dynamic, dynamicErr := h.resolveAntigravityDynamicTier(c, tierCandidate, extractReasoningEffort(rawBody), &catalog)
+	if dynamicErr == nil && dynamic.base == "" && tierCandidate != mappedModel {
+		dynamic, dynamicErr = h.resolveAntigravityDynamicTier(c, mappedModel, extractReasoningEffort(rawBody), &catalog)
+	}
+	if dynamicErr != nil {
+		api.SendError(c, dynamicErr)
+		return
+	}
+	if dynamic.base != "" {
+		mappedModel = dynamic.id()
+		rawBody, _ = sjson.SetBytes(rawBody, "model", mappedModel)
+	}
 
 	// Validate request
 	validator := api.NewValidator(rawBody)
@@ -5254,7 +7546,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// 检查请求体大小
 	if len(rawBody) > security.MaxRequestBodySize {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-			"error": gin.H{"message": "请求体过大", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "请求体过大"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -5281,7 +7573,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// 验证 model 参数
 	if err := security.ValidateModelName(model); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": gin.H{"message": "model 参数无效", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "model 参数无效"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -5323,11 +7615,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// /v1/chat/completions 由 Codex 账号服务：翻译后的请求体本身就是 Responses 形态（issue #181）。
 	// A pinned request keeps only capability checks; cooldowns and pool
 	// routing belong to the external scheduler.
-	rateLimitGate := modelRateLimitGateFor(pin)
-	accountFilter := accountFilterForResponsesModelWithGate(logModel, effectiveModel, modelIDInList(effectiveModel, SupportedModelIDs(c.Request.Context(), h.db)), rateLimitGate)
-	if pin == nil {
-		accountFilter = h.withRequestModelCooldownFilter(c, c.Request.Context(), effectiveModel, accountFilter)
-	}
+	rateLimitGate := h.requestModelRateLimitGate(c, effectiveModel, pin)
+	accountFilter := accountFilterForResponsesModelWithGate(logModel, effectiveModel, modelIDInList(effectiveModel, registryIDs), rateLimitGate)
+	accountFilter = googleInteractionsChatTierFilter(c, effectiveModel, codexBody, accountFilter)
+	accountFilter = h.applyUpstreamChannelFilterWithGate(c, effectiveModel, accountFilter, rateLimitGate)
+	accountFilter = excludeClaudeAccountsFilter(accountFilter)
 	if pin != nil {
 		accountFilter = daybreakAccountFilter(c, accountFilter)
 	} else {
@@ -5357,6 +7649,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	var lastBody []byte
 	retryExclusions := newRetryAccountExclusions()
 	var wsHTTPFallback websocketHTTPFallbackState
+	antigravityRefreshRetried := map[int64]bool{}
+	antigravityBareRefusals := newAntigravityBareRefusalTracker()
 
 	// 上游 ctx 生命周期：每次 attempt 开始前用新的 drainable ctx 替换，
 	// defer 兜底确保函数退出时上游被释放。
@@ -5413,20 +7707,20 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				if isStream && writeCommittedChatRetryError(c, concurrencySaturatedMessageZH) {
 					return
 				}
-				c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 				return
 			}
 			if msg, ok := h.unsupportedModelPoolMessage(apiKeyID, retryExclusions.ForSelection(), effectiveModel, dispatchPolicy); ok {
 				if isStream && writeCommittedChatRetryError(c, msg) {
 					return
 				}
-				c.JSON(http.StatusBadRequest, unsupportedModelPoolError(msg))
+				c.JSON(http.StatusBadRequest, clientErrorH(c, unsupportedModelPoolError(msg)))
 				return
 			}
 			if isStream && writeCommittedChatRetryError(c, noAvailableAccountMessage(effectiveModel)) {
 				return
 			}
-			c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(effectiveModel))
+			c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError(effectiveModel)))
 			return
 		}
 		if attempt > 0 {
@@ -5463,6 +7757,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		upstreamEndpoint := "/v1/responses"
+		if isRelayAccount {
+			upstreamEndpoint = relayUpstreamEndpointForProtocol(account, GrokProtocolChatCompletions, attemptEffectiveModel)
+		}
+		if account.IsAntigravityAPI() {
+			upstreamEndpoint = antigravityGenerationEndpoint(account, true)
+		}
 
 		// 提取 API Key 用于设备指纹稳定化
 		apiKey := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
@@ -5481,6 +7781,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 
 		// 身份按 attempt 附加实际选中账号维度：account_* 门随重试换号重新匹配（issue #410）。
 		attemptIdentity := ruleIdentity.WithSelectedAccount(account, h.store)
+		var relayTier string
 		// service_tier 记账按 payload 规则改写后的值归因（覆写 service_tier 的规则才生效）。
 		// 按尝试重算：不同尝试的生效模型/账号可能不同，规则按模型或账号门匹配则结果随之变化。
 		serviceTier = EffectiveRequestedServiceTier(codexBody, attemptEffectiveModel, downstreamHeaders, attemptIdentity)
@@ -5498,13 +7799,66 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
 		lastUpstreamCancel = upstreamCancel
-		ttftGuard := newFirstTokenTimeoutGuard(currentFirstTokenTimeout(), upstreamCancel)
+		// 非流式且要下发 Antigravity 思考时上游改取非流式(见下),首个 token 要等整段
+		// 生成完才到,首字超时守卫不适用。
+		bufferAntigravity := account.IsAntigravityAPI() && AntigravityBuffersUpstream(account, isStream, codexBody)
+		var ttftGuard *firstTokenTimeoutGuard
+		if !bufferAntigravity {
+			ttftGuard = newFirstTokenTimeoutGuard(currentFirstTokenTimeout(), upstreamCancel)
+			upstreamCtx = withFirstTokenTimeoutGuard(upstreamCtx, ttftGuard)
+		}
 		var resp *http.Response
 		var reqErr error
-		// WebSocket 上游下剥离自动注入的图片工具，防止模型自主生图卡死 WS 流（issue #220）。
-		upstreamBody := codexBody
-		if useWebsocket {
-			upstreamBody = stripResponsesImageGenerationTool(codexBody)
+		if account.IsAntigravityAPI() {
+			// Chat 入站已在上面翻译成 Responses 形态，正是 Antigravity 适配器的入参；
+			// 回程走下面的 Responses→Chat 翻译（issue #595）。该翻译只吃 SSE——
+			// TranslateRequest 恒置 stream:true，非流式客户端也是在网关侧聚合的，
+			// 所以上游默认取流，不跟随下游 stream 标志。例外是非流式客户端要思考内容:
+			// 上游流式几乎不下发 thought 摘要,改取非流式再回放成 SSE（issue #752）。
+			toolCtx := withAntigravityToolSession(upstreamCtx, apiKeyID, sessionIdentity)
+			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
+				if bufferAntigravity {
+					return ExecuteAntigravityResponsesRequestBuffered(toolCtx, account, attemptEffectiveModel, codexBody, proxyURL)
+				}
+				upstreamBody := codexBody
+				if account.AntigravityAuthKind() == auth.AntigravityAuthKindAPIKey {
+					var err error
+					upstreamBody, err = googleInteractionsControls(codexBody, rawBody, GrokProtocolChatCompletions)
+					if err != nil {
+						return nil, err
+					}
+				}
+				return ExecuteAntigravityResponsesRequest(toolCtx, account, attemptEffectiveModel, upstreamBody, true, proxyURL)
+			})
+		} else if isRelayAccount {
+			upstreamBody := codexBody
+			if mappedBody, mappedModel, ok := h.applyAccountModelMappingToBodyForModels(upstreamBody, account, logModel, effectiveModel); ok {
+				upstreamBody = mappedBody
+				if account.IsOpenAIResponsesAPI() {
+					upstreamBody = mappedOpenAIEffort(upstreamBody, rawBody, mappedModel, GrokProtocolChatCompletions)
+				}
+				attemptEffectiveModel = mappedModel
+				attemptLogEffectiveModel = usageEffectiveModelForMapping(logModel, attemptEffectiveModel, true)
+			}
+			upstreamBody = withRelayPromptCacheKey(upstreamBody, account, sessionIdentity.explicitUpstreamID, upstreamSessionID)
+			if account.IsOpenAIResponsesAPI() {
+				serviceTier = extractServiceTier(rawBody)
+				relayTier = relayBillingTier(account, upstreamBody)
+			}
+			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
+				return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolChatCompletions, rawBody, upstreamBody, proxyURL, downstreamHeaders)
+			})
+		} else {
+			// WebSocket 上游下剥离自动注入的图片工具，防止模型自主生图卡死 WS 流（issue #220）。
+			upstreamBody := codexBody
+			if useWebsocket {
+				upstreamBody = stripResponsesImageGenerationTool(codexBody)
+			}
+			upstreamCtx = WithCodexTurnStateAffinityKey(upstreamCtx, affinityKey)
+			guardCodexTurnStateEcho(affinityKey, account, downstreamHeaders)
+			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
+				return ExecuteRequest(upstreamCtx, account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
+			})
 		}
 		upstreamCtx = WithCodexTurnStateAffinityKey(upstreamCtx, affinityKey)
 		guardCodexTurnStateEcho(affinityKey, account, downstreamHeaders)
@@ -5523,7 +7877,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			timedOut := ttftGuard.TimedOut()
 			ttftGuard.Stop()
 			if timedOut {
-				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
+				reqErr = firstTokenTimeoutError(ttftGuard.duration())
 			}
 			kind := classifyTransportFailure(reqErr)
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
@@ -5608,7 +7962,26 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				h.store.Release(account)
 				return
 			}
-			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" {
+			// Antigravity 的 401 是过期 access token，刷新后同号重试一次即可恢复；
+			// 不刷新会把可用账号当成鉴权失败换掉（与 /v1/responses 一致）。
+			if h.kiroRefreshAfterUnauthorized(c.Request.Context(), account, resp.StatusCode, antigravityRefreshRetried) {
+				h.store.Release(account)
+				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				continue
+			}
+			if resp.StatusCode == http.StatusUnauthorized && account.IsAntigravityAPI() && account.AntigravityAuthKind() == auth.AntigravityAuthKindOAuth && !antigravityRefreshRetried[account.ID()] {
+				antigravityRefreshRetried[account.ID()] = true
+				if refreshErr := h.store.RefreshAntigravityAccount(c.Request.Context(), account); refreshErr == nil {
+					h.store.Release(account)
+					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					log.Printf("Antigravity OAuth token refreshed after upstream 401 (account=%d, endpoint=/v1/chat/completions)", account.ID())
+					continue
+				} else {
+					log.Printf("Antigravity OAuth refresh failed after upstream 401 (account=%d, endpoint=/v1/chat/completions): %v", account.ID(), refreshErr)
+				}
+			}
+			antigravityRequestRefused := antigravityBareRefusals.Observe(account, resp.StatusCode, errBody, resp)
+			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !antigravityRequestRefused && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
 			SyncCodexUsageState(h.store, account, resp)
@@ -5622,8 +7995,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				Transport: upstreamPromptPolicyTransport(isStream, useWebsocket), StatusCode: resp.StatusCode,
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
-			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
-			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+			var decision codex429Decision
+			if !antigravityRequestRefused {
+				decision = h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+			}
+			logAntigravityRateLimitDiagnostics("/v1/chat/completions", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
+			shouldRetry := !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:              account.ID(),
@@ -5659,6 +8036,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				continue
 			}
 
+			if antigravityRequestRefused {
+				errBody = antigravityRefusedRequestFinalBody("/v1/chat/completions", account, antigravityBareRefusals)
+			}
 			if isStream && writeCommittedChatRetryError(c, usageLogErrorMessage(resp.StatusCode, errBody)) {
 				return
 			}
@@ -5765,6 +8145,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 				ttftGuard.MarkProgress(eventType)
 				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
 				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
@@ -5927,7 +8310,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				outputCollector.Add(data)
 				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
 				ttftGuard.MarkProgress(eventType)
-				if !ttftRecorded && isLooseFirstTokenResult(parsed) {
+				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
+				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
 				}
@@ -5949,9 +8336,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					}
 					finishReasonOverride = responsesIncompleteFinishReason(eventType,
 						parsed.Get("response.incomplete_details.reason").String())
-					// Finished calls must carry valid JSON. On a length stop the unfinished
-					// arguments are kept so the client can recognize the truncation via
-					// finish_reason=length.
+					// 已完成的调用必须含有效 JSON。长度截断时保留未写完的参数，
+					// 让客户端结合 finish_reason=length 识别这次截断。
 					var toolErr error
 					toolCalls, toolErr = ExtractToolCallsFromOutputValidated(restoreMissingResponseOutputsInEvent(data, outputCollector.Items()))
 					if toolErr != nil {
@@ -5988,7 +8374,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			abortedForHTTPError = true
 		}
 		if ttftGuard.TimedOut() && !ttftRecorded && !gotTerminal {
-			outcome = firstTokenTimeoutOutcome(currentFirstTokenTimeout())
+			outcome = firstTokenTimeoutOutcome(ttftGuard.duration())
 		}
 		ttftGuard.Stop()
 		if outcome.verifyAccountAuth {
@@ -6103,7 +8489,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(http.StatusBadGateway, gin.H{
 					"error": gin.H{
-						"message": outcome.failureMessage,
+						"message": clientMessage(c, outcome.failureMessage),
 						"type":    outputguard.TriggeredCode,
 						"code":    outputguard.TriggeredCode,
 					},
@@ -6118,7 +8504,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			if !writeCommittedChatRetryError(c, outcome.failureMessage) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(logStatusCode, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
 				})
 			}
 		} else if isStream && !downstreamWrote && logStatusCode == logStatusUpstreamStreamBreak &&
@@ -6129,7 +8515,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			if !writeCommittedChatRetryError(c, outcome.failureMessage) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
 				})
 			}
 		} else if !isStream {
@@ -6137,18 +8523,18 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				// The deadline owns the terminal response.
 			} else if len(terminalFailurePayload) > 0 {
 				c.JSON(logStatusCode, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
 				})
 			} else if compactResult != nil {
 				c.Data(http.StatusOK, "application/json", compactResult)
 			} else {
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error": gin.H{"message": "未收到完整的上游响应", "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, "未收到完整的上游响应"), "type": "upstream_error"},
 				})
 			}
 		}
 
-		usageTiers := resolveUsageServiceTiers(actualServiceTier, serviceTier)
+		usageTiers := resolveRelayUsageTiers(actualServiceTier, serviceTier, relayTier)
 		c.Set("x-service-tier", usageTiers.ServiceTier)
 
 		logInput := &database.UsageLogInput{
@@ -6738,6 +9124,27 @@ func (h *Handler) applyCooldown(account *auth.Account, statusCode int, body []by
 }
 
 func (h *Handler) applyCooldownForModel(account *auth.Account, statusCode int, body []byte, resp *http.Response, model string) codex429Decision {
+	// Grok 上游的错误语义与 Codex 不同（免费额度耗尽/超支限制/Retry-After），单独映射。
+	if account.IsGrokAPI() {
+		return h.applyGrokCooldownForModel(account, statusCode, body, resp, model)
+	}
+	if account.IsKiro() {
+		return applyKiroCooldown(h.store, account, statusCode, body, model)
+	}
+	if account.IsOpenCode() {
+		return applyOpenCodeCooldown(h.store, account, statusCode, body, resp, model)
+	}
+	// Antigravity 401 is recovered by RefreshAntigravityAccount. Do not apply
+	// Codex subscription/payment semantics. 429/503 carry Google's structured
+	// quota status instead, which sizes the per-(account, model) cooldown from
+	// the upstream retry hint and keeps a shared capacity shortage from being
+	// charged to this credential.
+	if account.IsAntigravityAPI() {
+		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
+			return applyAntigravityCooldown(h.store, account, statusCode, body, resp, model)
+		}
+		return codex429Decision{}
+	}
 	if IsUsageLimitReachedError(body) {
 		decision := Apply429Cooldown(h.store, account, body, resp, model)
 		log.Printf("账号 %d 触发用量上限 (status=%d, plan=%s, reason=%s)，冷却到 %s", account.ID(), statusCode, account.GetPlanType(), decision.Reason, decision.ResetAt.Format(time.RFC3339))
@@ -7265,7 +9672,7 @@ func (h *Handler) sendUpstreamError(c *gin.Context, statusCode int, body []byte)
 	if isExplicitUpstreamCyberPolicy(body) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": gin.H{
-				"message": upstreamCyberPolicyResponseMessage(c),
+				"message": clientMessage(c, upstreamCyberPolicyResponseMessage(c)),
 				"type":    "upstream_error",
 				"code":    newAPIUpstreamCyberPolicyReasonCode,
 			},
@@ -7278,7 +9685,7 @@ func (h *Handler) sendUpstreamError(c *gin.Context, statusCode int, body []byte)
 	}
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
-			"message": message,
+			"message": clientMessage(c, message),
 			"type":    "upstream_error",
 			"code":    fmt.Sprintf("upstream_%d", statusCode),
 		},
@@ -7318,11 +9725,11 @@ func (h *Handler) sendFinalUpstreamError(c *gin.Context, statusCode int, body []
 
 		message := "账号池额度已耗尽，请稍后重试"
 		if details.message != "" {
-			message = fmt.Sprintf("%s：%s", message, details.message)
+			message = fmt.Sprintf("账号池额度已耗尽，请稍后重试：%s", details.message)
 		}
 
 		errInfo := gin.H{
-			"message": message,
+			"message": clientMessage(c, message),
 			"type":    "server_error",
 			"code":    "account_pool_usage_limit_reached",
 		}
@@ -7345,7 +9752,7 @@ func (h *Handler) sendFinalUpstreamError(c *gin.Context, statusCode int, body []
 	if statusCode == http.StatusUnauthorized && !isMissingScopeUnauthorized(body) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"error": gin.H{
-				"message": "账号池暂无可用账号（上游账号鉴权失效），请稍后重试",
+				"message": clientMessage(c, "账号池暂无可用账号（上游账号鉴权失效），请稍后重试"),
 				"type":    "server_error",
 				"code":    "account_pool_unauthorized",
 			},
@@ -7363,7 +9770,7 @@ func (h *Handler) sendFinalUpstreamError(c *gin.Context, statusCode int, body []
 		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"error": gin.H{
-				"message": deactivatedPoolErrorMessage(strings.TrimSpace(string(body))),
+				"message": clientMessage(c, deactivatedPoolErrorMessage(strings.TrimSpace(string(body)))),
 				"type":    "server_error",
 				"code":    "account_pool_deactivated",
 			},
@@ -7377,7 +9784,7 @@ func (h *Handler) sendFinalUpstreamError(c *gin.Context, statusCode int, body []
 	if statusCode == http.StatusForbidden {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"error": gin.H{
-				"message": "账号池暂无可用账号（上游账号被拒绝访问：额度/套餐或工作区受限），请稍后重试",
+				"message": clientMessage(c, "账号池暂无可用账号（上游账号被拒绝访问：额度/套餐或工作区受限），请稍后重试"),
 				"type":    "server_error",
 				"code":    "account_pool_forbidden",
 			},
@@ -7422,10 +9829,11 @@ func (h *Handler) ListModels(c *gin.Context) {
 	// middleware (including older embedders); a real key always gets an
 	// isolated, read-only account snapshot.
 	if row := h.modelDiscoveryKey(c); row != nil {
-		api.SendList(c, "list", h.scopedModels(ctx, row))
+		api.SendList(c, "list", h.scopedModelChoices(c, ctx, row))
 		return
 	}
-	modelIDs := h.supportedModelIDs(ctx)
+	catalog, _ := ListModelCatalog(ctx, h.db)
+	modelIDs := h.supportedModelIDsWithAccounts(catalog.Models)
 	models := make([]api.Model, 0, len(modelIDs))
 	for _, id := range modelIDs {
 		models = append(models, api.Model{
@@ -7439,7 +9847,10 @@ func (h *Handler) ListModels(c *gin.Context) {
 }
 
 func (h *Handler) supportedModelIDs(ctx context.Context) []string {
-	models := SupportedModelIDs(ctx, h.db)
+	return h.supportedModelIDsWithAccounts(SupportedModelIDs(ctx, h.db))
+}
+
+func (h *Handler) supportedModelIDsWithAccounts(models []string) []string {
 	if h != nil && h.store != nil {
 		models = append(models, DaybreakModelIDs(h.store.Accounts(), models)...)
 	}
@@ -7448,7 +9859,63 @@ func (h *Handler) supportedModelIDs(ctx context.Context) []string {
 		seen[strings.ToLower(strings.TrimSpace(model))] = struct{}{}
 	}
 	if h != nil && h.store != nil {
-		// 全局模型映射的 from 键也要出现在 /v1/models，否则下游客户端拉不到可用的映射模型名。
+		for _, account := range h.store.Accounts() {
+			declared := account.OpenAIResponsesModels()
+			if account.IsAntigravityAPI() {
+				if !account.AntigravityDispatchEnabled() {
+					continue
+				}
+				declared = antigravityPublicModelsForAccount(account)
+			}
+			// Claude Code OAuth 账号:账号维度暴露 claude 模型,使其进入 /v1/models
+			// 且被 resolveAnthropicModel 视为已知模型(保持原生路由,不降级为 Codex)。
+			if account.IsClaudeOAuth() {
+				declared = DefaultClaudeModelIDsForAccount(account)
+			}
+			if account.IsKiro() {
+				declared = KiroAccountModelIDs(account)
+			}
+			if account.IsOpenCode() {
+				declared = OpenCodeAccountModelIDs(account)
+			}
+			// 未声明 models 白名单的 Grok 账号：补默认 Grok 模型集，让 grok-4.5 等
+			// 出现在 /v1/models（否则下游客户端拉不到可用的 Grok 模型名）。
+			if len(declared) == 0 && account.IsGrokAPI() {
+				declared = DefaultGrokModelIDsForAccount(account)
+			}
+			// Grok 账号额外补媒体模型集(生图/生视频走独立准入,不受文本白名单约束)。
+			if account.IsGrokAPI() {
+				declared = append(append([]string{}, declared...), grokMediaModelsForAccount(account)...)
+			}
+			for _, model := range declared {
+				key := strings.ToLower(strings.TrimSpace(model))
+				if key == "" {
+					continue
+				}
+				if _, exists := seen[key]; exists {
+					continue
+				}
+				seen[key] = struct{}{}
+				models = append(models, model)
+			}
+			aliases := accountModelMappingAliases(account)
+			if account.IsAntigravityAPI() || account.IsClaudeOAuth() {
+				aliases = nil
+			}
+			for _, alias := range aliases {
+				key := strings.ToLower(strings.TrimSpace(alias))
+				if key == "" {
+					continue
+				}
+				if _, exists := seen[key]; exists {
+					continue
+				}
+				seen[key] = struct{}{}
+				models = append(models, alias)
+			}
+		}
+		// 全局模型映射的 from 键（Claude 模型映射：claude-* → gpt-*，用于 /v1/messages）
+		// 也要出现在 /v1/models，否则下游客户端拉不到可用的 Claude 模型名。
 		// 仅列非通配的显式映射键；通配规则（含 *）不作为具体模型暴露。
 		for _, rule := range parseModelMappingRules(h.store.GetModelMapping()) {
 			if rule.Wildcard {

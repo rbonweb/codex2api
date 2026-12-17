@@ -749,7 +749,7 @@ func TestApplyWhamUsage_SkipsCooldownForExpiredResetAt100Percent(t *testing.T) {
 	account := &auth.Account{DBID: 1, AccessToken: "at", PlanType: "plus"}
 
 	now := time.Now()
-	// 100% but the reset time has passed: the snapshot belongs to the previous renewed window and must not re-arm the 5h cooldown.
+	// 100% 但 reset 时刻已过期：快照属于上一个已翻新的窗口，不得重新武装 5h 冷却。
 	usage := &WhamUsage{PlanType: "plus"}
 	usage.RateLimit.PrimaryWindow = &WhamUsageWindow{UsedPercent: 100, LimitWindowSeconds: 18000, ResetAt: now.Add(-time.Minute).Unix()}
 

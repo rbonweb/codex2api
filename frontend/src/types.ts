@@ -1,6 +1,341 @@
 export type ToastType = 'success' | 'error' | 'warning' | 'info'
 export type ISODateString = string
-export type UpstreamChannel = 'codex'
+export type UpstreamChannel = 'codex' | 'grok' | 'antigravity' | 'claude' | 'kiro' | 'opencode'
+
+export type ChannelMonitorStatus = 'unknown' | 'operational' | 'degraded' | 'failed'
+export type ChannelMonitorBillingStatus = 'unknown' | 'ok' | 'unsupported' | 'failed'
+
+export interface ChannelMonitorConfig {
+  account_id: number
+  enabled: boolean
+  interval_minutes: number
+  model: string
+  available_models: string[]
+  last_checked_at?: ISODateString
+  next_check_at?: ISODateString
+}
+
+export interface ChannelMonitorBillingData {
+  object?: string
+  schema_version?: number
+  billing_scope?: string
+  group_rate_multiplier?: number
+  user_rate_multiplier?: number
+  resolved_rate_multiplier?: number
+  peak_rate_enabled?: boolean
+  peak_start?: string
+  peak_end?: string
+  peak_rate_multiplier?: number
+  applied_peak_multiplier?: number
+  effective_rate_multiplier?: number
+  timezone?: string
+  observed_at?: ISODateString
+}
+
+export interface ChannelMonitorBillingSnapshot {
+  status: ChannelMonitorBillingStatus
+  data?: ChannelMonitorBillingData
+  message?: string
+  http_status?: number
+  checked_at?: ISODateString
+  success_at?: ISODateString
+  next_check_at?: ISODateString
+  failure_count?: number
+}
+
+export interface ChannelMonitorCheck {
+  status: ChannelMonitorStatus
+  http_status?: number
+  latency_ms: number
+  first_token_ms: number
+  checked_at: ISODateString
+}
+
+export interface ChannelMonitorCard {
+  account_id: number
+  name: string
+  base_url: string
+  model: string
+  interval_minutes: number
+  status: ChannelMonitorStatus
+  http_status?: number
+  latency_ms: number
+  first_token_ms: number
+  message?: string
+  last_checked_at?: ISODateString
+  next_check_at?: ISODateString
+  availability_7d?: number
+  checks_7d: number
+  billing: ChannelMonitorBillingSnapshot
+  recent_checks: ChannelMonitorCheck[]
+}
+
+export interface ChannelMonitorListResponse {
+  items: ChannelMonitorCard[]
+  generated_at: ISODateString
+}
+
+export interface ChannelMonitorBillingRateItem {
+  account_id: number
+  billing: ChannelMonitorBillingSnapshot
+}
+
+export interface ChannelMonitorBillingRatesResponse {
+  items: ChannelMonitorBillingRateItem[]
+  generated_at: ISODateString
+}
+
+export interface UpdateChannelMonitorConfigRequest {
+  enabled: boolean
+  interval_minutes: number
+  model: string
+}
+
+// 管理台可见渠道设置（GET/PUT /settings/visible-channels）
+export interface ChannelTestSettings {
+  test_model: string
+  test_content: string
+  // 0 = 沿用全局 test_concurrency
+  test_concurrency: number
+}
+
+export interface ChannelTestSettingsResponse {
+  antigravity: ChannelTestSettings
+  claude: ChannelTestSettings
+  kiro: ChannelTestSettings
+  opencode: ChannelTestSettings
+  default_test_content: string
+  default_test_concurrency: number
+  model_choices?: Partial<Record<'antigravity' | 'claude' | 'kiro' | 'opencode', string[]>>
+}
+
+export type OpenCodeMode = 'go' | 'zen'
+export type OpenCodeModelPreviewRequest =
+  | { account_id: number }
+  | { api_key: string; mode: OpenCodeMode; base_url?: string; proxy_url?: string; custom_headers?: Record<string, string> }
+export type OpenCodeNativeProtocol = 'chat_completions' | 'anthropic' | 'responses'
+
+export interface OpenCodeProtocolRule {
+  pattern: string
+  protocol: OpenCodeNativeProtocol
+  protocols?: OpenCodeNativeProtocol[]
+}
+
+export interface OpenCodeUsageWindow {
+  status?: string
+  percent: number
+  resets_at?: string
+}
+
+export interface OpenCodeUsageSnapshot {
+  status: 'ok' | 'unauthorized' | 'failed' | string
+  rolling?: OpenCodeUsageWindow
+  weekly?: OpenCodeUsageWindow
+  monthly?: OpenCodeUsageWindow
+  fetched_at?: string
+  last_attempt_at?: string
+  http_status?: number
+  last_error?: string
+}
+
+export interface OpenCodeImportResponse {
+  total: number
+  imported: number
+  duplicates: number
+  failed: number
+  results: Array<{
+    index: number
+    id?: number
+    name?: string
+    mode?: string
+    status: 'imported' | 'duplicate' | 'failed'
+    error?: string
+    warnings?: string[]
+  }>
+}
+
+export interface KiroSettings {
+  api_domain: 'amazonaws' | 'kiro'
+  cache_simulation: boolean
+}
+
+/** Kiro 额度快照：基础额度 + 免费试用 + 赠送额度。 */
+export interface KiroUsageSnapshot {
+  subscription_title?: string
+  subscription_type?: string
+  used: number
+  limit: number
+  base_used: number
+  base_limit: number
+  bonus_used: number
+  bonus_limit: number
+  trial_used: number
+  trial_limit: number
+  next_reset_at?: string
+  credits_expire_at?: string
+  overage_status?: string
+  fetched_at: string
+}
+
+export interface KiroImportResponse {
+  imported: number
+  failed: number
+  results: Array<{ index: number; id?: number; email?: string; warnings?: string[]; error?: string }>
+}
+
+export interface KiroDeviceLoginStart {
+  session: string
+  user_code: string
+  verification_uri_complete: string
+  interval: number
+  expires_at: string
+}
+
+export interface AntigravityRedirectChoice {
+  model: string
+  default_level: string
+  tiers: string[]
+}
+
+export interface AntigravitySettingsResponse {
+  model_redirects: Record<string, string>
+  redirect_overrides_effort: boolean
+  expose_thoughts: boolean
+  /** 配额自动刷新开关（GET 返回后端生效值；PUT 缺失 = 保留现值，null = 重置默认）。 */
+  quota_refresh_enabled?: boolean
+  /** 配额刷新间隔（分钟），允许范围 3–60。 */
+  quota_refresh_interval_minutes?: number
+  /** 配额硬门禁开关：开启后配额耗尽账号直接 429，不进入排队。 */
+  quota_gate_enabled?: boolean
+  /** 临期优先调度开关：周配额临近重置且仍有存量的账号优先承接新会话（仅 round_robin）。 */
+  expiry_priority_enabled?: boolean
+  /** 临期时间窗（小时），允许范围 1–168。 */
+  expiry_priority_horizon_hours?: number
+  /** 渠道配置 CAS 版本号（只读，后端下发）。 */
+  config_revision?: number
+  choices: AntigravityRedirectChoice[]
+}
+
+/** POST /accounts/antigravity/quota/clear 的逐项结果（运维止血）。 */
+export interface AntigravityQuotaClearItem {
+  id: number
+  ok: boolean
+  quota_epoch: number
+  error?: string
+}
+
+export interface AntigravityQuotaClearResponse {
+  cleared: number
+  failed: number
+  items: AntigravityQuotaClearItem[]
+}
+
+export interface VisibleChannelsSettings {
+  channels: UpstreamChannel[]
+  all: UpstreamChannel[]
+  fallback: UpstreamChannel
+}
+
+/** Claude 凭据形态:oauth=可刷新 OAuth;setup_token=长效 Setup Token(仅推理,1 年,无 RT)。 */
+export type ClaudeAuthKind = 'oauth' | 'setup_token' | 'api_key'
+
+/** Claude Code OAuth：第一步返回授权 URL 与 state。 */
+export interface ClaudeAuthURLResponse {
+  auth_url: string
+  state: string
+  mode?: ClaudeAuthKind
+  redirect_uri?: string
+}
+
+/** Claude sessionKey(cookie)一键换号请求。 */
+export interface ClaudeSessionKeyExchangeRequest {
+  session_key: string
+  mode?: ClaudeAuthKind
+  name?: string
+  proxy_url?: string
+  use_proxy_pool?: boolean
+  timezone?: string
+}
+
+/** Claude Setup Token 批量粘贴导入请求。 */
+export interface ClaudeSetupTokenImportRequest {
+  text?: string
+  tokens?: string[]
+  name?: string
+  proxy_url?: string
+  use_proxy_pool?: boolean
+  timezone?: string
+  group_refs?: Array<{ name: string; channel: 'claude' }>
+}
+
+/** Claude Code OAuth：第二步用 state+code 换取 token 并入库。 */
+export interface ClaudeExchangeCodeRequest {
+  state: string
+  code: string
+  name?: string
+  proxy_url?: string
+  use_proxy_pool?: boolean
+  timezone?: string
+}
+
+/** Claude Code：直接导入 cmd/claude_login 产出的 token JSON。 */
+export interface ClaudeImportTokenRequest {
+  access_token?: string
+  api_key?: string
+  auth_kind?: ClaudeAuthKind
+  base_url?: string
+  /** OAuth 凭据必填;Setup Token(auth_kind=setup_token)没有 RT。 */
+  refresh_token?: string
+  email?: string
+  account_id?: string
+  expires_at?: string
+  name?: string
+  proxy_url?: string
+  use_proxy_pool?: boolean
+  timezone?: string
+  /** API Key 账号:账号级自定义出站请求头,最后套用;网关保留头(鉴权/Content-Type/Accept 等)会被拒绝。 */
+  custom_headers?: Record<string, string> | null
+  /** API Key 账号:可选的 Claude Code 客户端身份仿真;空=透传(默认)。OAuth 账号沿用指纹替换语义。 */
+  claude_fingerprint_mode?: 'preserve' | 'force' | ''
+}
+
+/** Versioned, provider-scoped Claude OAuth export. Secret-bearing fields are
+ * only returned by the administrator-only Claude export endpoint. */
+export interface ClaudeCredentialExportEntry extends ClaudeImportTokenRequest {
+  access_token: string
+  type: 'claude'
+  version: number
+  auth_kind: ClaudeAuthKind
+  plan_type?: string
+  models?: string[]
+  claude_fingerprint_mode?: 'preserve' | 'force' | ''
+  claude_user_agent?: string
+  fingerprint_headers?: Record<string, string>
+  tags?: string[]
+  group_refs?: Array<{ name: string; channel: 'claude' }>
+  enabled?: boolean
+}
+
+export interface ClaudeImportBundleItem {
+  id?: number
+  email?: string
+  ok: boolean
+  error?: string
+  warnings?: string[]
+}
+
+export interface ClaudeImportBundleResponse {
+  total: number
+  imported: number
+  failed: number
+  items: ClaudeImportBundleItem[]
+}
+
+export interface ClaudeAddAccountResponse {
+  message: string
+  id: number
+  email?: string
+}
 
 export interface ToastState {
   msg: string
@@ -8,6 +343,13 @@ export interface ToastState {
 }
 
 export type AccountStatus = 'active' | 'ready' | 'cooldown' | 'error' | 'refreshing' | 'paused' | 'quota_paused' | string
+/** OpenAI Responses 中转账号的请求身份，默认 codex；api 不生成 Codex 身份。 */
+export type ResponsesIdentityMode = 'codex' | 'api'
+export type CodexClientMetadataMode = 'auto' | 'always' | 'off'
+/** OpenAI Responses 中转账号的 Codex 身份透传档位，默认 off（不透传）。 */
+export type CodexPassthroughMode = 'off' | 'auto' | 'always'
+/** OpenAI Responses 中转账号的上游传输，默认 http。 */
+export type ResponsesUpstreamTransport = 'http' | 'websocket'
 /** Codex 官方出站请求的设备指纹收敛档位，默认 off（不收敛）。 */
 export type CodexFingerprintMode = 'off' | 'device' | 'session' | 'single_machine_multi_window' | 'full'
 export type ModelCooldownMode = 'off' | 'fixed' | 'adaptive'
@@ -76,6 +418,9 @@ export interface SubscriptionRefreshResponse {
 export interface AccountRow {
   codex_last_refresh_at?: string
   codex_refresh_error?: string
+  claude_last_refresh_at?: string
+  claude_refresh_error?: string
+  claude_refresh_next_retry_at?: string
   upstream_request_id_header?: string | null
   detail_loaded?: boolean
   id: number
@@ -97,6 +442,30 @@ export interface AccountRow {
   at_only?: boolean
   access_token_type?: string
   account_type?: string
+  openai_responses_api?: boolean
+  grok_api?: boolean
+  antigravity_api?: boolean
+  claude_api?: boolean
+  kiro_api?: boolean
+  /** Kiro 凭据形态：social / idc / external_idp / api_key。 */
+  kiro_auth_kind?: string
+  /** Kiro 登录来源：Google / Github / BuilderId / Enterprise 等。 */
+  kiro_login_source?: string
+  kiro_usage?: KiroUsageSnapshot
+  opencode_api?: boolean
+  /** OpenCode 接入模式：go（订阅）或 zen（按量）。 */
+  opencode_mode?: OpenCodeMode
+  opencode_anthropic_base_url?: string
+  opencode_protocol_rules?: OpenCodeProtocolRule[]
+  opencode_catalog_models?: string[]
+  opencode_usage?: OpenCodeUsageSnapshot
+  /** Kiro 套餐标识（按订阅标题归一）：kiro free / pro / pro+ / max / power / student。 */
+  kiro_plan?: string
+  /** Claude 凭据形态(仅 Claude 账号有值)。 */
+  claude_auth_kind?: ClaudeAuthKind | string
+  claude_base_url?: string
+  antigravity_auth_kind?: 'oauth' | 'api_key' | string
+  antigravity_declared_models?: string[]
   agent_identity?: boolean
   project_id?: string
   avatar_url?: string
@@ -105,6 +474,11 @@ export interface AccountRow {
   models?: string[]
   models_source?: 'manual' | 'upstream'
   model_mapping?: string
+  ignore_default_tier_downgrade?: boolean
+  responses_identity_mode?: ResponsesIdentityMode
+  codex_client_metadata_mode?: CodexClientMetadataMode
+  codex_passthrough_mode?: CodexPassthroughMode
+  responses_upstream_transport?: ResponsesUpstreamTransport
   codex_fingerprint_mode?: CodexFingerprintMode
   timezone?: string
   /** 账号页跳转地址;空值回退打开 base_url(api-base)。 */
@@ -253,6 +627,14 @@ export interface AccountListSummary {
   risky: number
   oauth: number
   api_key: number
+  /** Claude 渠道:长效 Setup Token 账号数。 */
+  setup_token?: number
+  /** Kiro 渠道:按 social / idc / external_idp / api_key 计数。 */
+  kiro_auth_kinds?: Record<string, number>
+  /** OpenCode 渠道:按 go / zen 模式计数。 */
+  opencode_modes?: Record<string, number>
+  /** 健康档为 banned 的账号数（与 health_tier=banned 筛选同口径）。 */
+  health_banned?: number
   subscription_unlocked: number
   unauthorized_24h: number
   rate_limited_1h: number
@@ -739,6 +1121,529 @@ export interface AgentIdentityBatchImportResponse {
   items: AgentIdentityImportItem[]
 }
 
+export interface AddOpenAIResponsesAccountRequest {
+  name?: string
+  base_url: string
+  api_key: string
+  balance_query_url?: string
+  models: string[]
+  model_mapping?: string
+  ignore_default_tier_downgrade?: boolean
+  responses_identity_mode?: ResponsesIdentityMode
+  codex_client_metadata_mode?: CodexClientMetadataMode
+  codex_passthrough_mode?: CodexPassthroughMode
+  responses_upstream_transport?: ResponsesUpstreamTransport
+  proxy_url: string
+  custom_headers?: Record<string, string> | null
+}
+
+export interface UpdateOpenAIResponsesAccountRequest {
+  name?: string
+  base_url: string
+  api_key?: string
+  balance_query_url?: string
+  models: string[]
+  model_mapping?: string
+  ignore_default_tier_downgrade?: boolean
+  responses_identity_mode?: ResponsesIdentityMode
+  codex_client_metadata_mode?: CodexClientMetadataMode
+  codex_passthrough_mode?: CodexPassthroughMode
+  responses_upstream_transport?: ResponsesUpstreamTransport
+  proxy_url: string
+  custom_headers?: Record<string, string> | null
+}
+
+export interface FetchOpenAIResponsesModelsRequest {
+  responses_identity_mode?: ResponsesIdentityMode
+  account_id?: number
+  base_url: string
+  api_key: string
+  proxy_url?: string
+}
+
+export interface FetchOpenAIResponsesModelsResponse {
+  base_url: string
+  models: string[]
+}
+
+export interface OpenAIResponsesBalanceResponse {
+  balance: number
+  unit: string
+  source: string
+  unlimited?: boolean
+  queried_at: ISODateString
+}
+
+export type GrokAuthKind = 'oauth' | 'api_key'
+
+export interface AddGrokAccountRequest {
+  name?: string
+  auth_kind: GrokAuthKind
+  auth_json?: string
+  api_key?: string
+  base_url?: string
+  models?: string[]
+  model_mapping?: string
+  proxy_url?: string
+  /** 添加/导入时直接绑定的账号分组；命中已存在账号时不改其分组。 */
+  group_ids?: number[]
+}
+
+export type UpdateGrokAccountRequest = AddGrokAccountRequest
+
+export interface AntigravityCatalogModel {
+  model_id: string
+  display_name?: string
+  supports_images?: boolean
+  supports_thinking?: boolean
+  thinking_level?: string
+  thinking_budget?: number
+  recommended?: boolean
+  max_tokens?: number
+  max_output_tokens?: number
+  supported_mime_types?: Record<string, boolean>
+}
+
+export interface AntigravityModelQuota extends Partial<AntigravityCatalogModel> {
+  model?: string
+  name?: string
+  /** V2 契约：null 表示无事实；配合 fraction_present 区分"未观测"与"观测到耗尽"。 */
+  remaining_fraction?: number | null
+  /** 上游是否观测到该配额的 remaining_fraction（true 时 0 是可信的耗尽事实）。 */
+  fraction_present?: boolean
+  remaining_percent?: number
+  reset_time?: string
+}
+
+export interface AntigravityQuotaBucket {
+  bucket_id: string
+  window: string
+  /** V2 契约：null 表示无事实；配合 fraction_present 区分"未观测"与"观测到耗尽"。 */
+  remaining_fraction: number | null
+  /** 上游是否观测到该配额的 remaining_fraction（true 时 0 是可信的耗尽事实）。 */
+  fraction_present?: boolean
+  reset_time?: string
+  display_name?: string
+  description?: string
+}
+
+export interface AntigravityQuotaGroup {
+  display_name: string
+  description?: string
+  buckets: AntigravityQuotaBucket[]
+}
+
+export interface AntigravityQuotaSnapshot {
+  models: Record<string, AntigravityModelQuota> | AntigravityModelQuota[]
+  catalog_model_ids?: string[]
+  catalog_models?: AntigravityCatalogModel[]
+  quota_groups?: AntigravityQuotaGroup[]
+  groups?: AntigravityQuotaGroup[]
+  subscription_tier?: string
+  model_forwarding_rules?: Record<string, string>
+  ai_credits?: {
+    credits: number
+    expiry_date?: string
+  }
+  forbidden?: boolean
+  updated_at: ISODateString
+}
+
+export interface AntigravityPermissionsSnapshot {
+  allowed: boolean
+  reason?: string
+  project_id?: string
+  effective_tier?: string
+  restricted?: boolean
+  allowed_tiers?: unknown[]
+  ineligible_tiers?: unknown[]
+  current_tier?: unknown
+  paid_tier?: unknown
+  updated_at: ISODateString
+}
+
+export type AntigravityAuthKind = 'oauth' | 'api_key'
+
+export interface AntigravityCapabilityObservation {
+  credential_generation: number
+  protocol: 'interactions' | 'cloud_code_v1internal' | string
+  model_id: string
+  status: string
+  verified: boolean
+  http_status?: number
+  source: string
+  observed_at: ISODateString
+  content_type?: string
+}
+
+export interface AntigravityAccountState {
+  account_id: number
+  credential_generation: number
+  credential_kind: AntigravityAuthKind
+  catalog: {
+    models: string[]
+    source: 'declared' | 'default' | 'google_control_plane' | string
+    verified: boolean
+    synchronized: boolean
+    observed_at?: ISODateString
+  }
+  identity: {
+    status: string
+    email_verified: boolean
+    subject_known: boolean
+    project_status: string
+    project_id?: string
+  }
+  permissions?: AntigravityPermissionsSnapshot
+  quota?: AntigravityQuotaSnapshot
+  capabilities: AntigravityCapabilityObservation[]
+  last_synced_at?: ISODateString
+  last_sync_attempt_at?: ISODateString
+  last_capability_probe_at?: ISODateString
+  warnings: string[]
+}
+
+export interface AntigravityStateSyncResponse {
+  message: string
+  state: AntigravityAccountState
+  remote: boolean
+  catalog_source: string
+  verified: boolean
+}
+
+export interface AntigravityCapabilityProbeResponse {
+  message: string
+  state: AntigravityAccountState
+  result: AntigravityCapabilityObservation
+  warning?: string
+}
+
+export interface AddAntigravityAccountRequest {
+  name?: string
+  auth_kind?: AntigravityAuthKind
+  auth_json?: string
+  api_key?: string
+  models?: string[]
+  model_mapping?: string
+  proxy_url?: string
+  group_ids?: number[]
+}
+
+export interface UpdateAntigravityAccountRequest {
+  name?: string
+  auth_json?: string
+  api_key?: string
+  models?: string[]
+  model_mapping?: string
+  proxy_url?: string
+  group_ids?: number[]
+  /** Caller-owned GCP project for Workspace / enterprise OAuth accounts; "" clears it. */
+  user_project_id?: string
+}
+
+export interface AntigravityImportRequest {
+  files: string[]
+  /** 每项一个 Google refresh token;与 files 一起交给后端解析器。 */
+  refresh_tokens?: string[]
+  proxy_url?: string
+  /** 把文件内携带的代理注册进代理池（该渠道一直会采用文件内代理，开关只控制是否入表）。 */
+  import_proxy?: boolean
+  group_ids?: number[]
+}
+
+export interface AntigravityImportItem {
+  index: number
+  sub_index?: number
+  id?: number
+  email?: string
+  ok: boolean
+  synced?: boolean
+  warning?: string
+  error?: string
+}
+
+export interface AntigravityImportResponse {
+  total: number
+  imported: number
+  synced?: number
+  degraded?: number
+  failed: number
+  group_ids?: number[]
+  warning?: string
+  items: AntigravityImportItem[]
+  /** 以下三项仅在 import_proxy=true 时返回。 */
+  proxies_imported?: number
+  proxies_skipped?: number
+  proxy_warning?: string
+}
+
+export interface AntigravityCreateResponse extends MessageResponse {
+  id: number
+  email?: string
+  synced: boolean
+  warning?: string
+  group_ids?: number[]
+}
+
+export interface AntigravityOAuthStartRequest {
+  name?: string
+  proxy_url?: string
+  oauth_client_key?: string
+  group_ids?: number[]
+}
+
+export interface AntigravityOAuthStartResponse {
+  session_id: string
+  auth_url: string
+  redirect_uri: string
+  expires_at: ISODateString
+}
+
+export type AntigravityOAuthStatus =
+  | 'waiting'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | string
+
+export interface AntigravityOAuthStatusResponse {
+  session_id: string
+  status: AntigravityOAuthStatus
+  account_id?: number
+  email?: string
+  warning?: string
+  error?: string
+  expires_at: ISODateString
+}
+
+export interface AntigravityOAuthCompleteRequest {
+  session_id: string
+  callback_url: string
+}
+
+export interface AntigravityOAuthCompleteResponse {
+  message: string
+  session_id: string
+}
+
+export interface BatchUpdateGrokModelsRequest {
+  ids: number[]
+  models: string[]
+}
+
+export interface BatchUpdateGrokModelsResponse {
+  message: string
+  success: number
+  failed: number
+  models: string[]
+}
+
+export interface FetchGrokModelsResponse {
+  models: string[]
+}
+
+export type GrokFactKind = 'user' | 'settings' | 'billing' | 'auto_topup'
+export type GrokProtocol = 'responses' | 'chat_completions' | 'messages'
+
+/** A sanitized control-plane observation. Token material is never included. */
+export interface GrokAccountFact {
+  account_id: number
+  kind: GrokFactKind | string
+  status: string
+  http_status?: number
+  payload?: Record<string, unknown> | null
+  field_presence?: Record<string, string>
+  credential_generation: number
+  source?: string
+  observed_at?: ISODateString
+  expires_at?: ISODateString
+  updated_at?: ISODateString
+}
+
+export interface GrokAccountIdentitySummary {
+  credential_family_id: string
+  archive_plan?: string
+  archive_plan_source?: string
+  jwt_tier?: string
+  jwt_tier_trust?: string
+}
+
+export interface GrokModelCatalogSnapshot {
+  account_id: number
+  origin: string
+  credential_generation: number
+  auth_kind?: string
+  status: string
+  http_etag?: string
+  etag_hint?: string
+  etag_hint_observed_at?: ISODateString
+  observed_at?: ISODateString
+  expires_at?: ISODateString
+  updated_at?: ISODateString
+}
+
+export interface GrokModelCatalogItem {
+  account_id: number
+  origin: string
+  model_id: string
+  display_name?: string
+  description?: string
+  base_url?: string
+  api_base_url?: string
+  api_backend?: GrokProtocol | string
+  context_window?: number
+  max_output_tokens?: number
+  reasoning?: boolean | null
+  backend_search?: boolean | null
+  stream_tool_calls?: boolean | null
+  supported_in_api?: boolean | null
+  hidden?: boolean | null
+  first_seen_at?: ISODateString
+  observed_at?: ISODateString
+}
+
+export interface GrokModelCatalog {
+  snapshot: GrokModelCatalogSnapshot
+  items: GrokModelCatalogItem[]
+}
+
+export interface GrokModelCapability {
+  account_id: number
+  model_id: string
+  origin: string
+  protocol: GrokProtocol | string
+  credential_generation: number
+  status: string
+  http_status?: number
+  provider_code?: string
+  source?: string
+  retry_after_seconds?: number | null
+  observed_at?: ISODateString
+  expires_at?: ISODateString
+  updated_at?: ISODateString
+}
+
+export interface GrokAccountState {
+  account_id: number
+  credential_generation: number
+  identity?: GrokAccountIdentitySummary | null
+  facts: Record<string, GrokAccountFact>
+  catalogs: GrokModelCatalog[]
+  capabilities: GrokModelCapability[]
+}
+
+export interface GrokStateSyncResponse {
+  message: string
+  state: GrokAccountState
+  models: string[]
+  synced_facts?: string[]
+  errors?: Record<string, string>
+}
+
+export interface GrokCapabilityProbeResult {
+  model_id: string
+  protocol: GrokProtocol | string
+  status: string
+  http_status?: number
+  provider_code?: string
+  retry_after_seconds?: number | null
+  observed_at?: ISODateString
+}
+
+export interface GrokCapabilityProbeResponse {
+  message: string
+  state: GrokAccountState
+  results: GrokCapabilityProbeResult[]
+}
+
+// Grok Device Code OAuth（与 CLIProxyAPI / Grok CLI 一致）。
+export interface GrokDeviceStartRequest {
+  proxy_url?: string
+  name?: string
+  base_url?: string
+  models?: string[]
+}
+
+export interface GrokDeviceStartResponse {
+  session_id: string
+  user_code: string
+  verification_uri?: string
+  verification_uri_complete?: string
+  verification_url: string
+  expires_in: number
+  interval: number
+}
+
+export interface GrokDevicePollRequest {
+  session_id: string
+  proxy_url?: string
+  name?: string
+}
+
+export interface GrokDevicePollResponse {
+  status: 'pending' | 'authorized' | string
+  slow_down?: boolean
+  interval?: number
+  user_code?: string
+  expires_at?: string
+  message?: string
+  id?: number
+  email?: string
+}
+
+// Grok Web SSO 批量导入：用 sso token 自动换成 Build(OAuth) 账号。
+export interface GrokSSOImportRequest {
+  tokens: string
+  base_url?: string
+  models?: string[]
+  proxy_url?: string
+  /** 添加/导入时直接绑定的账号分组；命中已存在账号时不改其分组。 */
+  group_ids?: number[]
+}
+
+export interface GrokSSOImportItem {
+  name?: string
+  email?: string
+  id?: number
+  ok: boolean
+  error?: string
+  // 命中既有凭据身份时后端合并凭据而非新建：updated=已更新，revived=回收站账号已复活。
+  updated?: boolean
+  revived?: boolean
+}
+
+export interface GrokSSOImportResponse {
+  total: number
+  imported: number
+  failed: number
+  items: GrokSSOImportItem[]
+}
+
+// Grok 凭据文件批量导入（CPA.json / auth.json）：每项是一个文件的原始 JSON 内容。
+export interface GrokBatchImportRequest {
+  files: string[]
+  base_url?: string
+  models?: string[]
+  proxy_url?: string
+  /** 采用文件内携带的代理，并把它们注册进代理池。 */
+  import_proxy?: boolean
+  /** 添加/导入时直接绑定的账号分组；命中已存在账号时不改其分组。 */
+  group_ids?: number[]
+}
+
+// 结果结构与 SSO 导入一致，复用 GrokSSOImportItem。
+export interface GrokBatchImportResponse {
+  total: number
+  imported: number
+  failed: number
+  items: GrokSSOImportItem[]
+  /** 以下三项仅在 import_proxy=true 时返回。 */
+  proxies_imported?: number
+  proxies_skipped?: number
+  proxy_warning?: string
+}
+
 export interface UpdateAccountSchedulerRequest {
   upstream_request_id_header?: string | null
   score_bias_override?: number | null
@@ -995,6 +1900,10 @@ export interface SystemUpdateInfo {
   runtime_os: string
   runtime_arch: string
   mode: string
+  build_type?: 'release' | 'dev' | 'custom' | string
+  deployment_mode?: 'docker' | 'binary' | string
+  release_name?: string
+  release_notes?: string
   release_url?: string
   asset_name?: string
   published_at?: string
@@ -1074,6 +1983,7 @@ export interface OpsOverviewResponse {
     num_gc?: number
   }
   response_cache?: {
+    backend_write_failures?: number
     effective_config: {
       generation: number
       local_max_bytes: number
@@ -1109,6 +2019,48 @@ export interface OpsOverviewResponse {
     chain_owners?: number
     last_config_sync_at: ISODateString | ''
     last_config_sync_error: string
+  }
+  response_cache_writer?: {
+    active_writes: number
+    waiting_writes: number
+    inflight_logical_bytes: number
+    waiting_logical_bytes: number
+    max_active_writes: number
+    max_waiting_writes: number
+    max_logical_bytes: number
+    high_water_active_writes: number
+    high_water_logical_bytes: number
+    queue_rejections: number
+    wait_timeouts: number
+    oversize_active: boolean
+  }
+  request_memory?: {
+    limit_bytes: number
+    used_bytes: number
+    high_water_bytes: number
+    active_reservations: number
+    rejections: number
+  }
+  api_key_auth_cache?: {
+    enabled: boolean
+    shared: boolean
+    entries: number
+    bytes: number
+    max_entries: number
+    max_bytes: number
+    generation: number
+    revision_max_age_ms: number
+    local_hits: number
+    remote_hits: number
+    misses: number
+    negative_hits: number
+    db_loads: number
+    quota_reads: number
+    revision_checks: number
+    invalidations: number
+    errors: number
+    evictions: number
+    oversize_bypasses: number
   }
   runtime: {
     goroutines: number
@@ -1172,6 +2124,10 @@ export interface OpsOverviewResponse {
     stale_conns: number
     pool_size: number
     usage_percent: number
+    wait_count?: number
+    wait_duration_ns?: number
+    timeouts?: number
+    pending_requests?: number
   }
   traffic: {
     qps: number
@@ -1252,6 +2208,8 @@ export interface RuntimeStatusResponse {
   probes: {
     status: RuntimeHealthStatus
     lazy_mode: boolean
+    codex_oauth_keepalive_enabled?: boolean
+    claude_oauth_keepalive_enabled?: boolean
     background_refresh_interval_minutes: number
 	    usage_probe_max_age_minutes: number
 	    usage_probe_concurrency: number
@@ -1324,6 +2282,7 @@ export interface SystemSettings {
 	  recovery_probe_interval_minutes: number
   lazy_mode: boolean
   codex_oauth_keepalive_enabled: boolean
+  claude_oauth_keepalive_enabled: boolean
   proxy_url?: string
   pg_max_conns: number
   redis_pool_size: number
@@ -1336,6 +2295,7 @@ export interface SystemSettings {
   auto_clean_error: boolean
   auto_clean_expired: boolean
   auto_reset_credits_on_exhaustion_enabled: boolean
+  auto_reset_credits_on_5h_exhaustion_enabled: boolean
   auto_reset_credits_enabled: boolean
   auto_reset_credits_before_expiry_min: number
   auto_activate_5h_window_enabled: boolean
@@ -1371,6 +2331,7 @@ export interface SystemSettings {
   codex_overload_window_minutes: number
   codex_continue_thinking_enabled: boolean
   overflow_auto_compact_enabled: boolean
+  disable_chat_completions: boolean
   compact_via_responses_enabled: boolean
   codex_preflight_sse_passthrough_enabled: boolean
   codex_continue_max_rounds: number
@@ -1419,6 +2380,7 @@ export interface SystemSettings {
   model_mapping: string
   codex_model_mapping: string
   payload_rules: string
+  upstream_header_overrides: Record<string, string>
   reasoning_effort_models: string
   resin_url: string
   resin_platform_name: string
@@ -1430,6 +2392,9 @@ export interface SystemSettings {
   prompt_filter_strict_threshold: number
   prompt_filter_strict_terminal_enabled: boolean
   prompt_filter_advanced_config: string
+  /** Configured scope, even when Prompt inspection is off. Write via the advanced-config record_scope field. */
+  prompt_filter_record_scope?: PromptRecordScope
+  prompt_request_recording_enabled?: boolean
   prompt_filter_log_matches: boolean
   prompt_filter_max_text_length: number
   prompt_filter_sensitive_words: string
@@ -1467,6 +2432,10 @@ export interface SystemSettings {
   stream_flush_interval_ms: number
   first_token_mode: 'strict' | 'loose' | string
   first_token_timeout_seconds: number
+  persistent_first_token_timeout_seconds: number
+  persistent_silence_exempt: boolean
+  background_responses_enabled: boolean
+  response_binding_ttl_hours: number
   first_token_excludes_ws_acquire: boolean
   billing_tier_policy: 'actual' | 'requested' | string
   models_list_read_max_bytes: number
@@ -2144,6 +3113,22 @@ export function readAdvancedConfigPath(
   return current
 }
 
+/** Smallest JSON merge patch from the saved document to the edited draft. */
+export function diffAdvancedConfigObjects(saved: AdvancedConfigObject, draft: AdvancedConfigObject): AdvancedConfigObject {
+  const patch: AdvancedConfigObject = Object.create(null)
+  for (const key of new Set([...Object.keys(saved), ...Object.keys(draft)])) {
+    const before = Object.prototype.hasOwnProperty.call(saved, key) ? saved[key] : undefined
+    const after = Object.prototype.hasOwnProperty.call(draft, key) ? draft[key] : undefined
+    if (isAdvancedConfigObject(before) && isAdvancedConfigObject(after)) {
+      const changes = diffAdvancedConfigObjects(before, after)
+      if (Object.keys(changes).length) patch[key] = changes
+    } else if (JSON.stringify(before) !== JSON.stringify(after)) {
+      patch[key] = after ?? null
+    }
+  }
+  return patch
+}
+
 /**
  * Apply only explicitly edited JSON paths to a freshly parsed document. This
  * preserves unknown top-level and nested fields, including future enum values.
@@ -2485,6 +3470,16 @@ export interface ModelInfo {
 
 export interface ModelsResponse {
   models: string[]
+  // Antigravity 渠道账号模型并集/默认集
+  antigravity_models?: string[]
+  // Grok 渠道账号声明模型的并集;渠道选 grok 时模型下拉用这份
+  grok_models?: string[]
+  // Claude 渠道账号声明模型的并集;渠道选 claude 时模型下拉用这份
+  claude_models?: string[]
+  // Kiro 渠道账号模型目录的并集;渠道选 kiro 时模型下拉用这份
+  kiro_models?: string[]
+  // OpenCode 渠道账号模型目录的并集;渠道选 opencode 时模型下拉用这份
+  opencode_models?: string[]
   items?: ModelInfo[]
   last_synced_at?: string
   source_url: string
@@ -2492,7 +3487,7 @@ export interface ModelsResponse {
 }
 
 export interface ChannelModelRefreshResult {
-  channel: 'codex' | string
+  channel: 'codex' | 'claude' | 'grok' | 'antigravity' | 'kiro' | string
   groups?: number
   refreshed: number
   failed: number
@@ -2709,6 +3704,7 @@ export interface UsageLog {
   // 上游渠道(codex),写入时固化;历史行回填,可能为空
   channel?: string
   client_ip: string
+  client_ip_location?: string
   client_user_agent: string
   upstream_user_agent: string
   user_agent_overridden: boolean
@@ -2738,6 +3734,10 @@ export interface UsageLog {
   reasoning_tokens: number
   first_token_ms: number
   ws_acquire_ms?: number
+  upstream_connect_ms?: number
+  upstream_sent_ms?: number
+  upstream_header_ms?: number
+  upstream_first_token_ms?: number
   reasoning_effort: string
   inbound_endpoint: string
   upstream_endpoint: string
@@ -2818,17 +3818,24 @@ export interface ChartTimelinePoint {
   bucket: string
   requests: number
   avg_latency: number
+  avg_first_token_ms?: number
   input_tokens: number
   output_tokens: number
   reasoning_tokens: number
   cached_tokens: number
   errors_4xx: number
   errors_5xx: number
+  user_billed?: number
+  account_billed?: number
 }
 
 export interface ChartModelPoint {
   model: string
   requests: number
+  tokens?: number
+  error_count?: number
+  user_billed?: number
+  avg_first_token_ms?: number
 }
 
 export interface ChartAggregation {
@@ -3007,6 +4014,8 @@ export interface APIKeyLimits {
   disable_image_generation?: boolean
   /** 图片工具策略：""/"allow" 放行、"strip" 剥离后继续文本请求、"block" 命中即 403。 */
   image_generation_policy?: "allow" | "strip" | "block"
+  /** /v1/chat/completions 端点策略："" 跟随全局设置、"allow" 显式允许、"block" 禁止（403）。 */
+  chat_completions_policy?: "allow" | "block"
   upstream_channel?: UpstreamChannel
   /** 允许该 Key 使用 ChatGPT Live（/v1/live）。新建自动/Codex 渠道 Key 默认开启。 */
   allow_live?: boolean
@@ -3146,7 +4155,7 @@ export interface PublicAPIKeyWindowUsage {
   cost_exempted?: number
   /** 窗口内最早一笔用量时间(无用量时缺省)。 */
   oldest_at?: ISODateString
-  /** fixed = calendar day or fixed 7-day cycle (cleared at reset_at); sliding = rolling window (starts decaying at decay_at). */
+  /** fixed=自然日或7天固定周期(reset_at 清零);sliding=滑动窗口(decay_at 开始回落)。 */
   window_kind: 'fixed' | 'sliding'
   reset_at?: ISODateString
   decay_at?: ISODateString
@@ -3531,4 +4540,203 @@ export interface ScheduledConnectionTestResponse {
   config: ScheduledConnectionTestConfig
   timezone: string
   records: ScheduledConnectionTestRecord[]
+}
+
+export interface PromptRequestRecord {
+  id: number
+  created_at: string
+  endpoint: string
+  transport: 'http' | 'websocket'
+  model: string
+  api_key_name: string
+  action: string
+  status: number
+}
+
+export interface PromptRequestPage {
+  records: PromptRequestRecord[]
+  next_before: number
+  inspection_enabled: boolean
+  record_scope: PromptRecordScope
+  /** Legacy status: true only when full recording is currently effective. */
+  enabled: boolean
+  retention_days: number
+}
+
+export interface PromptRequestConversation extends PromptRequestRecord {
+  rounds: number
+}
+
+export interface PromptRequestKeyRecording {
+  id: number
+  name: string
+  excluded: boolean
+}
+
+export const PROMPT_RECORD_SCOPES = ['events', 'snippets', 'full'] as const
+export type PromptRecordScope = typeof PROMPT_RECORD_SCOPES[number]
+
+export function normalizePromptRecordScope(value: unknown): PromptRecordScope {
+  return value === 'snippets' || value === 'full' ? value : 'events'
+}
+
+export interface PromptRequestConversationPage {
+  groups: PromptRequestConversation[]
+  next_before: number
+  inspection_enabled: boolean
+  record_scope: PromptRecordScope
+  /** Legacy status: true only when full recording is currently effective. */
+  enabled: boolean
+  retention_days: number
+}
+
+export interface PromptRequestRoundPage {
+  rounds: PromptRequestRecord[]
+  total: number
+  next_before: number
+}
+
+export interface PromptRequestImage {
+  index: number
+  label: string
+  source: 'embedded' | 'reference' | 'url'
+  reference?: string
+}
+
+export interface PromptRequestChanges {
+  previous_id: number
+  repeated_items: number
+  new_items: number
+  historical_images: number
+  entries: {
+    kind: 'text' | 'context' | 'tool_result' | 'tool_call'
+    label?: string
+    text: string
+    call_id?: string
+    result_request_id?: number
+  }[]
+  image_indices: number[]
+}
+
+export interface PromptRequestResponse {
+  status: 'completed' | 'interrupted' | 'failed'
+  text: string
+  tool_calls?: { call_id: string; name: string; arguments?: string }[]
+  error?: string
+  truncated?: boolean
+}
+
+export interface PromptRequestToolResult {
+  call_id: string
+  name?: string
+  text: string
+  from_request_id: number
+  arguments?: string
+  images?: PromptRequestImage[]
+}
+
+export interface PromptRequestResult {
+  response?: PromptRequestResponse
+  tool_results?: PromptRequestToolResult[]
+}
+
+export interface PromptRequestContextSection {
+  kind: 'system_prompt' | 'developer_prompt' | 'agents_md' | 'available_skills' | 'loaded_skill' | 'attempted_skill'
+  state: 'new' | 'inherited' | 'received'
+  text?: string
+  name?: string
+  path?: string
+  source?: string
+  evidence?: string
+  skills?: { name: string; path?: string }[]
+  source_request_id?: number
+}
+
+export interface PromptRequestDetail extends PromptRequestRecord {
+  text: string
+  images: PromptRequestImage[]
+  changes?: PromptRequestChanges
+  result?: PromptRequestResult
+  prompt_context?: { sections: PromptRequestContextSection[] }
+  langfuse_trace_url?: string
+}
+
+export type PromptRequestTaskStatus = 'pending' | 'completed' | 'interrupted' | 'failed' | 'unobserved'
+export type PromptRequestTaskSource = 'client' | 'gateway'
+
+export interface PromptRequestTask {
+  id: number
+  started_at: string
+  request_ids: number[]
+  request_count?: number
+  kind?: 'context_compaction' | 'context_resume'
+  user_preview?: string
+  user_text?: string
+  user_text_truncated?: boolean
+  user_request_id?: number
+  user_images?: PromptRequestImage[]
+  final_preview?: string
+  final_preview_truncated?: boolean
+  final_redacted?: boolean
+  final_source?: PromptRequestTaskSource
+  final_status?: PromptRequestTaskStatus
+  duration_ms?: number
+  timing_source?: 'client' | 'gateway_observed'
+  status?: PromptRequestTaskStatus
+}
+
+export interface PromptRequestTaskInternalEvent extends PromptRequestTask {
+  kind: 'context_compaction'
+}
+
+export interface PromptRequestTaskPage {
+  tasks: PromptRequestTask[]
+  internal_events?: PromptRequestTaskInternalEvent[]
+  next_before: number
+  total_requests: number
+}
+
+export interface PromptRequestTaskTool {
+  name?: string
+  call_id?: string
+  arguments?: string
+  result?: string
+  status?: string
+  from_request_id?: number
+  images?: PromptRequestImage[]
+}
+
+export interface PromptRequestTaskSkillUsage {
+  name: string
+  path: string
+  source: 'skill_helper_execution'
+  source_request_id: number
+  command: string
+  evidence: string
+}
+
+export interface PromptRequestTaskStep {
+  request_id: number
+  created_at: string
+  model: string
+  endpoint: string
+  kind?: 'context_compaction' | 'context_resume'
+  action: string
+  status: number
+  commentary?: string
+  response?: { status: string; text?: string; error?: string; truncated?: boolean; tool_only?: boolean }
+  tools: PromptRequestTaskTool[]
+  delegations?: { text: string; source_thread_id: string }[]
+  skills?: { name: string; path?: string; source: string; source_request_id: number }[]
+  skill_usage?: PromptRequestTaskSkillUsage[]
+}
+
+export interface PromptRequestTaskDetail extends PromptRequestTask {
+  user?: { text: string; request_id?: number; images?: PromptRequestImage[]; source?: PromptRequestTaskSource }
+  steps: PromptRequestTaskStep[]
+  steps_truncated?: boolean
+  client_steps?: { name: string; kind: string; status: string; at?: string }[]
+  client_steps_truncated?: boolean
+  skills: PromptRequestContextSection[]
+  final?: { text: string; status: PromptRequestTaskStatus; source: PromptRequestTaskSource; truncated?: boolean; redacted?: boolean }
 }

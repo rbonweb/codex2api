@@ -34,6 +34,11 @@ import type {
   CreatePromptFilterNewAPIBindingRequest,
   CreateImageJobPayload,
   HealthResponse,
+  OpenCodeImportResponse,
+  OpenCodeMode,
+  OpenCodeModelPreviewRequest,
+  OpenCodeProtocolRule,
+  OpenCodeUsageSnapshot,
   ImageAssetsResponse,
   ImagePromptTemplate,
   ImageJobResponse,
@@ -62,6 +67,13 @@ import type {
   OpsOverviewResponse,
   PromptFilterLog,
   PromptFilterLogsResponse,
+  PromptRequestConversationPage,
+  PromptRequestKeyRecording,
+  PromptRequestDetail,
+  PromptRequestRoundPage,
+  PromptRequestPage,
+  PromptRequestTaskDetail,
+  PromptRequestTaskPage,
 	PromptPolicyIncidentDetailResponse,
 	PromptPolicyAuditHealth,
 	PromptPolicyIncidentsResponse,
@@ -107,9 +119,26 @@ import type {
   CreateAccountGroupRequest,
   UpdateAccountGroupRequest,
   UpstreamChannel,
+  ClaudeGlobalConfig,
+  VisibleChannelsSettings,
+  ChannelTestSettings,
+  ChannelTestSettingsResponse,
+  AntigravitySettingsResponse,
+  KiroSettings,
+  KiroImportResponse,
+  KiroDeviceLoginStart,
+  KiroUsageSnapshot,
 } from './types'
 
 const BASE = '/api/admin'
+
+// Localized request-timeout message; main.tsx wires it to i18n so this module
+// stays importable from plain-node tests.
+let resolveRequestTimeoutMessage: () => string = () => '请求超时，请稍后重试'
+
+export function setRequestTimeoutMessageResolver(resolver: () => string): void {
+  resolveRequestTimeoutMessage = resolver
+}
 export const ADMIN_AUTH_REQUIRED_EVENT = 'codex2api:admin-auth-required'
 const ADMIN_AUTH_RESET_KEY = 'admin_auth_reset_at'
 
@@ -198,7 +227,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     })
   } catch (err) {
     if (timeoutId !== undefined && err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('请求超时，请稍后重试')
+      throw new Error(resolveRequestTimeoutMessage())
     }
     throw err
   } finally {
@@ -557,6 +586,21 @@ export interface ModelTraceBankUpdateResult extends ModelTraceBankStatus {
   removed_models?: string[]
 }
 
+export interface IPGeoDatabaseStatus {
+  installed: boolean
+  revision?: string
+  source_url?: string
+  size_bytes?: number
+  created_at?: number
+  installed_at?: string
+  default_url: string
+}
+
+export interface IPGeoDatabaseUpdateResult extends IPGeoDatabaseStatus {
+  updated: boolean
+  message: string
+}
+
 export const api = {
   getKeyUsageAccountPermissions: (id: number) => request<{ view_enabled: boolean; reset_enabled: boolean }>(`/key-usage-account-permissions/${id}`),
   setKeyUsageAccountPermissions: (id: number, data: { view_enabled: boolean; reset_enabled: boolean }) =>
@@ -662,7 +706,7 @@ export const api = {
     if (params.order) searchParams.set('order', params.order)
     return request<AccountsPageResponse>(`/accounts?${searchParams.toString()}`, { signal })
   },
-  getAccountAnalysis: (channel: 'codex' = 'codex', signal?: AbortSignal) =>
+  getAccountAnalysis: (channel: UpstreamChannel = 'codex', signal?: AbortSignal) =>
     request<AccountAnalysisResponse>(`/accounts/analysis?channel=${channel}`, { signal }),
   getAccountPageStats: (ids: number[], signal?: AbortSignal) => {
     const query = new URLSearchParams({ ids: ids.join(',') })
@@ -680,6 +724,320 @@ export const api = {
     request<ImportAgentIdentityResponse>('/accounts/codex/agent-identity', { method: 'POST', body: JSON.stringify(data) }),
   batchImportCodexAgentIdentity: (data: AgentIdentityBatchImportRequest) =>
     request<AgentIdentityBatchImportResponse>('/accounts/codex/agent-identity/import', { method: 'POST', body: JSON.stringify(data) }),
+  addOpenAIResponsesAccount: (data: AddOpenAIResponsesAccountRequest) =>
+    request<CreateAccountResponse>('/accounts/openai-responses', { method: 'POST', body: JSON.stringify(data) }),
+  fetchOpenAIResponsesModels: (data: FetchOpenAIResponsesModelsRequest) =>
+    request<FetchOpenAIResponsesModelsResponse>('/accounts/openai-responses/models', { method: 'POST', body: JSON.stringify(data) }),
+  updateOpenAIResponsesAccount: (id: number, data: UpdateOpenAIResponsesAccountRequest) =>
+    request<MessageResponse>(`/accounts/${id}/openai-responses`, { method: 'PATCH', body: JSON.stringify(data) }),
+  getOpenAIResponsesBalance: (id: number, signal?: AbortSignal, force = false) =>
+    request<OpenAIResponsesBalanceResponse>(
+      `/accounts/${id}/openai-responses/balance${force ? '?refresh=1' : ''}`,
+      { signal, timeoutMs: 25_000 },
+    ),
+  getChannelMonitorConfig: (id: number, signal?: AbortSignal) =>
+    request<ChannelMonitorConfig>(`/accounts/${id}/channel-monitor`, { signal }),
+  updateChannelMonitorConfig: (id: number, data: UpdateChannelMonitorConfigRequest) =>
+    request<ChannelMonitorConfig>(`/accounts/${id}/channel-monitor`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  getChannelMonitors: (signal?: AbortSignal) =>
+    request<ChannelMonitorListResponse>('/channel-monitors', { signal }),
+  getChannelMonitorBillingRates: (signal?: AbortSignal) =>
+    request<ChannelMonitorBillingRatesResponse>('/channel-monitors/billing-rates', { signal }),
+  probeChannelMonitor: (id: number) =>
+    request<MessageResponse>(`/channel-monitors/${id}/probe`, {
+      method: 'POST',
+      timeoutMs: 80_000,
+    }),
+  addGrokAccount: (data: AddGrokAccountRequest) =>
+    request<CreateAccountResponse>('/accounts/grok', { method: 'POST', body: JSON.stringify(data) }),
+  fetchGrokModels: (data: AddGrokAccountRequest) =>
+    request<FetchGrokModelsResponse>('/accounts/grok/models', { method: 'POST', body: JSON.stringify(data) }),
+  startGrokDeviceAuth: (data: GrokDeviceStartRequest = {}) =>
+    request<GrokDeviceStartResponse>('/accounts/grok/oauth/device/start', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  pollGrokDeviceAuth: (data: GrokDevicePollRequest) =>
+    request<GrokDevicePollResponse>('/accounts/grok/oauth/device/poll', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  importGrokSSO: (data: GrokSSOImportRequest) =>
+    request<GrokSSOImportResponse>('/accounts/grok/sso/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  batchImportGrokAccounts: (data: GrokBatchImportRequest) =>
+    request<GrokBatchImportResponse>('/accounts/grok/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  importGrokRefreshTokens: (data: GrokSSOImportRequest) =>
+    request<GrokSSOImportResponse>('/accounts/grok/refresh/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateGrokAccount: (id: number, data: UpdateGrokAccountRequest) =>
+    request<MessageResponse>(`/accounts/${id}/grok`, { method: 'PATCH', body: JSON.stringify(data) }),
+  fetchAntigravityModels: (data: AddAntigravityAccountRequest) =>
+    request<{ models: string[] }>('/accounts/antigravity/models', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  batchUpdateAntigravityModels: (data: { ids: number[]; models: string[] }) =>
+    request<{ success: number; failed: number; models: string[] }>('/accounts/antigravity/batch-models', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  addAntigravityAccount: (data: AddAntigravityAccountRequest) =>
+    request<AntigravityCreateResponse>('/accounts/antigravity', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 120_000,
+    }),
+  importAntigravityAccounts: (data: AntigravityImportRequest) =>
+    request<AntigravityImportResponse>('/accounts/antigravity/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 180_000,
+    }),
+  updateAntigravityAccount: (id: number, data: UpdateAntigravityAccountRequest) =>
+    request<MessageResponse>(`/accounts/${id}/antigravity`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+      timeoutMs: 120_000,
+    }),
+  refreshAntigravityAccount: (id: number) =>
+    request<MessageResponse>(`/accounts/${id}/antigravity/refresh`, {
+      method: 'POST',
+      timeoutMs: 120_000,
+    }),
+  refreshAntigravityQuota: (id: number) =>
+    request<MessageResponse>(`/accounts/${id}/antigravity/quota`, {
+      method: 'POST',
+      timeoutMs: 120_000,
+    }),
+  getAntigravityAccountState: (id: number, signal?: AbortSignal) =>
+    request<AntigravityAccountState>(`/accounts/${id}/antigravity/state`, { signal }),
+  syncAntigravityAccountState: (id: number) =>
+    request<AntigravityStateSyncResponse>(`/accounts/${id}/antigravity/sync`, {
+      method: 'POST',
+      timeoutMs: 120_000,
+    }),
+  probeAntigravityAccountCapabilities: (id: number) =>
+    request<AntigravityCapabilityProbeResponse>(`/accounts/${id}/antigravity/capabilities/probe`, {
+      method: 'POST',
+      timeoutMs: 45_000,
+    }),
+  startAntigravityOAuth: (data: AntigravityOAuthStartRequest = {}) =>
+    request<AntigravityOAuthStartResponse>('/accounts/antigravity/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 20_000,
+    }),
+  getAntigravityOAuthStatus: (sessionId: string, signal?: AbortSignal) =>
+    request<AntigravityOAuthStatusResponse>(
+      `/accounts/antigravity/oauth/status?session_id=${encodeURIComponent(sessionId)}`,
+      { signal, timeoutMs: 10_000 },
+    ),
+  completeAntigravityOAuth: (data: AntigravityOAuthCompleteRequest) =>
+    request<AntigravityOAuthCompleteResponse>('/accounts/antigravity/oauth/complete', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 15_000,
+    }),
+  cancelAntigravityOAuth: (sessionId: string) =>
+    request<void>(`/accounts/antigravity/oauth/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    }),
+  // Claude Code OAuth：第一步取授权 URL（服务端暂存 state→verifier）。mode=setup_token
+  // 申请长效 Setup Token(仅推理 scope,1 年有效,无 RT)。
+  generateClaudeAuthURL: (mode: ClaudeAuthKind = 'oauth') =>
+    request<ClaudeAuthURLResponse>('/accounts/claude/oauth/auth-url', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+      timeoutMs: 15_000,
+    }),
+  // claude.ai sessionKey(cookie)一键换号:服务端代跑 OAuth 三步。
+  exchangeClaudeSessionKey: (data: ClaudeSessionKeyExchangeRequest) =>
+    request<ClaudeAddAccountResponse>('/accounts/claude/oauth/exchange-session-key', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 120_000,
+    }),
+  // 批量粘贴 sk-ant-oat01- Setup Token。
+  importClaudeSetupTokens: (data: ClaudeSetupTokenImportRequest) =>
+    request<ClaudeImportBundleResponse>('/accounts/claude/import-setup-tokens', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 120_000,
+    }),
+  // 第二步：用 state+code 换取 token 并入库（可选从代理池分配代理）。
+  exchangeClaudeOAuthCode: (data: ClaudeExchangeCodeRequest) =>
+    request<ClaudeAddAccountResponse>('/accounts/claude/oauth/exchange-code', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 90_000,
+    }),
+  // Claude 凭据导入：OAuth、Setup Token 或 Base URL + API Key。
+  importClaudeToken: (data: ClaudeImportTokenRequest) =>
+    request<ClaudeAddAccountResponse>('/accounts/claude/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 60_000,
+    }),
+  /** Import a versioned Claude credential object or bundle. */
+  importClaudeCredentialBundle: (
+    data: ClaudeCredentialExportEntry | ClaudeCredentialExportEntry[] | { accounts: ClaudeCredentialExportEntry[] },
+  ) =>
+    request<ClaudeAddAccountResponse | ClaudeImportBundleResponse>('/accounts/claude/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 120_000,
+    }),
+  /** Download one Claude JSON credential or a ZIP for multiple accounts. */
+  exportClaudeAccounts: (ids?: number[], filter: 'all' | 'healthy' = 'all', format: 'auto' | 'json' | 'zip' = 'auto') => {
+    const params = new URLSearchParams({ filter, format })
+    if (ids && ids.length > 0) params.set('ids', ids.join(','))
+    return requestNamedBlob(`/accounts/claude/export?${params.toString()}`)
+  },
+  refreshClaudeModels: (id: number) =>
+    request<{ message: string; models: string[]; count: number }>(`/accounts/${id}/claude/models`, {
+      method: 'POST',
+      timeoutMs: 30_000,
+    }),
+  refreshAllClaudeModels: () =>
+    request<{ message: string; refreshed: number; failed: number; model_count: number }>('/accounts/claude/models/refresh', {
+      method: 'POST',
+      timeoutMs: 60_000,
+    }),
+  /** 导入 kiro.rs credentials.json / Kiro IDE kiro-auth-token.json / Kiro Account Manager 导出，自动识别格式。 */
+  importKiroAccounts: (data: { content: string; name?: string; proxy_url?: string; use_proxy_pool?: boolean }) =>
+    request<KiroImportResponse>('/accounts/kiro/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 180_000,
+    }),
+  exportKiroAccounts: (format: 'kam' | 'kiro-rs', ids?: number[]) => {
+    const params = new URLSearchParams({ format })
+    if (ids && ids.length > 0) params.set('ids', ids.join(','))
+    return requestNamedBlob(`/accounts/kiro/export?${params.toString()}`)
+  },
+  startKiroSocialLogin: (data: { name?: string; proxy_url?: string; use_proxy_pool?: boolean }) =>
+    request<{ auth_url: string; session: string; redirect_uri: string }>('/accounts/kiro/social/auth-url', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  finishKiroSocialLogin: (data: { session: string; callback_url: string }) =>
+    request<{ status: string; id: number; email?: string; warnings?: string[] }>('/accounts/kiro/social/exchange', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 60_000,
+    }),
+  startKiroDeviceLogin: (data: { start_url?: string; region?: string; name?: string; proxy_url?: string; use_proxy_pool?: boolean }) =>
+    request<KiroDeviceLoginStart>('/accounts/kiro/device/start', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  pollKiroDeviceLogin: (session: string) =>
+    request<{ status: 'pending' | 'completed'; id?: number; email?: string; warnings?: string[] }>('/accounts/kiro/device/poll', {
+      method: 'POST',
+      body: JSON.stringify({ session }),
+      timeoutMs: 60_000,
+    }),
+  syncKiroAccount: (id: number) =>
+    request<{ usage?: KiroUsageSnapshot; models?: string[] }>(`/accounts/${id}/kiro/sync`, {
+      method: 'POST',
+      timeoutMs: 60_000,
+    }),
+  syncAllKiroAccounts: () =>
+    request<{ refreshed: number; failed: number }>('/accounts/kiro/sync', {
+      method: 'POST',
+      timeoutMs: 180_000,
+    }),
+  fetchOpenCodeModels: (data: OpenCodeModelPreviewRequest, signal?: AbortSignal) =>
+    request<{ models: string[] }>('/accounts/opencode/models', { method: 'POST', body: JSON.stringify(data), signal }),
+  addOpenCodeAccount: (data: {
+    name?: string
+    email?: string
+    api_key: string
+    mode?: OpenCodeMode
+    base_url?: string
+    anthropic_base_url?: string
+    proxy_url?: string
+    models?: string[]
+    model_mapping?: string
+    protocol_rules?: OpenCodeProtocolRule[]
+    custom_headers?: Record<string, string>
+    auto_sync?: boolean
+  }) =>
+    request<{ id: number; name: string; mode: string; models: number; warnings?: string[] }>('/accounts/opencode', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 60_000,
+    }),
+  updateOpenCodeAccount: (
+    id: number,
+    data: {
+      name?: string
+      email?: string
+      api_key?: string
+      mode?: OpenCodeMode
+      base_url?: string
+      anthropic_base_url?: string
+      proxy_url?: string
+      models?: string[]
+      model_mapping?: string
+      protocol_rules?: OpenCodeProtocolRule[]
+      clear_protocol_rules?: boolean
+      custom_headers?: Record<string, string>
+    },
+  ) =>
+    request<{ id: number; updated: boolean }>(`/accounts/${id}/opencode`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+      timeoutMs: 30_000,
+    }),
+  importOpenCodeAccounts: (data: {
+    content: string | unknown
+    mode?: OpenCodeMode
+    base_url?: string
+    anthropic_base_url?: string
+    proxy_url?: string
+    auto_sync?: boolean
+  }) =>
+    request<OpenCodeImportResponse>('/accounts/opencode/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 180_000,
+    }),
+  exportOpenCodeAccounts: (ids?: number[]) => {
+    const params = new URLSearchParams()
+    if (ids && ids.length > 0) params.set('ids', ids.join(','))
+    const qs = params.toString()
+    return requestNamedBlob(`/accounts/opencode/export${qs ? `?${qs}` : ''}`)
+  },
+  syncOpenCodeAccount: (id: number) =>
+    request<{ id: number; mode: string; models: string[]; usage?: OpenCodeUsageSnapshot; warnings?: string[] }>(
+      `/accounts/${id}/opencode/sync`,
+      { method: 'POST', timeoutMs: 60_000 },
+    ),
+  syncAllOpenCodeAccounts: () =>
+    request<{
+      total: number
+      succeeded: number
+      failed: number
+      results: Array<{ id: number; name: string; success: boolean; models?: number; error?: string; warnings?: string[] }>
+    }>('/accounts/opencode/sync', { method: 'POST', timeoutMs: 180_000 }),
+  getKiroSettings: () => request<KiroSettings>('/settings/kiro'),
+  updateKiroSettings: (patch: Partial<KiroSettings>) =>
+    request<KiroSettings>('/settings/kiro', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
   refreshAllModels: () =>
     request<RefreshAllModelsResponse>('/models/refresh-all', {
       method: 'POST',
@@ -730,7 +1088,7 @@ export const api = {
   // 清空 Codex 账号的显式白名单后使用其套餐默认规则。
   updateAccountModels: (id: number, models: string[]) =>
     request<{ models: string[] }>(`/accounts/${id}/models`, { method: 'PATCH', body: JSON.stringify({ models }) }),
-  // When the automatic sync mode applies and no manual override exists, the backend saves the list and returns saved=true.
+  // 自动同步模式适用且没有手工覆盖时，后端会同步保存并返回 saved=true。
   syncAccountModelsUpstream: (id: number) =>
     request<{ models: string[]; saved?: boolean }>(`/accounts/${id}/models/sync-upstream`, { method: 'POST' }),
   // 用账号自身凭据并发探测系统文本模型(已排除 image),返回确认可用的模型及每个模型的判定明细。只读不落库。
@@ -840,6 +1198,38 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ids }),
     }),
+  getVisibleChannels: () => request<VisibleChannelsSettings>('/settings/visible-channels'),
+  updateVisibleChannels: (channels: readonly UpstreamChannel[]) =>
+    request<VisibleChannelsSettings>('/settings/visible-channels', {
+      method: 'PUT',
+      body: JSON.stringify({ channels }),
+    }),
+  getAntigravitySettings: () => request<AntigravitySettingsResponse>('/settings/antigravity'),
+  updateAntigravitySettings: (patch: {
+    model_redirects?: Record<string, string>
+    redirect_overrides_effort?: boolean
+    expose_thoughts?: boolean
+    quota_refresh_enabled?: boolean
+    quota_refresh_interval_minutes?: number
+    quota_gate_enabled?: boolean
+    expiry_priority_enabled?: boolean
+    expiry_priority_horizon_hours?: number
+  }) =>
+    request<AntigravitySettingsResponse>('/settings/antigravity', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  clearAntigravityQuota: (ids: number[]) =>
+    request<AntigravityQuotaClearResponse>('/accounts/antigravity/quota/clear', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids: ids }),
+    }),
+  getChannelTestSettings: () => request<ChannelTestSettingsResponse>('/settings/channel-tests'),
+  updateChannelTestSettings: (patch: Partial<Record<'antigravity' | 'claude' | 'kiro' | 'opencode', Partial<ChannelTestSettings>>>) =>
+    request<ChannelTestSettingsResponse>('/settings/channel-tests', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
   getInviteGuideSettings: () => request<{ enabled: boolean }>('/settings/invite-guide'),
   updateInviteGuideSettings: (enabled: boolean) =>
     request<{ enabled: boolean }>('/settings/invite-guide', {
@@ -892,7 +1282,8 @@ export const api = {
     request<MessageResponse>(`/prompt-filter/newapi-bindings/${apiKeyId}`, { method: 'DELETE' }),
   getOpsOverview: (signal?: AbortSignal) => request<OpsOverviewResponse>('/ops/overview', { signal }),
   getRuntimeStatus: () => request<RuntimeStatusResponse>('/runtime-status'),
-  getSystemUpdate: () => request<SystemUpdateInfo>('/system/update', { timeoutMs: 20_000 }),
+  getSystemUpdate: (options?: { force?: boolean }) =>
+    request<SystemUpdateInfo>(options?.force ? '/system/update?force=1' : '/system/update', { timeoutMs: 20_000 }),
   performSystemUpdate: () =>
     // 后端下载上游二进制最长约 10 分钟,客户端给到 11 分钟兜底:既不会误伤慢下载,
     // 又能保证请求最终有界返回,不会无限期卡在“更新中”。
@@ -1002,18 +1393,12 @@ export const api = {
     const searchParams = buildUsageLogSearchParams(params)
     return request<OpsErrorSummary>(`/usage/logs/error-summary?${searchParams.toString()}`)
   },
-  getChartData: (params: {
-    start: string
-    end: string
+  getChartData: (params: UsageLogQueryParams & {
     bucketMinutes: number
-    channel?: string
     signal?: AbortSignal
   }) => {
-    const searchParams = new URLSearchParams()
-    searchParams.set('start', params.start)
-    searchParams.set('end', params.end)
+    const searchParams = buildUsageLogSearchParams(params)
     searchParams.set('bucket_minutes', String(params.bucketMinutes))
-    if (params.channel) searchParams.set('channel', params.channel)
     return request<ChartAggregation>(`/usage/chart-data?${searchParams.toString()}`, {
       signal: params.signal,
     })
@@ -1143,6 +1528,32 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  listPromptRequests: (before: number, signal?: AbortSignal) =>
+    request<PromptRequestPage>(`/prompt-filter/requests?before=${before}`, { signal }),
+  listPromptRequestConversations: (before: number, signal?: AbortSignal) =>
+    request<PromptRequestConversationPage>(`/prompt-filter/request-conversations?before=${before}`, { signal }),
+  listPromptRequestRounds: (id: number, before: number, signal?: AbortSignal) =>
+    request<PromptRequestRoundPage>(`/prompt-filter/request-conversations/${id}?before=${before}`, { signal }),
+  listPromptRequestTasks: (id: number, before: number, signal?: AbortSignal, live = false) =>
+    request<PromptRequestTaskPage>(`/prompt-filter/request-conversations/${id}/tasks?before=${before}${live ? '&live=1' : ''}`, { signal }),
+  getPromptRequestTask: (id: number, signal?: AbortSignal) =>
+    request<PromptRequestTaskDetail>(`/prompt-filter/request-tasks/${id}`, { signal }),
+  updatePromptRequestRetention: (days: number) =>
+    request<{ retention_days: number }>('/prompt-filter/requests/retention', {
+      method: 'PUT',
+      body: JSON.stringify({ retention_days: days }),
+    }),
+  getPromptRequestKeyExclusions: (signal?: AbortSignal) =>
+    request<{ keys: PromptRequestKeyRecording[] }>('/prompt-filter/requests/key-exclusions', { signal }),
+  updatePromptRequestKeyExclusions: (excludedKeyIDs: number[]) =>
+    request<{ keys: PromptRequestKeyRecording[] }>('/prompt-filter/requests/key-exclusions', {
+      method: 'PUT',
+      body: JSON.stringify({ excluded_key_ids: excludedKeyIDs }),
+    }),
+  getPromptRequest: (id: number, signal?: AbortSignal) =>
+    request<PromptRequestDetail>(`/prompt-filter/requests/${id}`, { signal }),
+  getPromptRequestImage: (id: number, index: number, signal?: AbortSignal) =>
+    requestBlob(`/prompt-filter/requests/${id}/images/${index}`, { signal }),
   getPromptFilterLogs: (params: number | { page?: number; pageSize?: number; limit?: number; source?: string; action?: string; endpoint?: string; model?: string; apiKeyId?: string; q?: string; reviewed?: boolean; reviewResult?: string } = 100) => {
     const search = new URLSearchParams()
     if (typeof params === 'number') {
@@ -1359,7 +1770,11 @@ export const api = {
   updateModelTraceBank: () =>
     request<ModelTraceBankUpdateResult>('/modeltrace/bank/update', { method: 'POST', timeoutMs: 120_000 }),
   resetModelTraceBank: () => request<ModelTraceBankStatus>('/modeltrace/bank', { method: 'DELETE' }),
-	updateOfficialPricingSyncConfig: (config: Pick<OfficialPricingSyncConfig, 'enabled' | 'interval_minutes' | 'include_openai'>) =>
+  getIPGeoDatabase: () => request<IPGeoDatabaseStatus>('/ip-geo'),
+  updateIPGeoDatabase: (url: string) =>
+    request<IPGeoDatabaseUpdateResult>('/ip-geo/update', { method: 'POST', body: JSON.stringify({ url }), timeoutMs: 270_000 }),
+  deleteIPGeoDatabase: () => request<IPGeoDatabaseStatus>('/ip-geo', { method: 'DELETE' }),
+	updateOfficialPricingSyncConfig: (config: Pick<OfficialPricingSyncConfig, 'enabled' | 'interval_minutes' | 'include_openai' | 'include_grok' | 'include_claude'>) =>
 		request<OfficialPricingSyncConfig>('/model-pricing/official-sync/config', {
 			method: 'PUT',
 			body: JSON.stringify(config),

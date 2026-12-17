@@ -388,7 +388,11 @@ func writeContinuousRetryTimeoutResponse(c *gin.Context, protocol continuousRetr
 	if c.Writer != nil && c.Writer.Written() {
 		return true
 	}
-	c.JSON(http.StatusGatewayTimeout, ErrUpstreamTimeout(errContinuousRetryDeadlineExceeded).ToGinH())
+	if protocol == continuousRetryProtocolAnthropic {
+		c.JSON(http.StatusGatewayTimeout, gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": clientMessage(c, continuousRetryTimeoutMessage)}})
+		return true
+	}
+	c.JSON(http.StatusGatewayTimeout, ErrUpstreamTimeout(errContinuousRetryDeadlineExceeded).ToGinHFor(c))
 	return true
 }
 
@@ -401,6 +405,11 @@ func writeContinuousRetryLastFailure(c *gin.Context, protocol continuousRetryHTT
 	if message == "" {
 		message = fmt.Sprintf("Upstream returned HTTP %d", status)
 	}
+	if protocol == continuousRetryProtocolGemini {
+		writeGeminiNativeError(c, status, message)
+		return
+	}
+	message = clientMessage(c, message)
 	code := fmt.Sprintf("upstream_%d", status)
 	if retryKeepaliveCommitted(c) {
 		var payload []byte
@@ -422,7 +431,7 @@ func writeContinuousRetryLastFailure(c *gin.Context, protocol continuousRetryHTT
 		if contentType == "" {
 			contentType = "application/json"
 		}
-		c.Data(status, contentType, failure.body)
+		c.Data(status, contentType, localizeGatewayErrorBody(c, failure.body))
 		return
 	}
 	c.JSON(status, gin.H{"error": gin.H{"message": message, "type": ErrorTypeUpstreamError, "code": code}})

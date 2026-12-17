@@ -99,6 +99,10 @@ func TestIntelligenceCheckQuotaHold(t *testing.T) {
 		{name: "spark window full", policy: DispatchPolicySpark, held: true, until: in(4 * time.Hour), setup: func(a *Account) {
 			a.UsagePercentSpark, a.UsagePercentSparkValid, a.ResetSparkAt = 100, true, in(4*time.Hour)
 		}},
+		{name: "grok billing exhausted", held: true, setup: func(a *Account) {
+			a.UpstreamType = UpstreamGrok
+			a.GrokBillingExhausted, a.GrokBillingExpiresAt = true, in(time.Hour)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := &Account{DBID: 1, AccessToken: "test", Status: StatusReady, HealthTier: HealthTierHealthy}

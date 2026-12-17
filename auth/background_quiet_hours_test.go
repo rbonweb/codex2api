@@ -19,14 +19,12 @@ func TestBackgroundQuietHoursBoundaries(t *testing.T) {
 		paused bool
 		next   string
 	}{
-		// Periods are daily UTC intervals: 23:00-08:00 (the first two overlap) and 12:00-13:00.
-		{"2026-11-16T22:59:59Z", false, "2026-11-16T22:59:59Z"},
-		{"2026-11-16T23:00:00Z", true, "2026-11-17T08:00:00Z"},
-		{"2026-11-17T00:00:00Z", true, "2026-11-17T08:00:00Z"},
-		{"2026-11-17T07:30:00Z", true, "2026-11-17T08:00:00Z"},
-		{"2026-11-17T08:00:00Z", false, "2026-11-17T08:00:00Z"},
-		{"2026-11-17T12:00:00Z", true, "2026-11-17T13:00:00Z"},
-		{"2026-11-17T13:00:00Z", false, "2026-11-17T13:00:00Z"},
+		{"2026-11-16T14:59:59Z", false, "2026-11-16T14:59:59Z"},
+		{"2026-11-16T15:00:00Z", true, "2026-11-17T00:00:00Z"},
+		{"2026-11-16T23:00:00Z", true, "2026-11-17T00:00:00Z"},
+		{"2026-11-17T00:00:00Z", false, "2026-11-17T00:00:00Z"},
+		{"2026-11-17T04:00:00Z", true, "2026-11-17T05:00:00Z"},
+		{"2026-11-17T05:00:00Z", false, "2026-11-17T05:00:00Z"},
 	} {
 		now, _ := time.Parse(time.RFC3339, tc.utc)
 		if got := s.BackgroundInspectionPaused(now.In(time.FixedZone("host", -7*3600))); got != tc.paused {

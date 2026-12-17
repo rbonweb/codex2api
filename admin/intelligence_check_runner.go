@@ -112,7 +112,7 @@ func (h *Handler) runIntelligenceCheck(parent context.Context, run database.Inte
 	// the limit was known is not sent; an explicit manual check still is.
 	if result.Error == "" && run.Source == "automatic" {
 		if _, held := h.intelligenceQuotaHold(account, run.Model); held {
-			result.Error = "Account rate limited or out of quota; this automatic check was skipped"
+			result.Error = "账号限流或额度耗尽，已跳过本次自动检测"
 			result.Interrupted = true
 		}
 	}
@@ -120,7 +120,7 @@ func (h *Handler) runIntelligenceCheck(parent context.Context, run database.Inte
 		result = h.executeIntelligenceCheck(ctx, account, run.Model, run.ReasoningEffort, run.Question.Prompt)
 		if result.Error != "" && !result.Interrupted && !result.CredentialRejected {
 			if _, held := h.intelligenceQuotaHold(account, run.Model); held {
-				result.Error = "Account rate limited or out of quota; this check is not counted: " + result.Error
+				result.Error = "账号限流或额度耗尽，本次检测不计入结果：" + result.Error
 				result.Interrupted = true
 			}
 		}

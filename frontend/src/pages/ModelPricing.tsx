@@ -1,3 +1,4 @@
+import { isAstra63 } from '../lib/astra'
 import { isImage25Model } from '../lib/imageStudioModels'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -7,6 +8,7 @@ import {
   Check,
   ChevronDown,
   CloudDownload,
+  Copy,
   Link2,
   Loader2,
   RotateCcw,
@@ -37,12 +39,14 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SegmentedPillGroup } from '@/components/ui/segmented-pill-group'
 import { DraftNumberInput } from '@/components/ui/draft-number-input'
-import { supportsImageBilling } from '../lib/imageBilling'
+import { GlideMenu, PixelLoader, ValuePill } from '@/components/ui/beautiful'
+import { mediaBillingUnit, supportsImageBilling, type MediaBillingUnit } from '../lib/imageBilling'
 import { cn } from '@/lib/utils'
 import { useToast } from '../hooks/useToast'
 import { postAdminSSE } from '../hooks/useOperationProgress'
 import { applyModelRefreshEvent, readModelRefreshSSE, type ModelRefreshProgress } from '../lib/modelRefreshStream'
 import { getErrorMessage } from '../utils/error'
+import { copyTextToClipboard } from '../utils/copyTextToClipboard'
 import type { ModelPricingOverride, OfficialPricingSyncConfig, UserBillingMode } from '@/types'
 import {
   buildModelPricingPreview,
@@ -58,12 +62,19 @@ type Row = {
   is_alias?: boolean
 }
 type SourceFilter = 'all' | 'custom' | 'synced' | 'default' | 'unsaved'
-type ChannelFilter = 'all' | 'codex'
-const CHANNEL_ORDER: Array<Exclude<ChannelFilter, 'all'>> = ['codex']
+type ChannelFilter = 'all' | 'codex' | 'claude' | 'grok' | 'antigravity' | 'kiro' | 'opencode'
+const CHANNEL_ORDER: Array<Exclude<ChannelFilter, 'all'>> = ['codex', 'claude', 'grok', 'antigravity', 'kiro', 'opencode']
 const CHANNEL_LABEL: Record<Exclude<ChannelFilter, 'all'>, string> = {
   codex: 'Codex',
+  grok: 'Grok',
+  antigravity: 'Antigravity',
+  claude: 'Claude',
+  kiro: 'Kiro',
+  opencode: 'OpenCode',
 }
-function rowChannel(_r: Row): Exclude<ChannelFilter, 'all'> {
+function rowChannel(r: Row): Exclude<ChannelFilter, 'all'> {
+  const c = (r.channel || '').toLowerCase()
+  if (c === 'grok' || c === 'antigravity' || c === 'claude' || c === 'kiro' || c === 'opencode') return c
   return 'codex'
 }
 // 已见过的模型集(localStorage):用于给新出现的模型打"新"标。首次加载会播种、不标新。
@@ -101,6 +112,12 @@ const PRIMARY_FIELDS: FieldDef[] = [
   { key: 'cache_write_5m', labelKey: 'settings.pricing.cacheWrite5m', shortKey: 'settings.pricing.shortCacheWrite5m', tone: 'neutral' },
   { key: 'cache_write_1h', labelKey: 'settings.pricing.cacheWrite1h', shortKey: 'settings.pricing.shortCacheWrite1h', tone: 'neutral' },
 ]
+
+const ASTRA_PRIMARY_FIELDS: FieldDef[] = PRIMARY_FIELDS.map(field => {
+  if (field.key === 'cache_write_5m') return { ...field, labelKey: 'settings.pricing.cacheWrite30m', shortKey: 'settings.pricing.shortCacheWrite30m' }
+  if (field.key === 'cache_write_1h') return { ...field, labelKey: 'settings.pricing.cacheWrite12h', shortKey: 'settings.pricing.shortCacheWrite12h' }
+  return field
+})
 
 const IMAGE_FIELDS: FieldDef[] = [
   { key: 'image_input', labelKey: 'settings.pricing.imageInput', shortKey: 'settings.pricing.imageInput', tone: 'neutral' },
@@ -166,7 +183,7 @@ function getOutputMultiplier(input: number, output: number): string | null {
   return ratio.toFixed(1).replace(/\.0$/, '')
 }
 
-const PREFERRED_MODEL_ORDER = ['gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'] as const
+const PREFERRED_MODEL_ORDER = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'] as const
 
 function modelPreferredRank(model: string): number {
   const lower = model.trim().toLowerCase()
@@ -284,9 +301,9 @@ function formatPreviewRate(rate: PricingPreviewRate) {
   return `$${formatPriceDisplay(rate.input)} / $${formatPriceDisplay(rate.cached)} / $${formatPriceDisplay(rate.output)}`
 }
 
-function BillingRulePreview({ pricing }: { pricing: ModelPricingOverride }) {
+function BillingRulePreview({ pricing, model }: { pricing: ModelPricingOverride; model: string }) {
   const { t } = useTranslation()
-  const preview = buildModelPricingPreview(pricing)
+  const preview = buildModelPricingPreview(pricing, model)
   const rates = [
     { key: 'standard', label: 'settings.pricing.standardRate', rate: preview.standard },
     ...(preview.image ? [{ key: 'image', label: 'settings.pricing.imageRate', rate: preview.image }] : []),
@@ -315,9 +332,8 @@ function ModelRefreshProgressPanel({ progress, running }: { progress: ModelRefre
   const channels = CHANNEL_ORDER.filter((c) => progress[c]).map((c) => progress[c])
   if (channels.length === 0) {
     return (
-      <div className="flex items-center gap-2 rounded-xl border border-sky-500/20 bg-sky-500/5 p-3 text-xs text-sky-700 dark:text-sky-300">
-        <Loader2 className="size-3.5 animate-spin" />
-        {t('settings.pricing.refreshStarting')}
+      <div className="flex items-center gap-2.5 rounded-xl border border-sky-500/20 bg-sky-500/5 p-3 text-xs text-sky-700 dark:text-sky-300">
+        <PixelLoader mode="drive" size="sm" label={t('settings.pricing.refreshStarting')} />
       </div>
     )
   }
@@ -508,6 +524,12 @@ function PricingModelRow({ row: r, draft, expanded, advancedOpen, busy, isNew, h
   onDiscard: () => void
 }) {
   const { t } = useTranslation()
+  const { showToast } = useToast()
+  const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+  }, [])
   const dirty = isDirty(draft, r.pricing)
   const advDirty = isAdvancedDirty(draft, r.pricing)
   const source = sourceMeta(r.source)
@@ -517,7 +539,8 @@ function PricingModelRow({ row: r, draft, expanded, advancedOpen, busy, isNew, h
   const pricingModel = (r.canonical_model?.trim() || r.model.trim()).toLowerCase()
   const imageModel = supportsImageBilling(pricingModel)
   const perImage = imageModel && draft.user_billing_mode === 'per_image'
-  const primaryFields = imageModel ? [...PRIMARY_FIELDS.filter(field => !field.key.startsWith('cache_write')), ...(isImage25Model(pricingModel) ? IMAGE_FIELDS : [])] : PRIMARY_FIELDS
+  const astra = isAstra63(pricingModel)
+  const primaryFields = imageModel ? [...PRIMARY_FIELDS.filter(field => !field.key.startsWith('cache_write')), ...(isImage25Model(pricingModel) ? IMAGE_FIELDS : [])] : astra ? ASTRA_PRIMARY_FIELDS : PRIMARY_FIELDS
   const supportsLongContextPricing = !imageModel
   const advancedFields = imageModel ? [] : supportsLongContextPricing ? ADVANCED_FIELDS : ADVANCED_FIELDS.filter(field => !field.key.includes('_long'))
   const hasLongContextPricing = supportsLongContextPricing && (normalizePrice(draft.long_context_threshold_tokens) > 0 || normalizePrice(draft.input_long) > 0 || normalizePrice(draft.cached_input_long) > 0 || normalizePrice(draft.output_long) > 0)
@@ -529,16 +552,55 @@ function PricingModelRow({ row: r, draft, expanded, advancedOpen, busy, isNew, h
   const editorId = `pricing-editor-${encodeURIComponent(r.model)}`
   const advancedId = `${editorId}-advanced`
   const priceInput = (field: FieldDef, dense = false) => <PriceField key={field.key} field={field} dense={dense} value={normalizePrice(draft[field.key])} savedValue={normalizePrice(r.pricing[field.key])} changed={normalizePrice(draft[field.key]) !== normalizePrice(r.pricing[field.key])} onChange={next => onFieldChange(field.key, next)} onRevert={() => onRevertField(field.key)} />
+  const handleCopyModelId = async () => {
+    try {
+      await copyTextToClipboard(r.model)
+      setCopied(true)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500)
+      showToast(t('common.copied'))
+    } catch {
+      showToast(t('common.copyFailed'), 'error')
+    }
+  }
 
   return (
     <article id={`pricing-row-${r.model.toLowerCase()}`} data-model={r.model} aria-label={r.model} className={cn('pricing-model-row', expanded && 'is-expanded', dirty && 'is-dirty', highlighted && 'is-highlighted')}>
-      <button type="button" className="pricing-row-summary" onClick={onToggle} aria-expanded={expanded} aria-controls={editorId} aria-describedby={`${editorId}-summary`} aria-label={t('settings.pricing.editModel', { model: r.model })}>
+      <div className="pricing-row-summary">
+        <button
+          type="button"
+          className="pricing-row-summary-hit"
+          onClick={onToggle}
+          aria-expanded={expanded}
+          aria-controls={editorId}
+          aria-describedby={`${editorId}-summary`}
+          aria-label={t('settings.pricing.editModel', { model: r.model })}
+        />
         <span className="pricing-model-identity">
           <ModelLogo model={r.model} size={34} variant="ring" />
           <span className="pricing-model-copy">
-            <span className="pricing-model-name">{r.model}{isNew && <span className="pricing-new-badge">{t('settings.pricing.newBadge')}</span>}</span>
+            <span className="pricing-model-name">
+              {r.model}
+              <button
+                type="button"
+                className={cn('pricing-model-copy-btn', copied && 'is-copied')}
+                onClick={() => void handleCopyModelId()}
+                title={t('settings.pricing.copyModelId')}
+                aria-label={t('settings.pricing.copyModelIdOf', { model: r.model })}
+              >
+                {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+              </button>
+              {isNew && <span className="pricing-new-badge">{t('settings.pricing.newBadge')}</span>}
+            </span>
             <span className="pricing-model-meta">
               <span className={cn('pricing-source-badge', source.className)}><i className={source.dot} />{t(source.labelKey)}</span>
+              {!mediaUnit && !imageModel && (normalizePrice(draft.cache_write_5m) > 0 || normalizePrice(draft.cache_write_1h) > 0) && (
+                <span className="pricing-cache-write-chip">
+                  {normalizePrice(draft.cache_write_5m) > 0 && `${astra ? '30m' : '5m'} $${formatPriceDisplay(normalizePrice(draft.cache_write_5m))}`}
+                  {normalizePrice(draft.cache_write_5m) > 0 && normalizePrice(draft.cache_write_1h) > 0 && ' · '}
+                  {normalizePrice(draft.cache_write_1h) > 0 && `${astra ? '12h' : '1h'} $${formatPriceDisplay(normalizePrice(draft.cache_write_1h))}`}
+                </span>
+              )}
               {r.is_alias && r.canonical_model && <span className="pricing-alias" title={t('settings.pricing.aliasOf', { model: r.canonical_model })}><Link2 size={11} aria-hidden="true" />{r.canonical_model}</span>}
               {dirty && <span className="pricing-dirty-label"><span />{t('settings.pricing.unsaved')}</span>}
             </span>
@@ -552,8 +614,8 @@ function PricingModelRow({ row: r, draft, expanded, advancedOpen, busy, isNew, h
           </span>
         )}
         <span className="pricing-row-edit"><span>{t(expanded ? 'settings.pricing.closeEditor' : 'settings.pricing.editPrices')}</span><ChevronDown size={16} className={expanded ? 'is-open' : ''} aria-hidden="true" /></span>
-        <span id={`${editorId}-summary`} className="sr-only">{perImage ? `${t('settings.pricing.imageBilling.unitPrice')}: $${formatPriceDisplay(normalizePrice(draft.image_unit_price))}` : t('settings.pricing.summaryPrices', { input: formatPriceDisplay(inputVal), cached: formatPriceDisplay(normalizePrice(draft.cached_input)), output: formatPriceDisplay(outputVal) })}. {t(source.labelKey)}. {dirty ? t('settings.pricing.unsaved') : ''} {isNew ? t('settings.pricing.newBadge') : ''} {r.is_alias && r.canonical_model ? t('settings.pricing.aliasOf', { model: r.canonical_model }) : ''}</span>
-      </button>
+        <span id={`${editorId}-summary`} className="sr-only">{mediaUnit ? `${t('settings.pricing.mediaBilling.upstreamCost')}: ${normalizePrice(draft.media_unit_cost) > 0 ? `$${formatPriceDisplay(normalizePrice(draft.media_unit_cost))}${t(mediaCostUnitKey(mediaUnit))}` : t('settings.pricing.mediaBilling.unpriced')}` : perImage ? `${t('settings.pricing.imageBilling.unitPrice')}: $${formatPriceDisplay(normalizePrice(draft.image_unit_price))}` : t('settings.pricing.summaryPrices', { input: formatPriceDisplay(inputVal), cached: formatPriceDisplay(normalizePrice(draft.cached_input)), output: formatPriceDisplay(outputVal) })}. {t(source.labelKey)}. {dirty ? t('settings.pricing.unsaved') : ''} {isNew ? t('settings.pricing.newBadge') : ''} {r.is_alias && r.canonical_model ? t('settings.pricing.aliasOf', { model: r.canonical_model }) : ''}</span>
+      </div>
       <div id={editorId} hidden={!expanded}>
         {expanded && (
           <div className="pricing-editor">
@@ -583,8 +645,8 @@ function PricingModelRow({ row: r, draft, expanded, advancedOpen, busy, isNew, h
                   </div>
                 )}
               </fieldset>
-              <BillingRulePreview pricing={draft} />
-            </div>
+              <BillingRulePreview pricing={draft} model={pricingModel} />
+            </div>}
             <div className="pricing-editor-footer">
               <div className="pricing-editor-notes">{r.is_alias && r.canonical_model ? <span><Link2 size={13} aria-hidden="true" />{t('settings.pricing.aliasOf', { model: r.canonical_model })}</span> : <span><Check size={13} aria-hidden="true" />{t(source.labelKey)}</span>}{multiplier && <span>{t('settings.pricing.outputRatio', { ratio: multiplier })}</span>}</div>
               <div className="pricing-editor-actions">
@@ -798,7 +860,7 @@ export default function ModelPricing() {
 
   // 各 provider(渠道)模型数量:仅当存在多于一个渠道时才显示渠道过滤条。
   const channelCounts = useMemo(() => {
-    const m: Record<string, number> = { codex: 0 }
+    const m: Record<string, number> = { codex: 0, grok: 0, antigravity: 0, claude: 0, kiro: 0, opencode: 0 }
     for (const r of rows) m[rowChannel(r)] += 1
     return m
   }, [rows])
@@ -952,26 +1014,82 @@ export default function ModelPricing() {
       <StateShell variant="page" loading={loading && rows.length === 0} error={loadError && rows.length === 0 ? loadError : null} onRetry={() => void load()}>
         <div className="pricing-overview">
           <div className="pricing-metrics" role="group" aria-label={t('settings.pricing.sourceFilterLabel')}>
-            {metricItems.map(({ id, label, sub, value, icon: Icon }) => (
-              <button key={id} type="button" className="pricing-metric" data-source={id} aria-pressed={sourceFilter === id} onClick={() => setSourceFilter(id)}>
-                <span className="pricing-metric-icon"><Icon size={18} strokeWidth={1.6} aria-hidden="true" /></span>
-                <span className="pricing-metric-content"><span>{t(`settings.pricing.${label}`)}</span><strong>{value}<small>{t('settings.pricing.modelsUnit')}</small></strong><span className="pricing-metric-caption">{t(`settings.pricing.${sub}`)}</span></span>
-                <span className="pricing-metric-bar" aria-hidden="true"><i style={{ width: `${counts.total ? value / counts.total * 100 : 0}%` }} /></span>
-              </button>
-            ))}
+            {metricItems.map(({ id, label, sub, value, icon: Icon }) => {
+              const pct = counts.total ? Math.round((value / counts.total) * 100) : 0
+              return (
+                <button key={id} type="button" className="pricing-metric" data-source={id} aria-pressed={sourceFilter === id} onClick={() => setSourceFilter(id)}>
+                  <span className="pricing-metric-top">
+                    <span className="pricing-metric-icon"><Icon size={18} strokeWidth={1.7} aria-hidden="true" /></span>
+                    <span className="pricing-metric-share">{pct}%</span>
+                  </span>
+                  <span className="pricing-metric-content">
+                    <span>{t(`settings.pricing.${label}`)}</span>
+                    <strong>{value}<small>{t('settings.pricing.modelsUnit')}</small></strong>
+                    <span className="pricing-metric-caption">{t(`settings.pricing.${sub}`)}</span>
+                  </span>
+                  <span className="pricing-metric-bar" aria-hidden="true"><i style={{ width: `${counts.total ? value / counts.total * 100 : 0}%` }} /></span>
+                </button>
+              )
+            })}
           </div>
-          <div className="pricing-status-strip"><span><Clock3 size={13} aria-hidden="true" />{t(officialConfig.enabled ? 'settings.pricing.autoSyncEnabled' : 'settings.pricing.manualSync')}</span>{officialConfig.last_success_at && <span>{t('settings.pricing.lastOfficialSuccess')} · {new Date(officialConfig.last_success_at).toLocaleString()}</span>}<button type="button" onClick={() => setSyncOpen(true)}>{t('settings.pricing.manageSources')}<ArrowUpRight size={12} aria-hidden="true" /></button></div>
+          <div className="pricing-status-strip">
+            <span>
+              <span className={cn('pricing-status-dot', officialConfig.enabled && 'is-live')} aria-hidden="true" />
+              <Clock3 size={13} aria-hidden="true" />
+              {t(officialConfig.enabled ? 'settings.pricing.autoSyncEnabled' : 'settings.pricing.manualSync')}
+            </span>
+            {officialConfig.last_success_at && <span>{t('settings.pricing.lastOfficialSuccess')} · {new Date(officialConfig.last_success_at).toLocaleString()}</span>}
+            <button type="button" onClick={() => setSyncOpen(true)}>{t('settings.pricing.manageSources')}<ArrowUpRight size={12} aria-hidden="true" /></button>
+          </div>
         </div>
 
         <section className="pricing-toolbar" aria-label={t('settings.pricing.filtersTitle')}>
           <div className="pricing-toolbar-top">
-            <div className="pricing-list-title"><h3>{t('settings.pricing.priceList')}</h3><span role="status">{t('settings.pricing.listCount', { shown: filteredRows.length, total: counts.total })}</span></div>
-            <div className="pricing-search"><Search size={16} aria-hidden="true" /><Input value={query} onChange={event => setQuery(event.target.value)} placeholder={t('settings.pricing.searchPlaceholder')} aria-label={t('settings.pricing.searchPlaceholder')} />{query && <button type="button" onClick={() => setQuery('')} aria-label={t('settings.pricing.clearSearch')}><X size={14} /></button>}</div>
-            <Button variant="ghost" size="sm" className="pricing-expand-all" onClick={toggleAllAdvanced} aria-label={t(isAllAdvancedExpanded ? 'settings.pricing.collapseAllAdvanced' : 'settings.pricing.expandAllAdvanced')}><ChevronsUpDown className="size-3.5" /><span>{t(isAllAdvancedExpanded ? 'settings.pricing.collapseAllAdvanced' : 'settings.pricing.expandAllAdvanced')}</span></Button>
+            <div className="pricing-list-title">
+              <h3>{t('settings.pricing.priceList')}</h3>
+              <ValuePill tone="primary" className="text-[11px]">
+                <span role="status">{t('settings.pricing.listCount', { shown: filteredRows.length, total: counts.total })}</span>
+              </ValuePill>
+            </div>
+            <div className="pricing-search"><Search size={15} aria-hidden="true" /><Input value={query} onChange={event => setQuery(event.target.value)} placeholder={t('settings.pricing.searchPlaceholder')} aria-label={t('settings.pricing.searchPlaceholder')} />{query && <button type="button" onClick={() => setQuery('')} aria-label={t('settings.pricing.clearSearch')}><X size={14} /></button>}</div>
+            <Button variant="outline" size="sm" className="pricing-expand-all" onClick={toggleAllAdvanced} aria-label={t(isAllAdvancedExpanded ? 'settings.pricing.collapseAllAdvanced' : 'settings.pricing.expandAllAdvanced')}><ChevronsUpDown className="size-3.5" /><span>{t(isAllAdvancedExpanded ? 'settings.pricing.collapseAllAdvanced' : 'settings.pricing.expandAllAdvanced')}</span></Button>
           </div>
           <div className="pricing-filter-layout">
-            {activeChannels.length > 1 && <div className="pricing-filter-section"><span>{t('settings.pricing.channelFilterLabel')}</span><div className="pricing-filter-options" role="group" aria-label={t('settings.pricing.channelFilterLabel')}><button type="button" aria-pressed={channelFilter === 'all'} onClick={() => setChannelFilter('all')}>{t('settings.pricing.filterAll')}<span>{counts.total}</span></button>{activeChannels.map(channel => <button key={channel} type="button" aria-pressed={channelFilter === channel} onClick={() => setChannelFilter(channel)}><ChannelLogo channel={channel} size={14} />{CHANNEL_LABEL[channel]}<span>{channelCounts[channel]}</span></button>)}</div></div>}
-            <div className="pricing-filter-section"><span>{t('settings.pricing.sourceFilterLabel')}</span><div className="pricing-filter-options" role="group" aria-label={t('settings.pricing.sourceFilterLabel')}>{sourceFilters.map(item => <button key={item.id} type="button" aria-pressed={sourceFilter === item.id} data-source={item.id} onClick={() => setSourceFilter(item.id)}>{item.id === 'unsaved' && dirtyCount > 0 && <i className="pricing-dirty-dot" />}{item.label}<span>{item.count}</span></button>)}</div></div>
+            <div className="pricing-filter-row">
+              {activeChannels.length > 1 && (
+                <div className="pricing-filter-section">
+                  <span>{t('settings.pricing.channelFilterLabel')}</span>
+                  <GlideMenu
+                    className="pricing-channel-rail"
+                    indicatorClassName="rounded-[9px]"
+                    aria-label={t('settings.pricing.channelFilterLabel')}
+                  >
+                    <button type="button" data-glide-item="true" className="pricing-channel-pill" aria-pressed={channelFilter === 'all'} onClick={() => setChannelFilter('all')}>
+                      {t('settings.pricing.filterAll')}<small>{counts.total}</small>
+                    </button>
+                    {activeChannels.map(channel => (
+                      <button key={channel} type="button" data-glide-item="true" className="pricing-channel-pill" aria-pressed={channelFilter === channel} onClick={() => setChannelFilter(channel)}>
+                        <ChannelLogo channel={channel} size={14} />{CHANNEL_LABEL[channel]}<small>{channelCounts[channel]}</small>
+                      </button>
+                    ))}
+                  </GlideMenu>
+                </div>
+              )}
+              <div className="pricing-filter-section">
+                <span>{t('settings.pricing.sourceFilterLabel')}</span>
+                <div className="pricing-filter-options" role="group" aria-label={t('settings.pricing.sourceFilterLabel')}>
+                  {sourceFilters.map(item => (
+                    <button key={item.id} type="button" aria-pressed={sourceFilter === item.id} data-source={item.id} onClick={() => setSourceFilter(item.id)}>
+                      {item.id === 'custom' && <i className="pricing-source-dot bg-primary" />}
+                      {item.id === 'synced' && <i className="pricing-source-dot bg-sky-500" />}
+                      {item.id === 'default' && <i className="pricing-source-dot bg-muted-foreground/50" />}
+                      {item.id === 'unsaved' && dirtyCount > 0 && <i className="pricing-dirty-dot" />}
+                      {item.label}<span>{item.count}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
           {(query || sourceFilter !== 'all' || channelFilter !== 'all') && <div className="pricing-active-filters"><ListFilter size={12} aria-hidden="true" /><span>{t('settings.pricing.filteredView')}</span><button type="button" onClick={clearFilters}>{t('settings.pricing.clearFilters')}<X size={12} aria-hidden="true" /></button></div>}
         </section>
@@ -982,7 +1100,12 @@ export default function ModelPricing() {
           <div className="pricing-model-groups">
             {groupedRows.map(group => (
               <section key={group.channel} className="pricing-channel-group" aria-label={CHANNEL_LABEL[group.channel]}>
-                <div className="pricing-channel-heading"><ChannelLogo channel={group.channel} size={18} /><h3>{CHANNEL_LABEL[group.channel]}</h3><span>{group.rows.length}</span><small>{t('settings.pricing.unitHint')}</small></div>
+                <div className="pricing-channel-heading">
+                  <span className="pricing-channel-logo-badge"><ChannelLogo channel={group.channel} size={17} /></span>
+                  <h3>{CHANNEL_LABEL[group.channel]}</h3>
+                  <ValuePill tone="neutral" className="text-[11px]">{group.rows.length}</ValuePill>
+                  <small>{t('settings.pricing.unitHint')}</small>
+                </div>
                 <div className="pricing-column-head" aria-hidden="true"><span>{t('settings.pricing.modelColumn')}</span><span className="pricing-column-rates"><span>{t('settings.pricing.input')}</span><span>{t('settings.pricing.cached')}</span><span>{t('settings.pricing.output')}</span></span><span /></div>
                 {group.rows.map(r => <PricingModelRow key={r.model} row={r} draft={drafts[r.model] ?? {}} expanded={expandedModels[r.model] ?? false} advancedOpen={expandedAdvanced[r.model] ?? false} busy={savingModel === r.model || bulkSaving} isNew={newModels.has(r.model.toLowerCase())} highlighted={jumpedModel === r.model.toLowerCase()} onToggle={() => setExpandedModels(prev => ({ ...prev, [r.model]: !prev[r.model] }))} onToggleAdvanced={() => setExpandedAdvanced(prev => ({ ...prev, [r.model]: !prev[r.model] }))} onFieldChange={(key, value) => {
                   if (key === 'user_billing_mode') setDrafts(prev => ({ ...prev, [r.model]: { ...prev[r.model], user_billing_mode: parseUserBillingMode(value) } }))

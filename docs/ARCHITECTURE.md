@@ -10,6 +10,7 @@
 - [调度系统](#调度系统)
 - [存储层](#存储层)
 - [安全设计](#安全设计)
+- [扩展性设计](#扩展性设计)
 
 ---
 
@@ -17,79 +18,53 @@
 
 ### 整体架构图
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                              客户端 (Client)                                 │
-│  - Web 浏览器 (/admin)                                                       │
-│  - API 调用 (/v1/*)                                                         │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                              入口层 (Ingress)                                │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │  Nginx / 负载均衡器                                                  │   │
-│  │  - SSL 终止                                                        │   │
-│  │  - 静态资源缓存                                                    │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           Codex2API 服务 (Go + Gin)                          │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │  HTTP 路由层                                                        │   │
-│  │  ├── /admin/*     → React SPA (go:embed)                          │   │
-│  │  ├── /api/admin/* → 管理 API (admin.Handler)                       │   │
-│  │  ├── /v1/*        → 公共 API (proxy.Handler)                       │   │
-│  │  └── /health      → 健康检查                                       │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│                                       │                                     │
-│  ┌────────────────────────────────────┼─────────────────────────────────┐  │
-│  │           中间件层 (Middleware)    │                                  │  │
-│  │  ┌────────────────┐  ┌───────────┐ │  ┌────────────────────────────┐ │  │
-│  │  │ Recovery       │  │ Logger    │ │  │ API Key Auth              │ │  │
-│  │  │ ( panic 恢复 )  │  │ (请求日志) │ │  │ (公共 API 鉴权)            │ │  │
-│  │  └────────────────┘  └───────────┘ │  └────────────────────────────┘ │  │
-│  │  ┌────────────────┐  ┌───────────┐ │  ┌────────────────────────────┐ │  │
-│  │  │ Admin Auth     │  │ RPM Limit │ │  │ CORS (开发环境)             │ │  │
-│  │  │ (管理 API 鉴权) │  │ (全局限流) │ │  │                           │ │  │
-│  │  └────────────────┘  └───────────┘ │  └────────────────────────────┘ │  │
-│  └────────────────────────────────────┼─────────────────────────────────┘  │
-│                                       │                                     │
-│  ┌────────────────────────────────────▼─────────────────────────────────┐  │
-│  │                         业务逻辑层                                    │  │
-│  │  ┌──────────────────────┐  ┌──────────────────────────────────────┐ │  │
-│  │  │   管理后台逻辑        │  │         代理转发逻辑                  │ │  │
-│  │  │   (admin.Handler)    │  │        (proxy.Handler)               │ │  │
-│  │  │  • 账号 CRUD         │  │                                     │ │  │
-│  │  │  • 用量统计          │  │  • 账号选择 (auth.Store)            │ │  │
-│  │  │  • 系统设置          │  │  • 请求翻译 (translator)            │ │  │
-│  │  │  • 代理池管理        │  │  • 上游请求 (executor)              │ │  │
-│  │  └──────────────────────┘  │  • 流式处理 (SSE)                   │ │  │
-│  │                            └──────────────────────────────────────┘ │  │
-│  └──────────────────────────────────────────────────────────────────────┘  │
-│                                       │                                     │
-│  ┌────────────────────────────────────▼─────────────────────────────────┐  │
-│  │                          数据访问层                                   │  │
-│  │  ┌──────────────────┐  ┌──────────────┐  ┌──────────────────────┐   │  │
-│  │  │   Database       │  │    Cache     │  │      Token Store     │   │  │
-│  │  │  (PostgreSQL/    │  │ (Redis/      │  │  (内存账号池状态)      │   │  │
-│  │  │   SQLite)        │  │  Memory)     │  │                      │   │  │
-│  │  │                  │  │              │  │  • 调度评分           │   │  │
-│  │  │ • Accounts       │  │ • Session    │  │  • 并发计数           │   │  │
-│  │  │ • Usage Logs     │  │ • Rate Limit │  │  • 健康状态           │   │  │
-│  │  │ • Settings       │  │              │  │  • 冷却时间           │   │  │
-│  │  └──────────────────┘  └──────────────┘  └──────────────────────┘   │  │
-│  └──────────────────────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           上游服务 (Codex/OpenAI)                            │
-│  - api.openai.com                                                          │
-│  - api.codex.openai.com                                                    │
-└─────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph Client["客户端 (Client)"]
+        C1["Web 浏览器 (/admin · /image-studio · /key-usage)"]
+        C2["API / CLI 客户端 (Codex CLI · Claude Code · OpenAI SDK)"]
+    end
+
+    subgraph Ingress["入口层 (可选反代)"]
+        NG["Nginx / Caddy / 负载均衡器<br/>TLS 终止 · 流式关闭缓冲 · 访问控制"]
+    end
+
+    subgraph App["Codex2API 服务 (Go 1.26 + Gin)"]
+        Router["HTTP / WebSocket 路由层<br/>/v1/* · 无前缀兼容路由 · /backend-api/codex/* · /api/admin/* · /admin/* (go:embed) · /health"]
+        MW["中间件层<br/>Recovery · Logger · 请求体内存预算 · 全局/Key RPM 限流 · API Key / Admin 鉴权 · Prompt 过滤"]
+
+        subgraph Biz["业务逻辑层"]
+            AdminH["管理后台逻辑 (admin.Handler)<br/>多渠道账号 · API Key · 代理池 · 定价 · 降智检测 · 运维指标"]
+            ProxyH["代理转发逻辑 (proxy.Handler)<br/>协议桥接 · 上下文缓存 · 持续重试 · HTTP/WS 上游执行 · SSE 流式回传"]
+            Sched["账号池与调度器 (auth.Store)<br/>legacy / shadow / indexed 引擎 · 优先级 · 健康层级 · 动态并发 · 冷却恢复"]
+        end
+    end
+
+    subgraph Data["存储与缓存层"]
+        DB[("Database<br/>PostgreSQL 18 / SQLite<br/>Accounts · API Keys · Usage · Settings · Outbox")]
+        Cache[("Cache<br/>Redis 7 / Memory (+ SQLite 本地持久层)<br/>Auth L1/L2 · Response Context · Cooldown · Session Affinity")]
+    end
+
+    subgraph Upstreams["多渠道上游 (Upstreams)"]
+        U1["Codex / OpenAI"]
+        U2["Claude / Anthropic"]
+        U3["Grok / xAI"]
+        U4["Antigravity (Google)"]
+        U5["Kiro"]
+        U6["OpenCode"]
+    end
+
+    Client --> Ingress --> Router --> MW
+    MW --> AdminH
+    MW --> ProxyH
+    ProxyH --> Sched
+    AdminH --> DB
+    AdminH --> Cache
+    ProxyH --> DB
+    ProxyH --> Cache
+    Sched --> DB
+    Sched --> Cache
+    ProxyH --> Upstreams
 ```
 
 ---
@@ -434,9 +409,9 @@ CREATE TABLE accounts (
     deleted_at TIMESTAMP                 -- 软删除
 );
 
--- Usage log table. A finished request first enters an in-memory buffer and is written in batches by usage_log_flush_interval_seconds / usage_log_batch_size.
--- created_at = request completion time (written by the gateway when the log enters the buffer, not the time it is stored), so a row stored later can have an earlier
--- created_at than rows already stored; extract incrementally by the id cursor (monotonically increasing), not by created_at > last watermark. Request start time ~ created_at - duration_ms.
+-- 用量日志表。请求结束先进内存缓冲，按 usage_log_flush_interval_seconds / usage_log_batch_size 批量落库。
+-- created_at = 请求完成时刻（进缓冲时由网关写入，不是落库时刻），所以晚落库的行 created_at 会早于
+-- 已落库的行；增量抽取请按 id 游标（单调递增），不要用 created_at > 上次水位。请求开始时刻 ≈ created_at - duration_ms。
 CREATE TABLE usage_logs (
     id BIGSERIAL PRIMARY KEY,
     account_id BIGINT REFERENCES accounts(id),
@@ -636,26 +611,14 @@ func SanitizeLog(msg string) string {
 
 ### 水平扩展
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                      负载均衡器                              │
-│                   (Nginx / HAProxy)                         │
-└─────────────────────────────────────────────────────────────┘
-          │              │              │
-          ▼              ▼              ▼
-┌─────────────────┐ ┌─────────────────┐ ┌─────────────────┐
-│  Codex2API #1   │ │  Codex2API #2   │ │  Codex2API #3   │
-│                 │ │                 │ │                 │
-│  + PostgreSQL   │ │  + PostgreSQL   │ │  + PostgreSQL   │
-│  + Redis        │ │  + Redis        │ │  + Redis        │
-└─────────────────┘ └─────────────────┘ └─────────────────┘
-          │              │              │
-          └──────────────┼──────────────┘
-                         ▼
-              ┌─────────────────┐
-              │   共享 Redis    │
-              │  (Session/锁)   │
-              └─────────────────┘
+```mermaid
+flowchart TB
+    LB["负载均衡器 (Nginx / HAProxy / Caddy)"]
+    LB --> I1["Codex2API 实例 #1"]
+    LB --> I2["Codex2API 实例 #2"]
+    LB --> I3["Codex2API 实例 #3"]
+    I1 & I2 & I3 --> PG[("共享 PostgreSQL<br/>配置 · 账号 · 用量 · Scheduler Outbox")]
+    I1 & I2 & I3 --> RD[("共享 Redis<br/>鉴权 L2 · Response Context · 共享冷却 · Pub/Sub")]
 ```
 
 ### 组件替换
